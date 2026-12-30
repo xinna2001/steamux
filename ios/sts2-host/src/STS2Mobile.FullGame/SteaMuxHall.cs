@@ -1210,7 +1210,7 @@ public sealed partial class SteaMuxHall : Control
         var textCol = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
         textCol.AddThemeConstantOverride("separation", 6);
         textCol.AddChild(MakeLabel(item.Name, 36, InkPrimary, bold: true));
-        string sub = item.Issues.Count > 0 ? item.Issues[0].Message : $"{item.Id} · {(item.On ? "已启用" : "已停用")}";
+        string sub = item.Issues.Count > 0 ? item.Issues[0].Text : $"{item.Id} · {(item.On ? "已启用" : "已停用")}";
         textCol.AddChild(MakeLabel(sub, 28, item.Issues.Count > 0 ? Amber : InkSecondary, wrap: true));
         row.AddChild(textCol);
 

@@ -47,7 +47,6 @@ public partial class Launcher
     private SteaMuxArtCache? _hallArt;
     private SteaMuxPickMode _hallPickMode = SteaMuxPickMode.None;
     private CancellationTokenSource? _hallOp;
-    private SteamGuardDialog? _hallGuard;
     private TaskCompletionSource<string>? _hallGuardCodeWait;
     private bool _hallDownloadingGame;
     private double _hallDownloadFraction;
