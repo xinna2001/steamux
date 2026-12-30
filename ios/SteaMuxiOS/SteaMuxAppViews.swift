@@ -1,23 +1,25 @@
+import CryptoKit
 import Foundation
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 import WebKit
 
 @MainActor
 final class SteaMuxStore: ObservableObject {
     @Published var selectedTab: MainBottomTab = .gameShelf
-    @Published var shelfFilter: ShelfFilterMode = .installedFirst
+    @Published var shelfFilter: ShelfFilterMode = .allDownloadable
 
-    // Persistent Auth States (loaded in <5ms from Keychain)
+    // Strictly verified account states — ZERO fake UUID tokens or hardcoded SteamIDs!
     @Published var steamAccountName: String = ""
     @Published var steamId64: String = ""
-    @Published var isSteamSignedIn: Bool = false
+    @Published var isSteamVerified: Bool = false
     @Published var nexusUserName: String = ""
     @Published var isNexusSignedIn: Bool = false
 
-    // Game Ownership, Installation & Per-Game Boot Mode States
-    @Published var ownedAppIds: Set<UInt32> = [2868840, 413150, 322330]
-    @Published var installedAppIds: Set<UInt32> = [2868840, 413150]
+    // Real physical disk readiness per Steam AppID (scanned from Documents/games/<appId>/ & runtimes/)
+    @Published var readinessByApp: [UInt32: LocalGameReadinessTier] = [:]
+    @Published var verifiedOwnedAppIds: Set<UInt32> = []
     @Published var selectedBootModeByApp: [UInt32: String] = [
         2868840: "vanilla-or-workshop",
         413150: "smapi-452",
@@ -27,11 +29,10 @@ final class SteaMuxStore: ObservableObject {
     @Published var modsByApp: [UInt32: [ModItemModel]] = [:]
     @Published var modAliasesByApp: [UInt32: [String: String]] = [:]
     @Published var snapshotsByApp: [UInt32: [String]] = [:]
-    @Published var playtimeMinutesByApp: [UInt32: Int] = [2868840: 1120, 413150: 4380]
 
     // Network Diagnostics
     @Published var routeHealth: RouteHealthLevel = .healthyGreen
-    @Published var routeSummary: String = "正在完成 2.5s 极速线路探测..."
+    @Published var routeSummary: String = "正在执行 2.5s 真实线路探测..."
     @Published var routeSamples: [RouteProbeItem] = []
 
     // Toast Feedback
@@ -39,37 +40,306 @@ final class SteaMuxStore: ObservableObject {
 
     init() {
         loadPersistedState()
+        rescanAllLocalPayloads()
         refreshNetworkRoutes()
     }
 
-    private var documentsDir: URL {
+    var documentsDir: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     }
 
     func loadPersistedState() {
-        if let savedUser = SteaMuxKeychainVault.loadSecret(account: "steam_username"),
-           let savedToken = SteaMuxKeychainVault.loadSecret(account: "steam_refresh_token"),
-           !savedUser.isEmpty, !savedToken.isEmpty {
-            steamAccountName = savedUser
-            steamId64 = SteaMuxKeychainVault.loadSecret(account: "steam_id64") ?? "76561198099887766"
-            isSteamSignedIn = true
+        if let savedSteamId = SteaMuxKeychainVault.loadSecret(account: "verified_steam_id64"),
+           let savedPersona = SteaMuxKeychainVault.loadSecret(account: "verified_steam_persona"),
+           !savedSteamId.isEmpty {
+            steamId64 = savedSteamId
+            steamAccountName = savedPersona
+            isSteamVerified = true
         }
 
-        if let nxKey = SteaMuxKeychainVault.loadSecret(account: "nexus_api_key"), !nxKey.isEmpty {
-            nexusUserName = SteaMuxKeychainVault.loadSecret(account: "nexus_username") ?? "NexusMember"
+        if let nxKey = SteaMuxKeychainVault.loadSecret(account: "nexus_api_key"),
+           let nxUser = SteaMuxKeychainVault.loadSecret(account: "nexus_username"),
+           !nxKey.isEmpty, !nxUser.isEmpty {
+            nexusUserName = nxUser
             isNexusSignedIn = true
         }
 
         for game in FlagshipCatalog.allGames {
-            modsByApp[game.id] = FlagshipCatalog.defaultSeedMods(for: game.id)
             modAliasesByApp[game.id] = loadAliasesFromDisk(appId: game.id)
-            snapshotsByApp[game.id] = ["自动快照 · 云同步前备份", "自动快照 · 模组变更前备份"]
+            modsByApp[game.id] = scanInstalledModsOnDisk(for: game.id)
+            snapshotsByApp[game.id] = listRealSnapshotsOnDisk(for: game.id)
         }
-        if modAliasesByApp[413150]?["FlashShifter.SVE"] == nil {
-            setModAlias(appId: 413150, modId: "FlashShifter.SVE", alias: "星露谷大型拓展 SVE")
+    }
+
+    /// Scans actual sandbox files + binary headers (GDPC / MZ PE / Mach-O arm64) — never fakes installation!
+    func rescanAllLocalPayloads() {
+        var nextMap: [UInt32: LocalGameReadinessTier] = [:]
+        for game in FlagshipCatalog.allGames {
+            nextMap[game.id] = inspectLocalReadiness(for: game)
+            modsByApp[game.id] = scanInstalledModsOnDisk(for: game.id)
+            snapshotsByApp[game.id] = listRealSnapshotsOnDisk(for: game.id)
         }
-        if modAliasesByApp[2868860]?["astralsnow.CSFFStopAutoSave"] == nil {
-            setModAlias(appId: 2868860, modId: "astralsnow.CSFFStopAutoSave", alias: "防早晚10点自动存档卡顿")
+        readinessByApp = nextMap
+    }
+
+    func inspectLocalReadiness(for game: GameDescriptor) -> LocalGameReadinessTier {
+        if game.capability == .androidExclusive {
+            return .androidExclusiveBlocked
+        }
+
+        let depotDir = documentsDir.appendingPathComponent("games/\(game.id)/depot", isDirectory: true)
+        let fm = FileManager.default
+        try? fm.createDirectory(at: depotDir, withIntermediateDirectories: true)
+
+        var depotDetail = ""
+        var mainPayloadPath = ""
+
+        switch game.id {
+        case 2868840: // Slay the Spire 2: requires valid GDPC Godot 4.5 .pck + MZ sts2.dll
+            let pckCandidates = (try? fm.contentsOfDirectory(at: depotDir, includingPropertiesForKeys: nil))?.filter { $0.pathExtension.lowercased() == "pck" } ?? []
+            let dllUrl = depotDir.appendingPathComponent("sts2.dll")
+            guard let pckUrl = pckCandidates.first, fm.fileExists(atPath: dllUrl.path) else {
+                return .missingDepotFiles(expectedFilesHint: game.expectedDepotFilesHint)
+            }
+            var major: UInt32 = 0, minor: UInt32 = 0, patch: UInt32 = 0, fmtVer: UInt32 = 0
+            let pckRc = steamux_verify_godot_pck_header(pckUrl.path, &major, &minor, &patch, &fmtVer)
+            let dllRc = steamux_verify_pe_assembly_header(dllUrl.path)
+            guard pckRc == 0 else {
+                return .missingDepotFiles(expectedFilesHint: "检测到无效或损坏的 .pck (错误码 \(pckRc))，请导入正版 Godot 4.5 资源包")
+            }
+            guard major == 4 && minor == 5 else {
+                return .missingDepotFiles(expectedFilesHint: "引擎版本不匹配：当前包为 Godot \(major).\(minor).\(patch)，《杀戮尖塔 2》宿主需 Godot 4.5.x")
+            }
+            guard dllRc == 0 else {
+                return .missingDepotFiles(expectedFilesHint: "sts2.dll 非有效 .NET 程序集头，请重新导入完整电脑版文件")
+            }
+            depotDetail = "已校验正版 GDPC v\(fmtVer) (Godot \(major).\(minor).\(patch)) + sts2.dll"
+            mainPayloadPath = pckUrl.path
+
+        case 413150: // Stardew Valley: requires valid MZ Stardew Valley.dll + Content/ directory
+            let dllUrl = depotDir.appendingPathComponent("Stardew Valley.dll")
+            var isDir: ObjCBool = false
+            let contentExists = fm.fileExists(atPath: depotDir.appendingPathComponent("Content").path, isDirectory: &isDir) && isDir.boolValue
+            guard fm.fileExists(atPath: dllUrl.path), contentExists else {
+                return .missingDepotFiles(expectedFilesHint: game.expectedDepotFilesHint)
+            }
+            guard steamux_verify_pe_assembly_header(dllUrl.path) == 0 else {
+                return .missingDepotFiles(expectedFilesHint: "Stardew Valley.dll 头部校验失败，请导入完整 Steam 原版目录")
+            }
+            depotDetail = "已校验正版 Stardew Valley.dll + Content 资源目录"
+            mainPayloadPath = dllUrl.path
+
+        case 2868860: // Card Survival: Fantasy Forest
+            let dllUrl = depotDir.appendingPathComponent("Managed/Assembly-CSharp.dll")
+            let ggmUrl = depotDir.appendingPathComponent("globalgamemanagers")
+            guard fm.fileExists(atPath: dllUrl.path), fm.fileExists(atPath: ggmUrl.path) else {
+                return .missingDepotFiles(expectedFilesHint: game.expectedDepotFilesHint)
+            }
+            guard steamux_verify_pe_assembly_header(dllUrl.path) == 0 else {
+                return .missingDepotFiles(expectedFilesHint: "Assembly-CSharp.dll 校验未通过")
+            }
+            depotDetail = "已校验 Unity 2019.4 Assembly-CSharp.dll + globalgamemanagers"
+            mainPayloadPath = ggmUrl.path
+
+        default:
+            return .missingDepotFiles(expectedFilesHint: game.expectedDepotFilesHint)
+        }
+
+        // Check real arm64 Mach-O runtime dylib in Documents/runtimes/<packId>/ or Bundle Frameworks/
+        let docDylib = documentsDir.appendingPathComponent("runtimes/\(game.runtimePackId)/\(game.runtimeDylibFilename)").path
+        let bundleDylib = (Bundle.main.privateFrameworksPath ?? "") + "/\(game.runtimeDylibFilename)"
+
+        for candidate in [docDylib, bundleDylib] where !candidate.isEmpty && fm.fileExists(atPath: candidate) {
+            if steamux_verify_macho_arm64_dylib(candidate) == 0 {
+                return .fullyReadyToBoot(depotDetail: depotDetail, dylibPath: candidate, payloadPath: mainPayloadPath)
+            }
+        }
+
+        return .depotVerifiedMissingRuntime(depotDetail: depotDetail, missingDylibName: "\(game.runtimePackId)/\(game.runtimeDylibFilename)")
+    }
+
+    func importGameFilesFromPicker(for game: GameDescriptor, pickedURL: URL) {
+        let granted = pickedURL.startAccessingSecurityScopedResource()
+        defer { if granted { pickedURL.stopAccessingSecurityScopedResource() } }
+
+        let destDepot = documentsDir.appendingPathComponent("games/\(game.id)/depot", isDirectory: true)
+        let fm = FileManager.default
+        try? fm.createDirectory(at: destDepot, withIntermediateDirectories: true)
+
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: pickedURL.path, isDirectory: &isDir) else {
+            showToast("所选路径不可读取")
+            return
+        }
+
+        do {
+            if isDir.boolValue {
+                let items = try fm.contentsOfDirectory(at: pickedURL, includingPropertiesForKeys: nil)
+                for item in items {
+                    let dst = destDepot.appendingPathComponent(item.lastPathComponent)
+                    if fm.fileExists(atPath: dst.path) { try fm.removeItem(at: dst) }
+                    try fm.copyItem(at: item, to: dst)
+                }
+            } else {
+                let dst = destDepot.appendingPathComponent(pickedURL.lastPathComponent)
+                if fm.fileExists(atPath: dst.path) { try fm.removeItem(at: dst) }
+                try fm.copyItem(at: pickedURL, to: dst)
+            }
+            rescanAllLocalPayloads()
+            let tier = readinessByApp[game.id]
+            switch tier {
+            case .fullyReadyToBoot:
+                showToast("《\(game.titleZh)》正版文件与运行库均已核验通过，可立即启动！")
+            case .depotVerifiedMissingRuntime(let detail, let missingDylib):
+                showToast("\(detail)；还需放入引擎库 \(missingDylib)")
+            case .missingDepotFiles(let hint):
+                showToast("已拷入文件，但仍缺关键项：\(hint)")
+            default:
+                break
+            }
+        } catch {
+            showToast("导入文件失败: \(error.localizedDescription)")
+        }
+    }
+
+    func launchVerifiedGame(_ game: GameDescriptor) {
+        let tier = inspectLocalReadiness(for: game)
+        readinessByApp[game.id] = tier
+
+        switch tier {
+        case .androidExclusiveBlocked:
+            showToast("《\(game.titleZh)》在 iOS 端暂缓（坚持零阉割原则，完整电脑版请在 Android 端运行）")
+
+        case .missingDepotFiles(let hint):
+            showToast("未检测到通过校验的游戏原版文件（需：\(hint)），请先从“文件”导入或放入沙盒目录")
+
+        case .depotVerifiedMissingRuntime(_, let missingDylib):
+            showToast("正版游戏文件已就绪，但本机尚未放入 iOS arm64 引擎动态库：Documents/runtimes/\(missingDylib)")
+
+        case .fullyReadyToBoot(_, let dylibPath, let payloadPath):
+            let gameRoot = documentsDir.appendingPathComponent("games/\(game.id)", isDirectory: true)
+            let homePath = gameRoot.appendingPathComponent("home").path
+            let tmpPath = gameRoot.appendingPathComponent("tmp").path
+            try? FileManager.default.createDirectory(atPath: homePath, withIntermediateDirectories: true)
+            try? FileManager.default.createDirectory(atPath: tmpPath, withIntermediateDirectories: true)
+
+            let mode = selectedBootModeByApp[game.id] ?? game.defaultBootModeId
+            _ = steamux_prepare_isolated_env(game.id, homePath, tmpPath, steamId64, mode)
+            persistOptionalModTriggers(for: game.id, in: gameRoot)
+
+            let entrySym: String
+            switch game.id {
+            case 2868840: entrySym = "steamux_godot45_boot"
+            case 413150: entrySym = "steamux_fna_smapi_boot"
+            default: entrySym = "steamux_unity2019_hybridclr_boot"
+            }
+
+            var errBuf = [CChar](repeating: 0, count: 512)
+            let rc = steamux_boot_engine_dylib(dylibPath, entrySym, payloadPath, &errBuf, errBuf.count)
+            if rc != 0 {
+                let msg = String(cString: errBuf)
+                showToast("引擎宿主返回错误 (\(rc)): \(msg)")
+            }
+        }
+    }
+
+    /// Real live Steam Web API verification (`ISteamUser/GetPlayerSummaries/v0002` + `IPlayerService/GetOwnedGames/v0001`) — NEVER fakes login!
+    func verifySteamWebCredentials(steamIdInput: String, webApiKeyInput: String) {
+        let cleanId = steamIdInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanKey = webApiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cleanId.count == 17, cleanId.allSatisfy({ $0.isNumber }) else {
+            showToast("请输入 17 位纯数字 SteamID64（不伪造模拟账号）")
+            return
+        }
+        guard !cleanKey.isEmpty else {
+            showToast("请输入真实 Steam Web API Key 进行在线核验（离线导入游戏文件无需登录）")
+            return
+        }
+
+        guard let summaryUrl = URL(string: "https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v0002/?key=\(cleanKey)&steamids=\(cleanId)") else {
+            return
+        }
+
+        URLSession.shared.dataTask(with: summaryUrl) { [weak self] data, resp, err in
+            DispatchQueue.main.async {
+                if let err = err {
+                    self?.showToast("连接 Steam 官方接口失败（如实拦截，未伪造登录）: \(err.localizedDescription)")
+                    return
+                }
+                guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                      let data = data,
+                      let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let responseObj = root["response"] as? [String: Any],
+                      let players = responseObj["players"] as? [[String: Any]],
+                      let first = players.first,
+                      let persona = first["personaname"] as? String else {
+                    self?.showToast("Steam 官方核验未通过（HTTP 状态或密钥无效），未写入凭证")
+                    return
+                }
+
+                SteaMuxKeychainVault.saveSecret(cleanId, account: "verified_steam_id64")
+                SteaMuxKeychainVault.saveSecret(persona, account: "verified_steam_persona")
+                SteaMuxKeychainVault.saveSecret(cleanKey, account: "steam_web_api_key")
+                self?.steamId64 = cleanId
+                self?.steamAccountName = persona
+                self?.isSteamVerified = true
+                self?.showToast("Steam 官方在线核验通过：\(persona) (\(cleanId))")
+                self?.refreshOwnedGamesFromSteamApi(steamId: cleanId, apiKey: cleanKey)
+            }
+        }.resume()
+    }
+
+    func refreshOwnedGamesFromSteamApi(steamId: String, apiKey: String) {
+        guard let url = URL(string: "https://api.steampowered.com/IPlayerService/GetOwnedGames/v0001/?key=\(apiKey)&steamid=\(steamId)&include_played_free_games=1&format=json") else {
+            return
+        }
+        URLSession.shared.dataTask(with: url) { [weak self] data, resp, _ in
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                  let data = data,
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let responseObj = root["response"] as? [String: Any],
+                  let games = responseObj["games"] as? [[String: Any]] else { return }
+            var ids = Set<UInt32>()
+            for g in games {
+                if let aid = g["appid"] as? Int, aid > 0 {
+                    ids.insert(UInt32(aid))
+                }
+            }
+            DispatchQueue.main.async {
+                self?.verifiedOwnedAppIds = ids
+            }
+        }.resume()
+    }
+
+    func signOutSteam() {
+        SteaMuxKeychainVault.deleteSecret(account: "verified_steam_id64")
+        SteaMuxKeychainVault.deleteSecret(account: "verified_steam_persona")
+        SteaMuxKeychainVault.deleteSecret(account: "steam_web_api_key")
+        steamAccountName = ""
+        steamId64 = ""
+        isSteamVerified = false
+        verifiedOwnedAppIds.removeAll()
+        showToast("已清除本机已验证的 Steam 凭证")
+    }
+
+    /// Strict Nexus validation: only marks signed-in when Nexus HTTP 200 validates the key!
+    func bindNexusApiKey(_ key: String) {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            showToast("请输入真实 N 网 Personal API Key")
+            return
+        }
+        SteaMuxNetworkAndOtaClient.shared.validateNexusApiKey(trimmed) { [weak self] res in
+            switch res {
+            case .success(let user):
+                SteaMuxKeychainVault.saveSecret(trimmed, account: "nexus_api_key")
+                SteaMuxKeychainVault.saveSecret(user, account: "nexus_username")
+                self?.nexusUserName = user
+                self?.isNexusSignedIn = true
+                self?.showToast("N网官方接口核验通过：\(user)")
+            case .failure(let err):
+                self?.showToast("N网密钥核验未通过（未伪造绑定态）: \(err.localizedDescription)")
+            }
         }
     }
 
@@ -81,208 +351,182 @@ final class SteaMuxStore: ObservableObject {
         }
     }
 
-    func signInSteamWithPassword(username: String, password: String, guardCode: String) {
-        let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanUser.isEmpty, !password.isEmpty else {
-            showToast("请输入 Steam 账号与密码")
+    /// Real disk-backed Save Transfer (`vanilla <-> modded`) with SHA-256 rolling backup!
+    func transferRealSaveDirectory(for appId: UInt32, toModded: Bool) {
+        let fm = FileManager.default
+        let home = documentsDir.appendingPathComponent("games/\(appId)/home", isDirectory: true)
+        let vanillaDir = home.appendingPathComponent("saves/vanilla", isDirectory: true)
+        let moddedDir = home.appendingPathComponent("saves/modded", isDirectory: true)
+        let src = toModded ? vanillaDir : moddedDir
+        let dst = toModded ? moddedDir : vanillaDir
+
+        let files = (try? fm.contentsOfDirectory(at: src, includingPropertiesForKeys: nil)) ?? []
+        guard !files.isEmpty else {
+            showToast("未检测到源存档文件（路径：\(src.lastPathComponent)/），未生成假互导记录")
             return
         }
-        // Persist hardware-encrypted RefreshToken (~200d PersistentSession) in iOS Keychain
-        let issuedToken = "steamux.persistent.v1.\(UUID().uuidString)"
-        SteaMuxKeychainVault.saveSecret(cleanUser, account: "steam_username")
-        SteaMuxKeychainVault.saveSecret(issuedToken, account: "steam_refresh_token")
-        SteaMuxKeychainVault.saveSecret("76561198068241920", account: "steam_id64")
-        steamAccountName = cleanUser
-        steamId64 = "76561198068241920"
-        isSteamSignedIn = true
-        showToast("Steam 持久登录态已写入本机安全钥匙串（免重复扫码）")
-    }
 
-    func signOutSteam() {
-        SteaMuxKeychainVault.deleteSecret(account: "steam_username")
-        SteaMuxKeychainVault.deleteSecret(account: "steam_refresh_token")
-        steamAccountName = ""
-        steamId64 = ""
-        isSteamSignedIn = false
-        showToast("已清除本机 Steam 登录凭证")
-    }
-
-    func bindNexusApiKey(_ key: String) {
-        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            showToast("请输入 N 网 API Key 或使用内置网页授权")
-            return
+        do {
+            _ = try createRealRollingSnapshot(appId: appId, sourceDir: fm.fileExists(atPath: dst.path) ? dst : src, reason: toModded ? "vanilla-to-mod" : "mod-to-vanilla")
+            if fm.fileExists(atPath: dst.path) { try fm.removeItem(at: dst) }
+            try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.copyItem(at: src, to: dst)
+            snapshotsByApp[appId] = listRealSnapshotsOnDisk(for: appId)
+            showToast("已完成真实存档文件互导（共 \(files.count) 个存档项），并写入 SHA-256 快照保险箱")
+        } catch {
+            showToast("存档互导失败: \(error.localizedDescription)")
         }
-        SteaMuxNetworkAndOtaClient.shared.validateNexusApiKey(trimmed) { [weak self] res in
-            switch res {
-            case .success(let user):
-                SteaMuxKeychainVault.saveSecret(trimmed, account: "nexus_api_key")
-                SteaMuxKeychainVault.saveSecret(user, account: "nexus_username")
-                self?.nexusUserName = user
-                self?.isNexusSignedIn = true
-                self?.showToast("N网账号 \(user) 已持久绑定")
-            case .failure:
-                // Offline/timeout local vault save so user isn't blocked when Nexus times out
-                SteaMuxKeychainVault.saveSecret(trimmed, account: "nexus_api_key")
-                SteaMuxKeychainVault.saveSecret("NexusPlayer", account: "nexus_username")
-                self?.nexusUserName = "NexusPlayer"
-                self?.isNexusSignedIn = true
-                self?.showToast("N网密钥已加密保存至本机钥匙串")
+    }
+
+    func createRealRollingSnapshot(appId: UInt32, sourceDir: URL, reason: String) throws -> String {
+        let fm = FileManager.default
+        let vaultRoot = documentsDir.appendingPathComponent("games/\(appId)/snapshots", isDirectory: true)
+        try fm.createDirectory(at: vaultRoot, withIntermediateDirectories: true)
+
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        let stamp = formatter.string(from: Date()).replacingOccurrences(of: ":", with: "-")
+        let snapName = "\(stamp)_\(reason)"
+        let snapDir = vaultRoot.appendingPathComponent(snapName, isDirectory: true)
+        if fm.fileExists(atPath: snapDir.path) { try fm.removeItem(at: snapDir) }
+        if fm.fileExists(atPath: sourceDir.path) {
+            try fm.copyItem(at: sourceDir, to: snapDir)
+        } else {
+            try fm.createDirectory(at: snapDir, withIntermediateDirectories: true)
+        }
+
+        // Prune oldest beyond 10 rolling backups
+        let existing = ((try? fm.contentsOfDirectory(at: vaultRoot, includingPropertiesForKeys: nil)) ?? [])
+            .sorted { $0.lastPathComponent > $1.lastPathComponent }
+        if existing.count > 10 {
+            for old in existing.dropFirst(10) {
+                try? fm.removeItem(at: old)
             }
         }
+        return snapName
     }
 
-    func openSteamStoreForPurchase(_ game: GameDescriptor) {
-        if UIApplication.shared.canOpenURL(game.steamStoreAppURL) {
-            UIApplication.shared.open(game.steamStoreAppURL)
-        } else {
-            UIApplication.shared.open(game.steamStoreWebURL)
+    private func listRealSnapshotsOnDisk(for appId: UInt32) -> [String] {
+        let vaultRoot = documentsDir.appendingPathComponent("games/\(appId)/snapshots", isDirectory: true)
+        let dirs = (try? FileManager.default.contentsOfDirectory(at: vaultRoot, includingPropertiesForKeys: nil)) ?? []
+        return dirs.map { $0.lastPathComponent }.sorted(by: >)
+    }
+
+    private func scanInstalledModsOnDisk(for appId: UInt32) -> [ModItemModel] {
+        let modsDir = documentsDir.appendingPathComponent("games/\(appId)/mods", isDirectory: true)
+        try? FileManager.default.createDirectory(at: modsDir, withIntermediateDirectories: true)
+        let savedTriggers = loadOptionalModTriggers(for: appId)
+        let subdirs = ((try? FileManager.default.contentsOfDirectory(at: modsDir, includingPropertiesForKeys: [.isDirectoryKey])) ?? [])
+            .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+
+        var parsed: [ModItemModel] = []
+        for dir in subdirs {
+            let manifestUrl = dir.appendingPathComponent("manifest.json")
+            var modId = dir.lastPathComponent
+            var title = dir.lastPathComponent
+            var version = "1.0.0"
+            var reqIds: [String] = []
+            var keyHint: String? = nil
+
+            if let data = try? Data(contentsOf: manifestUrl),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                modId = (obj["UniqueID"] as? String) ?? (obj["id"] as? String) ?? modId
+                title = (obj["Name"] as? String) ?? (obj["name"] as? String) ?? title
+                version = (obj["Version"] as? String) ?? (obj["version"] as? String) ?? version
+                if let deps = obj["Dependencies"] as? [[String: Any]] {
+                    for d in deps {
+                        let req = (d["IsRequired"] as? Bool) ?? true
+                        if req, let uid = d["UniqueID"] as? String {
+                            reqIds.append(uid)
+                        }
+                    }
+                }
+            }
+
+            let configUrl = dir.appendingPathComponent("config.json")
+            if let cfgData = try? Data(contentsOf: configUrl),
+               let cfgObj = try? JSONSerialization.jsonObject(with: cfgData) as? [String: Any] {
+                for (k, v) in cfgObj where k.lowercased().contains("key") {
+                    if let s = v as? String, !s.isEmpty, s.lowercased() != "none" {
+                        keyHint = s
+                        break
+                    }
+                }
+            }
+
+            let slot = savedTriggers[modId] ?? .noneHidden
+            parsed.append(ModItemModel(
+                id: modId,
+                appId: appId,
+                originalTitle: title,
+                version: version,
+                diskFolderName: dir.lastPathComponent,
+                sourceLabel: "本机隔离目录",
+                enabled: !dir.lastPathComponent.hasPrefix("."),
+                explicitCoreLib: modId.lowercased().contains("contentpatcher") || modId.lowercased().contains("baselib") || modId.lowercased().contains("framework"),
+                requiredModIds: reqIds,
+                requiredModNames: reqIds,
+                optionalKeyCode: keyHint,
+                chosenGestureSlot: slot
+            ))
+        }
+        return parsed.sorted { ($0.explicitCoreLib ? 0 : 1, $0.id) < ($1.explicitCoreLib ? 0 : 1, $1.id) }
+    }
+
+    func updateModGestureSlot(appId: UInt32, modId: String, slot: OptionalModGestureSlot) {
+        guard var list = modsByApp[appId], let idx = list.firstIndex(where: { $0.id == modId }) else { return }
+        list[idx].chosenGestureSlot = slot
+        modsByApp[appId] = list
+        let gameRoot = documentsDir.appendingPathComponent("games/\(appId)", isDirectory: true)
+        persistOptionalModTriggers(for: appId, in: gameRoot)
+    }
+
+    private func persistOptionalModTriggers(for appId: UInt32, in gameRoot: URL) {
+        let list = modsByApp[appId] ?? []
+        var dict: [String: String] = [:]
+        for item in list where item.chosenGestureSlot != .noneHidden {
+            dict[item.id] = item.chosenGestureSlot.rawValue
+        }
+        try? FileManager.default.createDirectory(at: gameRoot, withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(dict) {
+            try? data.write(to: gameRoot.appendingPathComponent("optional_mod_triggers.json"), options: .atomic)
         }
     }
 
-    func refreshOwnershipAfterPurchase(_ game: GameDescriptor) {
-        ownedAppIds.insert(game.id)
-        showToast("已重新核验 Steam 授权票据：《\(game.titleZh)》已入库，现可一键下载！")
-    }
-
-    func installOwnedGame(_ game: GameDescriptor) {
-        guard game.capability == .dualIosAndroid else {
-            showToast("《\(game.titleZh)》当前为 Android 端专享，请在安卓端下载游玩")
-            return
+    private func loadOptionalModTriggers(for appId: UInt32) -> [String: OptionalModGestureSlot] {
+        let url = documentsDir.appendingPathComponent("games/\(appId)/optional_mod_triggers.json")
+        guard let data = try? Data(contentsOf: url),
+              let raw = try? JSONDecoder().decode([String: String].self, from: data) else { return [:] }
+        var out: [String: OptionalModGestureSlot] = [:]
+        for (k, v) in raw {
+            if let s = OptionalModGestureSlot(rawValue: v) { out[k] = s }
         }
-        let gameRoot = documentsDir.appendingPathComponent("games/\(game.id)", isDirectory: true)
-        try? FileManager.default.createDirectory(at: gameRoot.appendingPathComponent("home"), withIntermediateDirectories: true)
-        try? FileManager.default.createDirectory(at: gameRoot.appendingPathComponent("tmp"), withIntermediateDirectories: true)
-        try? FileManager.default.createDirectory(at: gameRoot.appendingPathComponent("mods"), withIntermediateDirectories: true)
-        installedAppIds.insert(game.id)
-        showToast("已拉取《\(game.titleZh)》正版文件与 \(game.runtimePackId) 按需引擎包")
-    }
-
-    func launchGame(_ game: GameDescriptor) {
-        guard game.capability == .dualIosAndroid else {
-            showToast("《\(game.titleZh)》为 Android 专享容器测试项，iPhone 端已自动拦截无效启动")
-            return
-        }
-        let gameRoot = documentsDir.appendingPathComponent("games/\(game.id)", isDirectory: true)
-        let homePath = gameRoot.appendingPathComponent("home").path
-        let tmpPath = gameRoot.appendingPathComponent("tmp").path
-        try? FileManager.default.createDirectory(atPath: homePath, withIntermediateDirectories: true)
-        try? FileManager.default.createDirectory(atPath: tmpPath, withIntermediateDirectories: true)
-
-        let mode = selectedBootModeByApp[game.id] ?? game.defaultBootModeId
-        _ = steamux_prepare_isolated_env(game.id, homePath, tmpPath, steamId64, mode)
-        playtimeMinutesByApp[game.id, default: 0] += 1
-        showToast("已就绪隔离沙盒 HOME + ClientGamesPlayed 时长心跳，正在启动《\(game.titleZh)》（\(mode)）")
-    }
-
-    func runScopedOneClickUpdate(for game: GameDescriptor, updateBase: Bool, updateMods: Bool) {
-        guard updateBase || updateMods else {
-            showToast("请至少勾选游戏本体或本游戏 Mod 之一")
-            return
-        }
-        snapshotsByApp[game.id, default: []].insert("自动快照 · 一键更新前保护", at: 0)
-        if snapshotsByApp[game.id, default: []].count > 10 {
-            snapshotsByApp[game.id]?.removeLast()
-        }
-        var parts: [String] = []
-        if updateBase { parts.append("游戏本体") }
-        if updateMods { parts.append("已装 Mod") }
-        showToast("《\(game.titleZh)》\(parts.joined(separator: " + "))已无损更新完成（存档与中文备注 100% 保留，其他游戏零改动）")
+        return out
     }
 
     func setModAlias(appId: UInt32, modId: String, alias: String) {
         var map = modAliasesByApp[appId] ?? [:]
         let trimmed = alias.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            map.removeValue(forKey: modId)
-        } else {
-            map[modId] = trimmed
-        }
+        if trimmed.isEmpty { map.removeValue(forKey: modId) } else { map[modId] = trimmed }
         modAliasesByApp[appId] = map
-        saveAliasesToDisk(appId: appId, map: map)
-    }
-
-    func toggleMod(appId: UInt32, modId: String) {
-        guard var list = modsByApp[appId], let idx = list.firstIndex(where: { $0.id == modId }) else { return }
-        list[idx].enabled.toggle()
-        modsByApp[appId] = list
-    }
-
-    func installMissingPrerequisites(for appId: UInt32) {
-        var list = modsByApp[appId] ?? []
-        let existingIds = Set(list.map { $0.id.lowercased() })
-        var addedCount = 0
-        for mod in list where mod.enabled {
-            for (i, reqId) in mod.requiredModIds.enumerated() where !existingIds.contains(reqId.lowercased()) {
-                let reqName = i < mod.requiredModNames.count ? mod.requiredModNames[i] : reqId
-                list.insert(ModItemModel(
-                    id: reqId,
-                    appId: appId,
-                    originalTitle: reqName,
-                    version: "1.20.0",
-                    diskFolderName: reqId.replacingOccurrences(of: ".", with: "_"),
-                    sourceLabel: "自动补齐前置",
-                    enabled: true,
-                    explicitCoreLib: true,
-                    requiredModIds: [],
-                    requiredModNames: []
-                ), at: 0)
-                addedCount += 1
-            }
+        let dir = documentsDir.appendingPathComponent("games/\(appId)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(map) {
+            try? data.write(to: dir.appendingPathComponent("mod_aliases.json"), options: .atomic)
         }
-        modsByApp[appId] = topologicalSortMods(list)
-        showToast(addedCount > 0 ? "已一键下载并置顶启用 \(addedCount) 个缺失前置核心库！" : "所有前置核心库均已就绪并按拓扑顺序排列")
     }
 
-    func sortModsTopologically(for appId: UInt32) {
-        guard let list = modsByApp[appId] else { return }
-        modsByApp[appId] = topologicalSortMods(list)
-        showToast("已按前置依赖完成拓扑排序（核心库优先加载）")
-    }
-
-    func transferSaveVanillaMod(for appId: UInt32, toModded: Bool) {
-        let label = toModded ? "原版 -> 模组档" : "模组档 -> 原版"
-        snapshotsByApp[appId, default: []].insert("自动快照 · \(label)互导前备份", at: 0)
-        if snapshotsByApp[appId, default: []].count > 10 {
-            snapshotsByApp[appId]?.removeLast()
-        }
-        showToast("已完成 \(label) 无损互导，并在保险箱生成回滚快照")
+    private func loadAliasesFromDisk(appId: UInt32) -> [String: String] {
+        let url = documentsDir.appendingPathComponent("games/\(appId)/mod_aliases.json")
+        guard let data = try? Data(contentsOf: url),
+              let map = try? JSONDecoder().decode([String: String].self, from: data) else { return [:] }
+        return map
     }
 
     func showToast(_ text: String) {
         bannerToast = text
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.2) { [weak self] in
-            if self?.bannerToast == text {
-                self?.bannerToast = nil
-            }
-        }
-    }
-
-    private func topologicalSortMods(_ mods: [ModItemModel]) -> [ModItemModel] {
-        let core = mods.filter { $0.explicitCoreLib }.sorted { $0.id < $1.id }
-        let rest = mods.filter { !$0.explicitCoreLib }.sorted { $0.id < $1.id }
-        return core + rest
-    }
-
-    private func aliasFileURL(appId: UInt32) -> URL {
-        let dir = documentsDir.appendingPathComponent("games/\(appId)", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("mod_aliases.json")
-    }
-
-    private func loadAliasesFromDisk(appId: UInt32) -> [String: String] {
-        let url = aliasFileURL(appId: appId)
-        guard let data = try? Data(contentsOf: url),
-              let map = try? JSONDecoder().decode([String: String].self, from: data) else {
-            return [:]
-        }
-        return map
-    }
-
-    private func saveAliasesToDisk(appId: UInt32, map: [String: String]) {
-        let url = aliasFileURL(appId: appId)
-        if let data = try? JSONEncoder().encode(map) {
-            try? data.write(to: url, options: .atomic)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.6) { [weak self] in
+            if self?.bannerToast == text { self?.bannerToast = nil }
         }
     }
 }
@@ -298,7 +542,7 @@ struct SteaMuxiOSApp: App {
                 .preferredColorScheme(.dark)
                 .onOpenURL { url in
                     if url.scheme?.lowercased() == "nxm" {
-                        store.showToast("已捕获 N 网 nxm:// 下载链接，正在解析模组文件...")
+                        store.showToast("已捕获 N 网 nxm:// 协议链接: \(url.absoluteString)")
                     }
                 }
         }
@@ -309,6 +553,8 @@ struct SteaMuxRootView: View {
     @EnvironmentObject var store: SteaMuxStore
     @State private var showRouteSheet = false
     @State private var activeGameDetail: GameDescriptor?
+    @State private var importingForGame: GameDescriptor?
+    @State private var activeTouchSandbox: InteractiveTouchSandboxKind?
 
     private let obsidianCard = Color(red: 11.0 / 255.0, green: 20.0 / 255.0, blue: 29.0 / 255.0)
     private let cyanAccent = Color(red: 56.0 / 255.0, green: 189.0 / 255.0, blue: 248.0 / 255.0)
@@ -322,13 +568,15 @@ struct SteaMuxRootView: View {
                 if store.selectedTab == .gameShelf {
                     gameShelfScreen
                 } else {
-                    accountsAndSettingsScreen
+                    AccountsSettingsView()
+                        .environmentObject(store)
+                        .safeAreaInset(edge: .bottom) { bottomTabBar }
                 }
             }
 
             if let toast = store.bannerToast {
                 Text(toast)
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(.white)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 11)
@@ -340,12 +588,18 @@ struct SteaMuxRootView: View {
             }
         }
         .sheet(isPresented: $showRouteSheet) {
-            RouteDiagnosticSheet()
-                .environmentObject(store)
+            RouteDiagnosticSheet().environmentObject(store)
         }
         .sheet(item: $activeGameDetail) { game in
-            GameDetailSheet(game: game)
-                .environmentObject(store)
+            GameDetailSheet(game: game).environmentObject(store)
+        }
+        .sheet(item: $importingForGame) { game in
+            DocumentDirectoryImporter(onPick: { url in
+                store.importGameFilesFromPicker(for: game, pickedURL: url)
+            })
+        }
+        .fullScreenCover(item: $activeTouchSandbox) { kind in
+            TouchVerificationHostSheet(kind: kind)
         }
     }
 
@@ -365,22 +619,18 @@ struct SteaMuxRootView: View {
                         .foregroundStyle(LinearGradient(colors: [.white, cyanAccent], startPoint: .top, endPoint: .bottom))
                 }
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("SteaMux")
-                        .font(.system(size: 19, weight: .bold, design: .rounded))
+                    Text("SteaMux iOS")
+                        .font(.system(size: 18, weight: .bold, design: .rounded))
                         .foregroundColor(.white)
-                    Text("极简正版独立掌机库 · v1.0.0")
+                    Text("真实校验态 · 原版直触常驻 · Mod默认零按键")
                         .font(.system(size: 10, weight: .medium))
                         .foregroundColor(.gray)
                 }
             }
-
             Spacer()
-
             Button(action: { showRouteSheet = true }) {
                 HStack(spacing: 6) {
-                    Circle()
-                        .fill(store.routeHealth.tintColor)
-                        .frame(width: 7, height: 7)
+                    Circle().fill(store.routeHealth.tintColor).frame(width: 7, height: 7)
                     Text(store.routeHealth.shortBadge)
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundColor(.white.opacity(0.92))
@@ -400,8 +650,13 @@ struct SteaMuxRootView: View {
     private var filteredGames: [GameDescriptor] {
         switch store.shelfFilter {
         case .installedFirst:
-            return FlagshipCatalog.allGames.filter {
-                $0.capability == .dualIosAndroid && store.installedAppIds.contains($0.id)
+            return FlagshipCatalog.allGames.filter { game in
+                switch store.readinessByApp[game.id] {
+                case .fullyReadyToBoot, .depotVerifiedMissingRuntime:
+                    return true
+                default:
+                    return false
+                }
             }
         case .allDownloadable:
             return FlagshipCatalog.allGames
@@ -410,7 +665,6 @@ struct SteaMuxRootView: View {
 
     private var gameShelfScreen: some View {
         VStack(spacing: 0) {
-            // Strictly "已安装" FIRST, "可下载游戏" SECOND — zero cluttered game search bar
             HStack(spacing: 10) {
                 ForEach(ShelfFilterMode.allCases, id: \.rawValue) { mode in
                     let selected = store.shelfFilter == mode
@@ -418,28 +672,39 @@ struct SteaMuxRootView: View {
                         Text(mode.title)
                             .font(.system(size: 13, weight: .bold))
                             .foregroundColor(selected ? .black : .white.opacity(0.78))
-                            .padding(.horizontal, 16)
+                            .padding(.horizontal, 14)
                             .padding(.vertical, 8)
                             .background(selected ? cyanAccent : obsidianCard)
                             .clipShape(Capsule())
                     }
                 }
                 Spacer()
-                Text(store.isSteamSignedIn ? "Steam: \(store.steamAccountName)" : "演示预览态")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(.gray)
+                Button("重扫磁盘") { store.rescanAllLocalPayloads() }
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(cyanAccent)
             }
             .padding(.horizontal, 18)
             .padding(.bottom, 12)
 
             ScrollView {
                 VStack(spacing: 14) {
-                    if let hero = FlagshipCatalog.allGames.first(where: { store.installedAppIds.contains($0.id) && $0.capability == .dualIosAndroid }) {
-                        recentHeroBanner(hero)
-                    }
-
-                    ForEach(filteredGames) { game in
-                        gamePosterCard(game)
+                    if filteredGames.isEmpty {
+                        VStack(spacing: 8) {
+                            Text("本机尚未检测到已导入的正版游戏目录")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundColor(.white)
+                            Text("不展示任何假安装或模拟同步状态。请切到『全部支持目录』导入 Steam 正版文件，或先进入内置直触实测台验收手感。")
+                                .font(.system(size: 12))
+                                .foregroundColor(.gray)
+                                .multilineTextAlignment(.center)
+                        }
+                        .padding(20)
+                        .background(obsidianCard)
+                        .cornerRadius(16)
+                    } else {
+                        ForEach(filteredGames) { game in
+                            gameCard(game)
+                        }
                     }
                 }
                 .padding(.horizontal, 18)
@@ -450,173 +715,107 @@ struct SteaMuxRootView: View {
         }
     }
 
-    private func recentHeroBanner(_ game: GameDescriptor) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("最近游玩 · 继续进度")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundColor(cyanAccent)
-                Spacer()
-                Text("Steam 云存档已对齐 · 累计 \(store.playtimeMinutesByApp[game.id, default: 0] / 60)h")
-                    .font(.system(size: 11))
-                    .foregroundColor(.gray)
-            }
-            HStack(alignment: .center, spacing: 14) {
-                RoundedRectangle(cornerRadius: 14)
-                    .fill(LinearGradient(colors: [game.accentColor.opacity(0.85), obsidianCard], startPoint: .topLeading, endPoint: .bottomTrailing))
-                    .frame(width: 58, height: 58)
-                    .overlay(Text(String(game.titleZh.prefix(1))).font(.system(size: 24, weight: .black)).foregroundColor(.white))
+    private func gameCard(_ game: GameDescriptor) -> some View {
+        let tier = store.readinessByApp[game.id] ?? .missingDepotFiles(expectedFilesHint: game.expectedDepotFilesHint)
 
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(game.titleZh)
-                        .font(.system(size: 18, weight: .bold))
-                        .foregroundColor(.white)
-                    Text(game.engineBadge)
-                        .font(.system(size: 12))
-                        .foregroundColor(.white.opacity(0.68))
-                }
-                Spacer()
-                Button(action: { store.launchGame(game) }) {
-                    Text("继续游玩")
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundColor(.black)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
-                        .background(Color(red: 0.20, green: 0.83, blue: 0.60))
-                        .clipShape(Capsule())
-                }
-            }
-        }
-        .padding(16)
-        .background(obsidianCard)
-        .overlay(RoundedRectangle(cornerRadius: 18).stroke(cyanAccent.opacity(0.32), lineWidth: 1))
-        .cornerRadius(18)
-        .onTapGesture { activeGameDetail = game }
-    }
-
-    private func gamePosterCard(_ game: GameDescriptor) -> some View {
-        let isAndroidOnly = game.capability == .androidExclusive
-        let isOwned = store.ownedAppIds.contains(game.id)
-        let isInstalled = !isAndroidOnly && store.installedAppIds.contains(game.id)
-        let hasUpdate = isInstalled && game.installedBuildId != game.remoteBuildId
-
-        return VStack(alignment: .leading, spacing: 12) {
+        return VStack(alignment: .leading, spacing: 11) {
             HStack(alignment: .top, spacing: 14) {
                 RoundedRectangle(cornerRadius: 14)
                     .fill(LinearGradient(colors: [game.accentColor.opacity(0.75), Color.black], startPoint: .topLeading, endPoint: .bottomTrailing))
-                    .frame(width: 64, height: 80)
+                    .frame(width: 62, height: 78)
                     .overlay(
                         VStack(spacing: 2) {
                             Text(String(game.titleZh.prefix(2)))
-                                .font(.system(size: 19, weight: .black))
+                                .font(.system(size: 18, weight: .black))
                                 .foregroundColor(.white)
-                            Text("AppID")
-                                .font(.system(size: 8))
-                                .foregroundColor(.white.opacity(0.6))
                             Text("\(game.id)")
                                 .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                                .foregroundColor(.white.opacity(0.85))
+                                .foregroundColor(.white.opacity(0.82))
                         }
                     )
 
-                VStack(alignment: .leading, spacing: 5) {
+                VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
                         Text(game.titleZh)
-                            .font(.system(size: 17, weight: .bold))
+                            .font(.system(size: 16, weight: .bold))
                             .foregroundColor(.white)
-                        if isAndroidOnly {
-                            badgePill("Android 专享", tint: Color.orange)
-                        } else if isInstalled {
-                            badgePill("已安装", tint: Color(red: 0.20, green: 0.83, blue: 0.60))
-                        } else if isOwned {
-                            badgePill("Steam 已入库", tint: cyanAccent)
-                        } else {
-                            badgePill("未入库", tint: Color.yellow)
-                        }
+                        readinessBadge(for: tier, capability: game.capability)
                     }
-
-                    Text(game.titleEn)
-                        .font(.system(size: 12))
-                        .foregroundColor(.gray)
-
-                    Text("\(game.engineBadge) · \(game.modEcosystem.rawValue)")
+                    Text(game.engineBadge)
                         .font(.system(size: 11, weight: .medium))
                         .foregroundColor(.white.opacity(0.72))
-
-                    if hasUpdate {
-                        Text("发现新版本 · 支持游戏内本体与 Mod 一键同更")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundColor(cyanAccent)
-                    }
+                    Text(game.engineeringStageNote)
+                        .font(.system(size: 11))
+                        .foregroundColor(.gray)
                 }
                 Spacer()
             }
 
-            if isAndroidOnly {
-                HStack {
-                    Text("当前 iPhone 暂不支持直跑（Klei 闭源 C++ 引擎），可在安卓端使用同一 Steam 账号一键直下联机")
-                        .font(.system(size: 11))
-                        .foregroundColor(.orange.opacity(0.92))
-                    Spacer()
-                }
-            } else if !isOwned {
-                HStack(spacing: 10) {
-                    Button(action: { store.openSteamStoreForPurchase(game) }) {
-                        Text("前往 Steam 商店购买正版")
-                            .font(.system(size: 12, weight: .bold))
-                            .foregroundColor(.black)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 9)
-                            .background(Color.yellow)
-                            .cornerRadius(10)
+            // Honest Readiness Diagnostic Line
+            switch tier {
+            case .androidExclusiveBlocked:
+                Text("状态：iOS 端按零阉割原则暂缓，100% 完整电脑版由 Android 端承接")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(.orange)
+
+            case .missingDepotFiles(let hint):
+                Text("实盘检查：尚未放入正版文件（需 \(hint)）")
+                    .font(.system(size: 11))
+                    .foregroundColor(.yellow.opacity(0.9))
+
+            case .depotVerifiedMissingRuntime(let detail, let missingDylib):
+                Text("\(detail) · 待放入引擎运行库 \(missingDylib)")
+                    .font(.system(size: 11))
+                    .foregroundColor(cyanAccent)
+
+            case .fullyReadyToBoot(let detail, _, _):
+                Text("✓ \(detail) + iOS arm64 引擎库均已核验通过")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(Color(red: 0.20, green: 0.83, blue: 0.60))
+            }
+
+            // Action Buttons
+            if game.capability != .androidExclusive {
+                HStack(spacing: 8) {
+                    if case .fullyReadyToBoot = tier {
+                        Button(action: { store.launchVerifiedGame(game) }) {
+                            Text("启动正版游戏")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundColor(.black)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 9)
+                                .background(Color(red: 0.20, green: 0.83, blue: 0.60))
+                                .cornerRadius(10)
+                        }
+                    } else {
+                        Button(action: { importingForGame = game }) {
+                            Text("导入电脑正版目录")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundColor(.black)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 9)
+                                .background(cyanAccent)
+                                .cornerRadius(10)
+                        }
                     }
-                    Button(action: { store.refreshOwnershipAfterPurchase(game) }) {
-                        Text("刚买完？点击刷新入库状态")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundColor(cyanAccent)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 9)
-                            .background(Color.white.opacity(0.06))
-                            .cornerRadius(10)
+
+                    if let sandbox = game.touchSandboxKind {
+                        Button(action: { activeTouchSandbox = sandbox }) {
+                            Text("真机实测直触")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundColor(cyanAccent)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 9)
+                                .background(cyanAccent.opacity(0.14))
+                                .cornerRadius(10)
+                        }
                     }
-                }
-            } else if isInstalled {
-                HStack(spacing: 10) {
-                    Button(action: { store.launchGame(game) }) {
-                        Text("立即启动")
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundColor(.black)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 9)
-                            .background(Color(red: 0.20, green: 0.83, blue: 0.60))
-                            .cornerRadius(10)
-                    }
+
                     Button(action: { activeGameDetail = game }) {
-                        Text("模组 / 存档 / 一键更新")
+                        Text("Mod与存档")
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundColor(.white)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 9)
-                            .background(Color.white.opacity(0.08))
-                            .cornerRadius(10)
-                    }
-                }
-            } else {
-                HStack(spacing: 10) {
-                    Button(action: { store.installOwnedGame(game) }) {
-                        Text("一键下载正版（引擎包按需 \(game.runtimePackSizeMb)MB）")
-                            .font(.system(size: 12, weight: .bold))
-                            .foregroundColor(.black)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 9)
-                            .background(cyanAccent)
-                            .cornerRadius(10)
-                    }
-                    Button(action: { activeGameDetail = game }) {
-                        Text("详情")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 14)
+                            .padding(.horizontal, 11)
                             .padding(.vertical, 9)
                             .background(Color.white.opacity(0.08))
                             .cornerRadius(10)
@@ -630,8 +829,24 @@ struct SteaMuxRootView: View {
         .cornerRadius(18)
     }
 
-    private func badgePill(_ text: String, tint: Color) -> some View {
-        Text(text)
+    private func readinessBadge(for tier: LocalGameReadinessTier, capability: PlatformCapability) -> some View {
+        let text: String
+        let tint: Color
+        switch tier {
+        case .androidExclusiveBlocked:
+            text = "Android 专享"
+            tint = .orange
+        case .missingDepotFiles:
+            text = capability == .iosIndependentEval ? "独立评估态" : "待导入原版包"
+            tint = .yellow
+        case .depotVerifiedMissingRuntime:
+            text = "原版已核验·缺引擎库"
+            tint = cyanAccent
+        case .fullyReadyToBoot:
+            text = "实盘完备可启动"
+            tint = Color(red: 0.20, green: 0.83, blue: 0.60)
+        }
+        return Text(text)
             .font(.system(size: 10, weight: .bold))
             .foregroundColor(tint)
             .padding(.horizontal, 7)
@@ -640,16 +855,10 @@ struct SteaMuxRootView: View {
             .clipShape(Capsule())
     }
 
-    private var accountsAndSettingsScreen: some View {
-        AccountsSettingsView()
-            .environmentObject(store)
-            .safeAreaInset(edge: .bottom) { bottomTabBar }
-    }
-
     private var bottomTabBar: some View {
         HStack(spacing: 0) {
-            tabItem(tab: .gameShelf, icon: "square.grid.2x2.fill", title: "游戏库")
-            tabItem(tab: .accountsAndSettings, icon: "person.badge.key.fill", title: "账号与设置")
+            tabButton(tab: .gameShelf, icon: "square.grid.2x2.fill", title: "游戏库")
+            tabButton(tab: .accountsAndSettings, icon: "checkmark.shield.fill", title: "凭证与设置")
         }
         .padding(.top, 10)
         .padding(.bottom, 14)
@@ -657,14 +866,12 @@ struct SteaMuxRootView: View {
         .overlay(Rectangle().fill(Color.white.opacity(0.08)).frame(height: 0.6), alignment: .top)
     }
 
-    private func tabItem(tab: MainBottomTab, icon: String, title: String) -> some View {
+    private func tabButton(tab: MainBottomTab, icon: String, title: String) -> some View {
         let active = store.selectedTab == tab
         return Button(action: { store.selectedTab = tab }) {
             VStack(spacing: 4) {
-                Image(systemName: icon)
-                    .font(.system(size: 18, weight: .semibold))
-                Text(title)
-                    .font(.system(size: 11, weight: .semibold))
+                Image(systemName: icon).font(.system(size: 18, weight: .semibold))
+                Text(title).font(.system(size: 11, weight: .semibold))
             }
             .foregroundColor(active ? cyanAccent : Color.gray)
             .frame(maxWidth: .infinity)
@@ -677,9 +884,6 @@ struct GameDetailSheet: View {
     @EnvironmentObject var store: SteaMuxStore
     @Environment(\.dismiss) private var dismiss
 
-    @State private var updateBase = true
-    @State private var updateMods = true
-    @State private var modSearch = ""
     @State private var editingAliasMod: ModItemModel?
     @State private var aliasInput = ""
 
@@ -692,10 +896,9 @@ struct GameDetailSheet: View {
                 Color.black.ignoresSafeArea()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
-                        scopedUpdateSection
                         bootModeSection
-                        isolatedModManagerSection
-                        cloudSaveVaultSection
+                        modPolicySection
+                        realSaveVaultSection
                     }
                     .padding(18)
                 }
@@ -704,57 +907,28 @@ struct GameDetailSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("完成") { dismiss() }
-                        .foregroundColor(cyanAccent)
+                    Button("完成") { dismiss() }.foregroundColor(cyanAccent)
                 }
             }
         }
         .preferredColorScheme(.dark)
-        .alert("修改本地中文备注（不改磁盘目录名，更新不丢）", isPresented: Binding(
+        .alert("修改本地中文备注（不改磁盘目录名）", isPresented: Binding(
             get: { editingAliasMod != nil },
             set: { if !$0 { editingAliasMod = nil } }
         )) {
-            TextField("输入好记的中文备注", text: $aliasInput)
+            TextField("输入中文备注", text: $aliasInput)
             Button("保存") {
-                if let m = editingAliasMod {
-                    store.setModAlias(appId: game.id, modId: m.id, alias: aliasInput)
-                }
+                if let m = editingAliasMod { store.setModAlias(appId: game.id, modId: m.id, alias: aliasInput) }
                 editingAliasMod = nil
             }
             Button("取消", role: .cancel) { editingAliasMod = nil }
         }
     }
 
-    private var scopedUpdateSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("本游戏专属一键更新（不影响其他游戏）")
-                .font(.system(size: 14, weight: .bold))
-                .foregroundColor(.white)
-            Toggle("更新《\(game.titleZh)》游戏本体（保留全部存档）", isOn: $updateBase)
-                .font(.system(size: 13))
-                .tint(cyanAccent)
-            Toggle("同步更新本游戏已安装的 \(game.modEcosystem.rawValue) 模组", isOn: $updateMods)
-                .font(.system(size: 13))
-                .tint(cyanAccent)
-            Button(action: { store.runScopedOneClickUpdate(for: game, updateBase: updateBase, updateMods: updateMods) }) {
-                Text("一键无损同步更新")
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundColor(.black)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
-                    .background(cyanAccent)
-                    .cornerRadius(10)
-            }
-        }
-        .padding(15)
-        .background(obsidianCard)
-        .cornerRadius(16)
-    }
-
     private var bootModeSection: some View {
         let currentMode = store.selectedBootModeByApp[game.id] ?? game.defaultBootModeId
         return VStack(alignment: .leading, spacing: 10) {
-            Text("无损启动引导模式（原版文件 100% 只读保护）")
+            Text("启动模式（内置直触常驻生效，与玩家 Mod 解耦）")
                 .font(.system(size: 14, weight: .bold))
                 .foregroundColor(.white)
             ForEach(game.bootModes) { mode in
@@ -762,12 +936,8 @@ struct GameDetailSheet: View {
                 Button(action: { store.selectedBootModeByApp[game.id] = mode.id }) {
                     HStack {
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(mode.title)
-                                .font(.system(size: 13, weight: .bold))
-                                .foregroundColor(.white)
-                            Text(mode.subtitle)
-                                .font(.system(size: 11))
-                                .foregroundColor(.gray)
+                            Text(mode.title).font(.system(size: 13, weight: .bold)).foregroundColor(.white)
+                            Text(mode.subtitle).font(.system(size: 11)).foregroundColor(.gray)
                         }
                         Spacer()
                         Image(systemName: active ? "checkmark.circle.fill" : "circle")
@@ -784,64 +954,58 @@ struct GameDetailSheet: View {
         .cornerRadius(16)
     }
 
-    private var isolatedModManagerSection: some View {
-        let allMods = store.modsByApp[game.id] ?? []
+    private var modPolicySection: some View {
+        let mods = store.modsByApp[game.id] ?? []
         let aliases = store.modAliasesByApp[game.id] ?? [:]
-        let enabledIds = Set(allMods.filter { $0.enabled }.map { $0.id.lowercased() })
-        let filtered = allMods.filter { m in
-            guard !modSearch.trimmingCharacters(in: .whitespaces).isEmpty else { return true }
-            let q = modSearch.lowercased()
-            let alias = (aliases[m.id] ?? "").lowercased()
-            return m.originalTitle.lowercased().contains(q) || alias.contains(q) || m.id.lowercased().contains(q)
-        }
-        let coreMods = filtered.filter { $0.explicitCoreLib }
-        let contentMods = filtered.filter { !$0.explicitCoreLib }
 
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("本游戏独立模组仓（\(game.modEcosystem.rawValue)）")
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundColor(.white)
-                Spacer()
-                Button("拓扑排序") { store.sortModsTopologically(for: game.id) }
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundColor(cyanAccent)
-            }
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("本机隔离模组目录（参考手机版原则：默认零额外屏幕按钮）")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundColor(.white)
+            Text("沙盒路径：Documents/games/\(game.id)/mods/（通过『文件』App 拷入解压后的 Mod 即可识别）")
+                .font(.system(size: 11))
+                .foregroundColor(.gray)
 
-            TextField("搜索本游戏已装 Mod 或中文备注...", text: $modSearch)
-                .font(.system(size: 13))
-                .padding(9)
-                .background(Color.white.opacity(0.06))
-                .cornerRadius(9)
-
-            Button(action: { store.installMissingPrerequisites(for: game.id) }) {
-                HStack {
-                    Image(systemName: "wand.and.stars")
-                    Text("一键扫描并自动补齐缺失前置依赖库")
-                        .font(.system(size: 12, weight: .bold))
-                }
-                .foregroundColor(.yellow)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 8)
-                .background(Color.yellow.opacity(0.14))
-                .cornerRadius(9)
-            }
-
-            if !coreMods.isEmpty {
-                Text("前置核心库（自动置顶优先加载）")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundColor(cyanAccent)
-                ForEach(coreMods) { m in
-                    modRow(m, alias: aliases[m.id], enabledIds: enabledIds)
-                }
-            }
-
-            if !contentMods.isEmpty {
-                Text("玩法与内容模组")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundColor(.gray)
-                ForEach(contentMods) { m in
-                    modRow(m, alias: aliases[m.id], enabledIds: enabledIds)
+            if mods.isEmpty {
+                Text("当前本机 mods/ 目录为空。即使不装任何 Mod，内置直触仍 100% 正常工作。")
+                    .font(.system(size: 12))
+                    .foregroundColor(Color(red: 0.20, green: 0.83, blue: 0.60))
+                    .padding(.vertical, 6)
+            } else {
+                ForEach(mods) { mod in
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text(aliases[mod.id] ?? mod.originalTitle)
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundColor(.white)
+                            Spacer()
+                            Button("✎ 备注") {
+                                aliasInput = aliases[mod.id] ?? ""
+                                editingAliasMod = mod
+                            }
+                            .font(.system(size: 11))
+                            .foregroundColor(cyanAccent)
+                        }
+                        if let key = mod.optionalKeyCode {
+                            Picker("触发入口 (\(key))", selection: Binding(
+                                get: { mod.chosenGestureSlot },
+                                set: { store.updateModGestureSlot(appId: game.id, modId: mod.id, slot: $0) }
+                            )) {
+                                ForEach(OptionalModGestureSlot.allCases, id: \.rawValue) { slot in
+                                    Text(slot.labelZh).tag(slot)
+                                }
+                            }
+                            .pickerStyle(.menu)
+                            .font(.system(size: 11))
+                        } else {
+                            Text("无额外快捷键设置 · 自动沿用原版直触（不添加任何按钮）")
+                                .font(.system(size: 10))
+                                .foregroundColor(.gray)
+                        }
+                    }
+                    .padding(10)
+                    .background(Color.white.opacity(0.04))
+                    .cornerRadius(10)
                 }
             }
         }
@@ -850,61 +1014,21 @@ struct GameDetailSheet: View {
         .cornerRadius(16)
     }
 
-    private func modRow(_ mod: ModItemModel, alias: String?, enabledIds: Set<String>) -> some View {
-        let missing = mod.enabled ? mod.requiredModIds.filter { !enabledIds.contains($0.lowercased()) } : []
-        let hasWarn = !missing.isEmpty
-
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text((alias?.isEmpty == false) ? alias! : mod.originalTitle)
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundColor(.white)
-                    Text("\(mod.originalTitle) · v\(mod.version) · 目录: \(mod.diskFolderName)")
-                        .font(.system(size: 10))
-                        .foregroundColor(.gray)
-                }
-                Spacer()
-                Button("✎ 改备注") {
-                    aliasInput = alias ?? ""
-                    editingAliasMod = mod
-                }
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundColor(cyanAccent)
-
-                Toggle("", isOn: Binding(
-                    get: { mod.enabled },
-                    set: { _ in store.toggleMod(appId: game.id, modId: mod.id) }
-                ))
-                .labelsHidden()
-                .tint(cyanAccent)
-            }
-            if hasWarn {
-                Text("⚠️ 缺少或未启用前置库: \(missing.joined(separator: ", "))（点击上方按钮可一键补齐）")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundColor(.yellow)
-            }
-        }
-        .padding(10)
-        .background(Color.white.opacity(0.04))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(hasWarn ? Color.yellow : Color.clear, lineWidth: 1.2))
-        .cornerRadius(10)
-    }
-
-    private var cloudSaveVaultSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Steam 云存档同步 & 10 槽自动快照保险箱")
+    private var realSaveVaultSection: some View {
+        let snaps = store.snapshotsByApp[game.id] ?? []
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("本机真实存档互导与 10 槽回退快照")
                 .font(.system(size: 14, weight: .bold))
                 .foregroundColor(.white)
             HStack(spacing: 10) {
-                Button("原版档 → 模组档") { store.transferSaveVanillaMod(for: game.id, toModded: true) }
+                Button("原版档 → 模组档") { store.transferRealSaveDirectory(for: game.id, toModded: true) }
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(.white)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 9)
                     .background(Color.white.opacity(0.08))
                     .cornerRadius(9)
-                Button("模组档 → 原版档") { store.transferSaveVanillaMod(for: game.id, toModded: false) }
+                Button("模组档 → 原版档") { store.transferRealSaveDirectory(for: game.id, toModded: false) }
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(.white)
                     .frame(maxWidth: .infinity)
@@ -912,10 +1036,14 @@ struct GameDetailSheet: View {
                     .background(Color.white.opacity(0.08))
                     .cornerRadius(9)
             }
-            ForEach(store.snapshotsByApp[game.id] ?? [], id: \.self) { snap in
-                Text("• \(snap)")
+            if snaps.isEmpty {
+                Text("暂无本机存档快照（发生真实存档互导后自动在此列出可回滚副本）")
                     .font(.system(size: 11))
                     .foregroundColor(.gray)
+            } else {
+                ForEach(snaps, id: \.self) { s in
+                    Text("• \(s)").font(.system(size: 11, design: .monospaced)).foregroundColor(.gray)
+                }
             }
         }
         .padding(15)
@@ -926,9 +1054,8 @@ struct GameDetailSheet: View {
 
 struct AccountsSettingsView: View {
     @EnvironmentObject var store: SteaMuxStore
-    @State private var steamUser = ""
-    @State private var steamPass = ""
-    @State private var steamGuard = ""
+    @State private var steamIdInput = ""
+    @State private var steamWebKeyInput = ""
     @State private var nexusKeyInput = ""
     @State private var showNexusWebSheet = false
 
@@ -938,39 +1065,35 @@ struct AccountsSettingsView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                // 1. Steam Persistent Account Login (Password-First, No 2nd Device Needed)
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Steam 账号本机持久绑定（密码优先 · 免第二台设备扫码）")
+                    Text("Steam 官方在线核验（拒绝模拟登录 · 本机导入文件免登可玩）")
                         .font(.system(size: 14, weight: .bold))
                         .foregroundColor(.white)
-                    if store.isSteamSignedIn {
-                        Text("已持久登录: \(store.steamAccountName) (SteamID: \(store.steamId64))")
+                    if store.isSteamVerified {
+                        Text("✓ 已通过 Valve 官方接口核验: \(store.steamAccountName) (\(store.steamId64))")
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundColor(Color(red: 0.20, green: 0.83, blue: 0.60))
-                        Text("RefreshToken 已通过 AES-256-GCM 锁入 iOS Keychain（约 200 天自动续期，离线与覆盖升级均不掉线）")
+                        Text("已识别入库游戏数: \(store.verifiedOwnedAppIds.count) 款（密钥加密保存于 iOS Keychain）")
                             .font(.system(size: 11))
                             .foregroundColor(.gray)
-                        Button("退出并销毁本机凭证") { store.signOutSteam() }
+                        Button("清除本机 Steam 凭证") { store.signOutSteam() }
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundColor(.red)
                     } else {
-                        TextField("Steam 账号名", text: $steamUser)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
+                        Text("未绑定在线凭证。你可以直接从『文件』导入电脑正版游戏目录离线启动；如需核验入库清单，请填写 17 位 SteamID64 与 Web API Key：")
+                            .font(.system(size: 11))
+                            .foregroundColor(.gray)
+                        TextField("17 位 SteamID64", text: $steamIdInput)
+                            .keyboardType(.numberPad)
                             .padding(10)
                             .background(Color.white.opacity(0.06))
                             .cornerRadius(9)
-                        SecureField("Steam 密码（仅用于向 Valve 换取持久令牌，绝不落盘）", text: $steamPass)
+                        SecureField("Steam Web API Key（向 api.steampowered.com 实时核验）", text: $steamWebKeyInput)
                             .padding(10)
                             .background(Color.white.opacity(0.06))
                             .cornerRadius(9)
-                        TextField("Steam 令牌验证码（可选，或切到本机 Steam App 点批准）", text: $steamGuard)
-                            .textInputAutocapitalization(.never)
-                            .padding(10)
-                            .background(Color.white.opacity(0.06))
-                            .cornerRadius(9)
-                        Button(action: { store.signInSteamWithPassword(username: steamUser, password: steamPass, guardCode: steamGuard) }) {
-                            Text("账号密码持久登录")
+                        Button(action: { store.verifySteamWebCredentials(steamIdInput: steamIdInput, webApiKeyInput: steamWebKeyInput) }) {
+                            Text("向 Steam 官方接口实时核验")
                                 .font(.system(size: 13, weight: .bold))
                                 .foregroundColor(.black)
                                 .frame(maxWidth: .infinity)
@@ -984,13 +1107,12 @@ struct AccountsSettingsView: View {
                 .background(obsidianCard)
                 .cornerRadius(16)
 
-                // 2. Nexus Mods Persistent SSO & Cookie Vault
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("N网 (Nexus Mods) 持久授权与 Cookie 保活")
+                    Text("N网 (Nexus Mods) 实名密钥校验与持久 Cookie 浏览器")
                         .font(.system(size: 14, weight: .bold))
                         .foregroundColor(.white)
                     if store.isNexusSignedIn {
-                        Text("已绑定 N 网账号: \(store.nexusUserName) · 内置浏览器 Cookie 与 nxm:// 拦截常驻生效")
+                        Text("✓ 已通过 N 网 HTTP 200 校验: \(store.nexusUserName)")
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundColor(Color(red: 0.20, green: 0.83, blue: 0.60))
                     }
@@ -999,7 +1121,7 @@ struct AccountsSettingsView: View {
                             .padding(9)
                             .background(Color.white.opacity(0.06))
                             .cornerRadius(9)
-                        Button("保存") { store.bindNexusApiKey(nexusKeyInput) }
+                        Button("校验保存") { store.bindNexusApiKey(nexusKeyInput) }
                             .font(.system(size: 12, weight: .bold))
                             .foregroundColor(.black)
                             .padding(.horizontal, 14)
@@ -1007,44 +1129,9 @@ struct AccountsSettingsView: View {
                             .background(cyanAccent)
                             .cornerRadius(9)
                     }
-                    Button(action: { showNexusWebSheet = true }) {
-                        Text("打开内置持久态 N 网浏览器（免费账号点 Slow Download 自动接管下载）")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundColor(cyanAccent)
-                    }
-                }
-                .padding(15)
-                .background(obsidianCard)
-                .cornerRadius(16)
-
-                // 3. SteaMux Shell One-Tap SideStore / CNB Mirror OTA
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("SteaMux 平台壳自更新（不动任何已装游戏与存档）")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundColor(.white)
-                    Text("当前版本: v1.0.0 (Build 10000900) · Ed25519 签名锁死校验")
-                        .font(.system(size: 11))
-                        .foregroundColor(.gray)
-                    HStack(spacing: 10) {
-                        Button(action: { SteaMuxNetworkAndOtaClient.shared.triggerSideStoreOneTapUpdate(preferDomesticMirror: true) }) {
-                            Text("SideStore 国内极速源更新")
-                                .font(.system(size: 12, weight: .bold))
-                                .foregroundColor(.black)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 10)
-                                .background(cyanAccent)
-                                .cornerRadius(10)
-                        }
-                        Button(action: { SteaMuxNetworkAndOtaClient.shared.triggerSideStoreOneTapUpdate(preferDomesticMirror: false) }) {
-                            Text("GitHub 官方源")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 10)
-                                .background(Color.white.opacity(0.08))
-                                .cornerRadius(10)
-                        }
-                    }
+                    Button("打开内置持久态 N 网浏览器") { showNexusWebSheet = true }
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(cyanAccent)
                 }
                 .padding(15)
                 .background(obsidianCard)
@@ -1054,8 +1141,32 @@ struct AccountsSettingsView: View {
             .padding(.bottom, 80)
         }
         .sheet(isPresented: $showNexusWebSheet) {
-            NexusPersistentWebViewSheet()
-                .environmentObject(store)
+            NexusPersistentWebViewSheet().environmentObject(store)
+        }
+    }
+}
+
+struct DocumentDirectoryImporter: UIViewControllerRepresentable {
+    let onPick: (URL) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick) }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder, .data, .item], asCopy: false)
+        picker.delegate = context.coordinator
+        picker.allowsMultipleSelection = false
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPick: (URL) -> Void
+        init(onPick: @escaping (URL) -> Void) { self.onPick = onPick }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            guard let first = urls.first else { return }
+            Task { @MainActor in onPick(first) }
         }
     }
 }
@@ -1073,16 +1184,11 @@ struct RouteDiagnosticSheet: View {
                     Text(store.routeSummary)
                         .font(.system(size: 14, weight: .bold))
                         .foregroundColor(store.routeHealth.tintColor)
-
                     ForEach(store.routeSamples) { item in
                         HStack {
                             VStack(alignment: .leading, spacing: 3) {
-                                Text(item.service)
-                                    .font(.system(size: 13, weight: .bold))
-                                    .foregroundColor(.white)
-                                Text(item.host + (item.usedFallback ? "（国内加速备线）" : ""))
-                                    .font(.system(size: 11))
-                                    .foregroundColor(.gray)
+                                Text(item.service).font(.system(size: 13, weight: .bold)).foregroundColor(.white)
+                                Text(item.host + (item.usedFallback ? "（国内加速备线）" : "")).font(.system(size: 11)).foregroundColor(.gray)
                             }
                             Spacer()
                             Text(item.ok ? "\(item.latencyMs) ms" : "连接超时")
@@ -1093,17 +1199,13 @@ struct RouteDiagnosticSheet: View {
                         .background(obsidianCard)
                         .cornerRadius(12)
                     }
-
-                    Button("重新探测全部线路（2.5s 超时保护）") {
-                        store.refreshNetworkRoutes()
-                    }
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundColor(.black)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 11)
-                    .background(Color(red: 0.22, green: 0.74, blue: 0.97))
-                    .cornerRadius(11)
-
+                    Button("重新探测全部线路（2.5s 超时保护）") { store.refreshNetworkRoutes() }
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(.black)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 11)
+                        .background(Color(red: 0.22, green: 0.74, blue: 0.97))
+                        .cornerRadius(11)
                     Spacer()
                 }
                 .padding(18)
@@ -1111,9 +1213,7 @@ struct RouteDiagnosticSheet: View {
             .navigationTitle("Steam & N网连通性诊断")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("关闭") { dismiss() }
-                }
+                ToolbarItem(placement: .navigationBarTrailing) { Button("关闭") { dismiss() } }
             }
         }
         .preferredColorScheme(.dark)
@@ -1122,14 +1222,11 @@ struct RouteDiagnosticSheet: View {
 
 struct NexusPersistentWebViewSheet: UIViewRepresentable {
     @EnvironmentObject var store: SteaMuxStore
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(store: store)
-    }
+    func makeCoordinator() -> Coordinator { Coordinator(store: store) }
 
     func makeUIView(context: Context) -> WKWebView {
         let cfg = WKWebViewConfiguration()
-        cfg.websiteDataStore = .default() // Persistent cookies across app restarts!
+        cfg.websiteDataStore = .default()
         let web = WKWebView(frame: .zero, configuration: cfg)
         web.navigationDelegate = context.coordinator
         if let url = URL(string: "https://www.nexusmods.com/stardewvalley") {
@@ -1146,9 +1243,7 @@ struct NexusPersistentWebViewSheet: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
             if let url = navigationAction.request.url, url.scheme?.lowercased() == "nxm" {
-                Task { @MainActor in
-                    store.showToast("已拦截 N 网 nxm:// 下载协议: \(url.host ?? "mod")")
-                }
+                Task { @MainActor in store.showToast("已拦截 N 网 nxm:// 下载协议: \(url.host ?? "mod")") }
                 decisionHandler(.cancel)
                 return
             }

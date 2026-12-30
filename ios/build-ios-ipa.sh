@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Native iOS ARM64 builder for SteaMux (com.xinna.steamux)
-# Produces an ad-hoc signed arm64 IPA (<5MB shell, <40ms cold boot) ready for SideStore / AltStore / Sideloadly.
+# Compiles C11 binary inspectors + engine host bridge and de-mocked SwiftUI hall + direct-touch sandboxes.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -31,7 +31,7 @@ echo -n "APPL????" > "${APP_DIR}/PkgInfo"
 echo "[1/4] Rendering Spatial Obsidian AppIcons via CoreGraphics..."
 swift "${REPO_ROOT}/scripts/gen_steamux_icon.swift" ios-appdir "${APP_DIR}"
 
-echo "[2/4] Compiling C11 Engine & Unity Header Surgery Bridge (arm64-apple-ios16.0)..."
+echo "[2/4] Compiling C11 Binary Verifiers & Engine Bridge (arm64-apple-ios16.0)..."
 xcrun --sdk iphoneos clang -O2 -std=c11 -Wall -Wextra \
   -isysroot "${SDK_PATH}" \
   -target arm64-apple-ios16.0 \
@@ -39,15 +39,16 @@ xcrun --sdk iphoneos clang -O2 -std=c11 -Wall -Wextra \
   -c "${SCRIPT_DIR}/SteaMuxiOS/SteaMuxEngineBridge.c" \
   -o "${WORK}/SteaMuxEngineBridge.o"
 
-echo "[3/4] Compiling Native SwiftUI SteaMux Hall & Mod Engine (arm64-apple-ios16.0)..."
+echo "[3/4] Compiling Native SwiftUI SteaMux Hall, Real Verifiers & Direct-Touch Harnesses (arm64-apple-ios16.0)..."
 xcrun --sdk iphoneos swiftc -O \
   -sdk "${SDK_PATH}" \
   -target arm64-apple-ios16.0 \
   -parse-as-library \
   -import-objc-header "${SCRIPT_DIR}/SteaMuxiOS/SteaMuxEngineBridge.h" \
-  -framework UIKit -framework SwiftUI -framework Foundation -framework Security -framework CryptoKit -framework WebKit -framework CoreGraphics \
+  -framework UIKit -framework SwiftUI -framework Foundation -framework Security -framework CryptoKit -framework WebKit -framework CoreGraphics -framework UniformTypeIdentifiers \
   "${SCRIPT_DIR}/SteaMuxiOS/SteaMuxModels.swift" \
   "${SCRIPT_DIR}/SteaMuxiOS/SteaMuxSecurityAndNet.swift" \
+  "${SCRIPT_DIR}/SteaMuxiOS/SteaMuxTouchSandboxViews.swift" \
   "${SCRIPT_DIR}/SteaMuxiOS/SteaMuxAppViews.swift" \
   "${WORK}/SteaMuxEngineBridge.o" \
   -o "${APP_DIR}/SteaMuxiOS"
