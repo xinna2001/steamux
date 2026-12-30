@@ -16,6 +16,11 @@ name: Build and Release SteaMux (iOS & Android Dual-Origin)
         required: false
         type: boolean
         default: false
+      reuse_run_id:
+        description: 'Optional verified workflow Run ID to promote without rebuilding'
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: write
@@ -44,6 +49,7 @@ jobs:
     name: Build Signed SteaMux Android APK (arm64 / Multi-Process)
     runs-on: ubuntu-24.04
     needs: unit-and-hygiene-tests
+    if: ${{ !inputs.reuse_run_id }}
     steps:
       - uses: actions/checkout@v4
 
@@ -153,6 +159,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 90
     needs: unit-and-hygiene-tests
+    if: ${{ !inputs.reuse_run_id }}
     steps:
       - uses: actions/checkout@v4
 
@@ -265,17 +272,36 @@ jobs:
     name: Sign Manifest & Publish to CNB Domestic Mirror + GitHub Releases
     runs-on: ubuntu-24.04
     needs: [unit-and-hygiene-tests, build-steamux-android, build-steamux-ios]
-    if: github.event_name == 'workflow_dispatch' && (inputs.publish_release == true || inputs.publish_release == 'true')
+    if: >-
+      always() &&
+      needs.unit-and-hygiene-tests.result == 'success' &&
+      (needs.build-steamux-android.result == 'success' || needs.build-steamux-android.result == 'skipped') &&
+      (needs.build-steamux-ios.result == 'success' || needs.build-steamux-ios.result == 'skipped') &&
+      github.event_name == 'workflow_dispatch' &&
+      (inputs.publish_release == true || inputs.publish_release == 'true')
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Download All Verified Build Artifacts
+      - name: Download Verified Build Artifacts (Current Run)
+        if: ${{ !inputs.reuse_run_id }}
         uses: actions/download-artifact@v4
         with:
           path: release-staging
           merge-multiple: true
+
+      - name: Download Verified Build Artifacts (Promoted Run)
+        if: ${{ inputs.reuse_run_id != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PROMOTED_RUN_ID: ${{ inputs.reuse_run_id }}
+        run: |
+          set -euo pipefail
+          gh run download "$PROMOTED_RUN_ID" -R "$GITHUB_REPOSITORY" -D release-staging-raw
+          mkdir -p release-staging
+          find release-staging-raw -type f -exec mv -f {} release-staging/ \;
+          ls -lh release-staging/
 
       - name: Sign Ed25519 Manifest, Sync CNB Mirror & Create GitHub Release
         env:
