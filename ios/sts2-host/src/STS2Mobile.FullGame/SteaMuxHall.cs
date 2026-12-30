@@ -99,6 +99,8 @@ public sealed partial class SteaMuxHall : Control
 
     // Bottom sheet layer
     private Control _sheetLayer = null!;
+    private VBoxContainer _sheetAlign = null!;
+    private PanelContainer _sheetPanel = null!;
     private VBoxContainer _sheetContent = null!;
     private Label? _authStatusLabel;
     private TextureRect? _authQrTexture;
@@ -252,16 +254,17 @@ public sealed partial class SteaMuxHall : Control
         dimmer.Pressed += CloseSheet;
         _sheetLayer.AddChild(dimmer);
 
-        var sheetAlign = new VBoxContainer
+        _sheetAlign = new VBoxContainer
         {
             AnchorRight = 1,
             AnchorBottom = 1,
             Alignment = BoxContainer.AlignmentMode.End,
             MouseFilter = MouseFilterEnum.Ignore,
         };
-        var sheetPanel = new PanelContainer
+        _sheetPanel = new PanelContainer
         {
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
+            SizeFlagsVertical = SizeFlags.ShrinkEnd,
             MouseFilter = MouseFilterEnum.Stop,
         };
         var sheetStyle = new StyleBoxFlat
@@ -278,7 +281,7 @@ public sealed partial class SteaMuxHall : Control
             AntiAliasing = true,
             AntiAliasingSize = 1.5f,
         };
-        sheetPanel.AddThemeStyleboxOverride("panel", sheetStyle);
+        _sheetPanel.AddThemeStyleboxOverride("panel", sheetStyle);
 
         var sheetOuter = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
         sheetOuter.AddThemeConstantOverride("separation", 24);
@@ -288,12 +291,16 @@ public sealed partial class SteaMuxHall : Control
         handleCenter.AddChild(handleBar);
         sheetOuter.AddChild(handleCenter);
 
-        _sheetContent = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
+        _sheetContent = new VBoxContainer
+        {
+            CustomMinimumSize = new Vector2(880, 0),
+            SizeFlagsHorizontal = SizeFlags.ExpandFill,
+        };
         _sheetContent.AddThemeConstantOverride("separation", 24);
         sheetOuter.AddChild(_sheetContent);
-        sheetPanel.AddChild(sheetOuter);
-        sheetAlign.AddChild(sheetPanel);
-        _sheetLayer.AddChild(sheetAlign);
+        _sheetPanel.AddChild(sheetOuter);
+        _sheetAlign.AddChild(_sheetPanel);
+        _sheetLayer.AddChild(_sheetAlign);
         AddChild(_sheetLayer);
 
         // Busy Overlay
@@ -390,6 +397,22 @@ public sealed partial class SteaMuxHall : Control
         _busyOverlay.Visible = true;
     }
 
+    private void PresentSheet()
+    {
+        _sheetLayer.Visible = true;
+        _sheetAlign.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
+        _sheetPanel.ResetSize();
+        _sheetAlign.QueueSort();
+        Callable.From(() =>
+        {
+            if (_sheetLayer.Visible)
+            {
+                _sheetPanel.ResetSize();
+                _sheetAlign.QueueSort();
+            }
+        }).CallDeferred();
+    }
+
     public void CloseSheet()
     {
         bool wasAuthOpen = _isAuthSheetOpen;
@@ -435,7 +458,7 @@ public sealed partial class SteaMuxHall : Control
             onConfirm();
         }));
         _sheetContent.AddChild(MakeSheetCancelTextButton("取消", CloseSheet));
-        _sheetLayer.Visible = true;
+        PresentSheet();
     }
 
     public void UpdateDownloadUiOnly(double fraction, string title, string detail)
@@ -796,7 +819,7 @@ public sealed partial class SteaMuxHall : Control
     {
         var card = new PanelContainer
         {
-            CustomMinimumSize = new Vector2(0, 696),
+            CustomMinimumSize = new Vector2(0, 660),
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
             ClipChildren = CanvasItem.ClipChildrenMode.AndDraw,
         };
@@ -805,8 +828,8 @@ public sealed partial class SteaMuxHall : Control
         var stack = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill, SizeFlagsVertical = SizeFlags.ExpandFill };
         stack.AddThemeConstantOverride("separation", 0);
 
-        // Clean 2:3 Poster Area — ZERO corner badge pills over poster art, proportioned so Row 2 title fits above tab bar!
-        var artHost = BuildPosterArtworkControl(game, minHeight: 566f, showPlaceholderText: true);
+        // Clean 2:3 Poster Area — ZERO corner badge pills over poster art, proportioned so Row 2 title + subtitle fit cleanly above tab bar!
+        var artHost = BuildPosterArtworkControl(game, minHeight: 530f, showPlaceholderText: true);
         artHost.SizeFlagsVertical = SizeFlags.ExpandFill;
         stack.AddChild(artHost);
 
@@ -1869,7 +1892,7 @@ public sealed partial class SteaMuxHall : Control
             _launcher.HallInstallWorkshopItemAsync(appId, item.Id).FireAndForget("Install workshop");
         }));
         _sheetContent.AddChild(MakeSheetCancelTextButton("取消", CloseSheet));
-        _sheetLayer.Visible = true;
+        PresentSheet();
     }
 
     public void SetWorkshopLoading(uint appId, string accountKey, int requestToken, string message)
@@ -2107,7 +2130,7 @@ public sealed partial class SteaMuxHall : Control
         _sheetContent.AddChild(MakeSheetPrimaryButton(up ? "备份并上传" : "备份并下载",
             () => _launcher.HallExecuteCloudTransferAsync(preview).FireAndForget("Execute cloud transfer")));
         _sheetContent.AddChild(MakeSheetCancelTextButton("取消", CloseSheet));
-        _sheetLayer.Visible = true;
+        PresentSheet();
     }
 
     private static Control MakeCloudCompareRow(SteaMuxIconKind icon, string title, string timeText, string rightSummary)
@@ -2141,7 +2164,7 @@ public sealed partial class SteaMuxHall : Control
         {
             _sheetContent.AddChild(MakeShieldNote($"《{game.TitleZh}》游戏本体、所购 DLC 与已安装模组均已是最新版本。"));
             _sheetContent.AddChild(MakeSheetPrimaryButton("知道了", CloseSheet));
-            _sheetLayer.Visible = true;
+            PresentSheet();
             return;
         }
 
@@ -2223,7 +2246,7 @@ public sealed partial class SteaMuxHall : Control
         });
         RefreshCtaText();
         _sheetContent.AddChild(primaryBtn);
-        _sheetLayer.Visible = true;
+        PresentSheet();
     }
 
     private static Control MakeLeftCheckboxRow(string title, string sub, string rightSize, bool initial, Action<bool> onChanged)
@@ -2322,7 +2345,7 @@ public sealed partial class SteaMuxHall : Control
         _sheetContent.AddChild(MakeSheetPrimaryButton("导出已合包目录到系统文件",
             () => _launcher.HallExportMergedDepotAsync(appId).FireAndForget("Export merged depot")));
         _sheetContent.AddChild(MakeSheetCancelTextButton("关闭", CloseSheet));
-        _sheetLayer.Visible = true;
+        PresentSheet();
     }
 
     /// <summary>ARMux-style Dual-Origin (CNB + GitHub) Ed25519 Verified Self-Update Sheet.</summary>
@@ -2338,7 +2361,9 @@ public sealed partial class SteaMuxHall : Control
 
         string subtitle = u.HasUpdate && !string.IsNullOrEmpty(u.LatestVersion)
             ? $"发现经过 Ed25519 签名校验的新版本 v{u.LatestVersion.TrimStart('v', 'V')}。"
-            : $"当前版本 v{u.CurrentVersion}  ·  双源签名校验（{u.RouteLabel}）";
+            : (u.State is "idle" or "checking"
+                ? $"当前版本 v{u.CurrentVersion}  ·  CNB 国内源与 GitHub 双源签名校验"
+                : $"当前版本 v{u.CurrentVersion}  ·  已验证线路：{u.RouteLabel}");
         _sheetContent.AddChild(MakeSheetHeader("SteaMux 版本更新", subtitle));
 
         var infoCard = new PanelContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
@@ -2355,7 +2380,10 @@ public sealed partial class SteaMuxHall : Control
         infoCard.AddChild(col);
         _sheetContent.AddChild(infoCard);
 
-        _sheetContent.AddChild(MakeShieldNote($"线路状态：{u.RouteLabel}  ·  Ed25519 清单防篡改保护"));
+        string routeSummary = u.State == "idle"
+            ? "线路状态：待检测（点下方检查时优先探测 CNB 国内源，失败自动回退 GitHub）"
+            : $"线路状态：{u.RouteLabel}  ·  Ed25519 清单防篡改保护";
+        _sheetContent.AddChild(MakeShieldNote(routeSummary));
 
         if (u.HasUpdate)
         {
@@ -2381,7 +2409,7 @@ public sealed partial class SteaMuxHall : Control
             SteaMuxExternalLinks.OpenReleases();
         }, SteaMuxIconKind.ExternalLink, height: 116f, radius: 26));
         _sheetContent.AddChild(MakeSheetCancelTextButton("关闭", CloseSheet));
-        _sheetLayer.Visible = true;
+        PresentSheet();
     }
 
     private void OpenStorageInfoSheet()
@@ -2400,7 +2428,7 @@ public sealed partial class SteaMuxHall : Control
         _sheetContent.AddChild(MakeSheetHeader("手机存储空间", snap.HasError ? "部分目录统计受限，请稍后重试。" : "各项存储相互物理隔离，互不覆盖。"));
         _sheetContent.AddChild(MakeLabel(body, 30, InkSecondary, wrap: true));
         _sheetContent.AddChild(MakeSheetPrimaryButton("知道了", CloseSheet));
-        _sheetLayer.Visible = true;
+        PresentSheet();
     }
 
     /// <summary>13: 备份与恢复 Bottom Sheet.</summary>
@@ -2448,7 +2476,7 @@ public sealed partial class SteaMuxHall : Control
         _sheetContent.AddChild(MakeSheetPrimaryButton("备份当前进度",
             () => _launcher.HallCreateManualBackupAsync(appId).FireAndForget("Create manual backup")));
         _sheetContent.AddChild(MakeSheetCancelTextButton("关闭", CloseSheet));
-        _sheetLayer.Visible = true;
+        PresentSheet();
     }
 
     /// <summary>14: 导入游戏文件 Bottom Sheet.</summary>
@@ -2466,7 +2494,7 @@ public sealed partial class SteaMuxHall : Control
         _sheetContent.AddChild(MakeSheetPrimaryButton("选择正版游戏 ZIP 压缩包",
             () => _launcher.HallOpenFilePicker(appId, SteaMuxPickMode.GameZip)));
         _sheetContent.AddChild(MakeSheetCancelTextButton("取消", CloseSheet));
-        _sheetLayer.Visible = true;
+        PresentSheet();
     }
 
     /// <summary>15: 导入这份存档？ Bottom Sheet.</summary>
@@ -2495,7 +2523,7 @@ public sealed partial class SteaMuxHall : Control
             PickedModImport.Discard(inspection.ArchivePath);
             CloseSheet();
         }));
-        _sheetLayer.Visible = true;
+        PresentSheet();
     }
 
     /// <summary>17: 登录 Steam Interactive Password / QR / Guard Sheet.</summary>
@@ -2567,7 +2595,7 @@ public sealed partial class SteaMuxHall : Control
             _launcher.HallCancelActiveOperation();
             CloseSheet();
         }));
-        _sheetLayer.Visible = true;
+        PresentSheet();
     }
 
     public void UpdateAuthSheetStatus(string text, bool spinning, bool isError = false)
@@ -2602,7 +2630,7 @@ public sealed partial class SteaMuxHall : Control
         var game = SteaMuxCatalog.Find(appId);
         _sheetContent.AddChild(MakeSheetHeader(
             "当前账号未拥有这款游戏",
-            $"Steam 返回当前登录账号尚未入库《{game.TitleZh}》。请切换为购买了该游戏的账号，或在「导入与设置」中导入本地正版文件。"));
+            $"当前登录的 Steam 账号尚未入库《{game.TitleZh}》。请切换为购买了该游戏的账号，或在「导入与设置」中导入本地正版文件。"));
 
         var miniGameCard = new PanelContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
         miniGameCard.AddThemeStyleboxOverride("panel", Box(BgSheetCard, BorderSheet, 2, 26, 24, 20));
@@ -2633,7 +2661,7 @@ public sealed partial class SteaMuxHall : Control
             SteaMuxExternalLinks.OpenSteamStore(appId);
         }, SteaMuxIconKind.ExternalLink, height: 118f, radius: 26));
         _sheetContent.AddChild(MakeSheetCancelTextButton("关闭", CloseSheet));
-        _sheetLayer.Visible = true;
+        PresentSheet();
     }
 
     private void OpenAccountManageSheet()
@@ -2666,7 +2694,7 @@ public sealed partial class SteaMuxHall : Control
         actions.AddChild(outBtn);
         _sheetContent.AddChild(actions);
         _sheetContent.AddChild(MakeSheetCancelTextButton("关闭", CloseSheet));
-        _sheetLayer.Visible = true;
+        PresentSheet();
     }
 
     private void OpenSimpleInfoSheet(string title, string bodyText)
@@ -2675,7 +2703,7 @@ public sealed partial class SteaMuxHall : Control
         _sheetContent.AddChild(MakeSheetHeader(title, ""));
         _sheetContent.AddChild(MakeLabel(bodyText, 30, InkSecondary, wrap: true));
         _sheetContent.AddChild(MakeSheetPrimaryButton("知道了", CloseSheet));
-        _sheetLayer.Visible = true;
+        PresentSheet();
     }
 
     // =========================================================================
@@ -2807,6 +2835,8 @@ public sealed partial class SteaMuxHall : Control
             var mockCmp = CloudSaveComparison.Compare(mockLocal, [new SaveFileState("profile_1/progress.save", "d4e5f6", 28672, now.AddHours(-5))]);
             OpenCloudConfirmSheet(new SteaMuxCloudPreview(tourAcct, true, SaveSetKind.Modded, mockCmp, localSummary, 1, 0, mockLocal, mockCloud));
             await CaptureAsync("07-cloud-sheet.png");
+            CloseSheet();
+            await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
 
             OpenCloudConfirmSheet(new SteaMuxCloudPreview(tourAcct, false, SaveSetKind.Modded, mockCmp, localSummary, 1, 0, mockLocal, mockCloud));
             await CaptureAsync("08-cloud-download-sheet.png");
@@ -2915,8 +2945,8 @@ public sealed partial class SteaMuxHall : Control
             await CaptureAsync("19-self-update-sheet.png");
             CloseSheet();
 
-            // 20: Landscape In-Game Direct-Touch & Safe-Area Reference Spec (1920x886 PNG)
-            SaveLandscapeTouchReferencePng(System.IO.Path.Combine(tourDir, "20-in-game-touch-reference.png"));
+            // 20: Landscape In-Game Direct-Touch & Safe-Area Reference Spec (1600x740 Annotated PNG)
+            await CaptureLandscapeTouchReferenceAsync(System.IO.Path.Combine(tourDir, "20-in-game-touch-reference.png"));
 
             _launcher.DisableTourSandbox();
             Rebuild();
@@ -2936,41 +2966,88 @@ public sealed partial class SteaMuxHall : Control
         GetTree().Quit(0);
     }
 
-    private static void SaveLandscapeTouchReferencePng(string outPath)
+    private async Task CaptureLandscapeTouchReferenceAsync(string outPath)
     {
-        const int w = 1600, h = 740;
-        using var img = Image.CreateEmpty(w, h, false, Image.Format.Rgba8);
-        img.Fill(new Color("05080e"));
-
-        static void FillBox(Image target, int x0, int y0, int bw, int bh, Color fill, Color border)
+        var svp = new SubViewport
         {
-            int x1 = Math.Min(target.GetWidth(), x0 + bw);
-            int y1 = Math.Min(target.GetHeight(), y0 + bh);
-            for (int y = Math.Max(0, y0); y < y1; y++)
+            Size = new Vector2I(1600, 740),
+            RenderTargetUpdateMode = SubViewport.UpdateMode.Always,
+            TransparentBg = false,
+        };
+        var root = new Control
+        {
+            CustomMinimumSize = new Vector2(1600, 740),
+            Size = new Vector2(1600, 740),
+        };
+        root.AddChild(new ColorRect
+        {
+            Color = new Color("05080e"),
+            Position = Vector2.Zero,
+            Size = new Vector2(1600, 740),
+        });
+
+        static PanelContainer MakeZone(float x, float y, float w, float h, Color fill, Color border, int radius, string title, string sub, Color titleColor)
+        {
+            var p = new PanelContainer
             {
-                for (int x = Math.Max(0, x0); x < x1; x++)
-                {
-                    bool edge = (x - x0) < 2 || (x1 - 1 - x) < 2 || (y - y0) < 2 || (y1 - 1 - y) < 2;
-                    target.SetPixel(x, y, edge ? border : fill);
-                }
+                Position = new Vector2(x, y),
+                CustomMinimumSize = new Vector2(w, h),
+                Size = new Vector2(w, h),
+            };
+            p.AddThemeStyleboxOverride("panel", Box(fill, border, 2, radius, 16, 12));
+            var center = new CenterContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill, SizeFlagsVertical = SizeFlags.ExpandFill };
+            var col = new VBoxContainer { Alignment = BoxContainer.AlignmentMode.Center };
+            col.AddThemeConstantOverride("separation", 6);
+            var t = MakeLabel(title, 26, titleColor, bold: true);
+            t.HorizontalAlignment = HorizontalAlignment.Center;
+            col.AddChild(t);
+            if (!string.IsNullOrEmpty(sub))
+            {
+                var s = MakeLabel(sub, 20, InkSecondary);
+                s.HorizontalAlignment = HorizontalAlignment.Center;
+                col.AddChild(s);
             }
+            center.AddChild(col);
+            p.AddChild(center);
+            return p;
         }
 
-        // Dynamic Island left safe-area guard + Home Indicator bottom safe-area guard
-        FillBox(img, 24, 210, 56, 320, new Color("0f172a"), new Color("334155"));
-        FillBox(img, 540, h - 22, 520, 8, new Color("475569"), new Color("475569"));
-        // Pure-vanilla battle arena & direct-touch card tray (zero extra cheat buttons)
-        FillBox(img, 110, 44, w - 220, 430, new Color("0b1320"), new Color("1e3a5f"));
+        var topTitle = MakeLabel("20 · 《杀戮尖塔 2》横屏原生直触与安全区规范（纯原版界面 · 零额外悬浮作弊球）", 26, InkPrimary, bold: true);
+        topTitle.Position = new Vector2(104, 16);
+        root.AddChild(topTitle);
+
+        root.AddChild(MakeZone(18, 190, 72, 340, new Color("0f172a"), new Color("334155"), 22, "灵动岛", "安全区", InkSecondary));
+        root.AddChild(MakeZone(104, 62, 1392, 396, new Color("0b1320"), new Color("1e3a5f"), 24,
+            "纯原版战斗与怪物意图舞台",
+            "单指点按查看详情与选中目标  ·  保持 PC 原版 HUD 纯净无遮挡",
+            Cyan));
+
         for (int c = 0; c < 5; c++)
         {
-            int cx = 310 + c * 204;
-            int cy = c == 2 ? 468 : 504;
-            Color bdr = c == 2 ? new Color("2ecc8f") : new Color("38bdf8");
-            FillBox(img, cx, cy, 176, 200, new Color("111c2b"), bdr);
+            float cx = 278 + c * 208;
+            float cy = c == 2 ? 468 : 496;
+            bool raised = c == 2;
+            root.AddChild(MakeZone(
+                cx, cy, 188, 196,
+                raised ? EmeraldCardBg : new Color("111c2b"),
+                raised ? Emerald : new Color("38bdf8"),
+                18,
+                raised ? "选中抬起" : $"手牌 {c + 1}",
+                raised ? "上滑直接打出" : "单指点选预览",
+                raised ? Emerald : InkPrimary));
         }
-        // End-turn guarded pill on right
-        FillBox(img, w - 250, 412, 180, 68, new Color("0e261e"), new Color("2ecc8f"));
+
+        root.AddChild(MakeZone(1292, 374, 184, 70, new Color("0e261e"), Emerald, 20, "结束回合", "防误触内缩", Emerald));
+        root.AddChild(MakeZone(520, 706, 560, 24, new Color("1e293b"), new Color("475569"), 12, "", "", InkMuted));
+
+        svp.AddChild(root);
+        AddChild(svp);
+        for (int f = 0; f < 4; f++)
+            await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+        using var img = svp.GetTexture().GetImage();
         img.SavePng(outPath);
+        RemoveChild(svp);
+        svp.QueueFree();
     }
 
     // =========================================================================
@@ -3412,7 +3489,16 @@ public sealed partial class SteaMuxHall : Control
         var l = LauncherTheme.Text(text, bold ? LauncherTheme.BodyStrong : LauncherTheme.Body, size, color);
         if (wrap)
         {
-            l.AutowrapMode = TextServer.AutowrapMode.WordSmart;
+            bool hasCjk = false;
+            foreach (char ch in text)
+            {
+                if (ch >= '\u2e80')
+                {
+                    hasCjk = true;
+                    break;
+                }
+            }
+            l.AutowrapMode = hasCjk ? TextServer.AutowrapMode.Arbitrary : TextServer.AutowrapMode.WordSmart;
             l.AddThemeConstantOverride("line_spacing", 6);
         }
         return l;

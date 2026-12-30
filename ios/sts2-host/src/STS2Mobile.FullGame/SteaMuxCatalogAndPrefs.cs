@@ -210,7 +210,7 @@ public sealed class SteaMuxSelfUpdater
     public string CurrentVersion { get; private set; } = AppAbout.Version()?.Version ?? "1.0.1";
     public string LatestVersion { get; private set; } = "";
     public string ReleaseTag { get; private set; } = "";
-    public string RouteLabel { get; private set; } = "CNB 国内极速源";
+    public string RouteLabel { get; private set; } = "待检测（优先 CNB 国内源）";
     public bool PreferCnb { get; set; } = true;
     public string Message { get; private set; } = "";
 
@@ -219,6 +219,7 @@ public sealed class SteaMuxSelfUpdater
         try
         {
             State = "checking";
+            RouteLabel = "正在探测双源...";
             AppAbout.StartUpdateCheck();
             Poll();
         }
@@ -269,7 +270,12 @@ public sealed class SteaMuxSelfUpdater
             if (!string.IsNullOrEmpty(nextCur)) CurrentVersion = nextCur;
             LatestVersion = nextLatest;
             ReleaseTag = nextTag;
-            if (!string.IsNullOrEmpty(nextRoute)) RouteLabel = nextRoute;
+            if (nextState == "idle")
+                RouteLabel = "待检测（优先 CNB 国内源）";
+            else if (nextState == "checking")
+                RouteLabel = "正在探测双源...";
+            else if (!string.IsNullOrEmpty(nextRoute))
+                RouteLabel = nextRoute;
             PreferCnb = nextPreferCnb;
             Message = nextMsg;
             return changed;

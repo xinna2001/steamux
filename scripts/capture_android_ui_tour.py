@@ -36,8 +36,6 @@ def wait_boot_ready(timeout_sec: int = 120) -> None:
         if adb_shell("getprop sys.boot_completed", check=False) == "1":
             break
         time.sleep(2)
-    adb_shell("wm size 1080x2400", check=False)
-    adb_shell("wm density 420", check=False)
     adb_shell("settings put global window_animation_scale 0", check=False)
     adb_shell("settings put global transition_animation_scale 0", check=False)
     adb_shell("settings put global animator_duration_scale 0", check=False)
@@ -105,7 +103,21 @@ def tap_by_label(substrings: list[str], *, prefer_bottom: bool = False) -> tuple
 
 
 def screencap(out_path: pathlib.Path) -> dict[str, object]:
-    data = adb("exec-out", "screencap", "-p").stdout
+    data = b""
+    for _ in range(3):
+        adb("wait-for-device", check=False)
+        res = adb("exec-out", "screencap", "-p", check=False)
+        if res.returncode == 0 and len(res.stdout) >= 1024 and res.stdout[:8] == b"\x89PNG\r\n\x1a\n":
+            data = res.stdout
+            break
+        adb_shell("screencap -p /sdcard/steamux_cap.png", check=False)
+        pull = adb("pull", "/sdcard/steamux_cap.png", str(out_path), check=False)
+        if pull.returncode == 0 and out_path.is_file():
+            cand = out_path.read_bytes()
+            if len(cand) >= 1024 and cand[:8] == b"\x89PNG\r\n\x1a\n":
+                data = cand
+                break
+        time.sleep(1.0)
     if len(data) < 1024 or data[:8] != b"\x89PNG\r\n\x1a\n":
         raise RuntimeError(f"Invalid PNG screencap for {out_path.name} ({len(data)} bytes)")
     out_path.write_bytes(data)
