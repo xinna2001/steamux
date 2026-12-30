@@ -224,9 +224,14 @@ jobs:
             exit 1
           fi
 
-          # Record exact IPA slimming metrics + capture real Godot 4.5.1 rendered 1080x2340 UI screenshots
+          # Record exact IPA slimming metrics + extract packaged AppIcon proof + capture 19 real iOS Simulator screens
           TOUR_DIR="$PWD/artifacts/ui-tour-shots"
           mkdir -p "$TOUR_DIR"
+          if [[ -f "$APP_BUNDLE/AppIcon76x76@2x~ipad.png" ]]; then
+            cp "$APP_BUNDLE/AppIcon76x76@2x~ipad.png" "$TOUR_DIR/icon-from-built-ipa-152.png"
+          elif [[ -f "$APP_BUNDLE/AppIcon60x60@2x.png" ]]; then
+            cp "$APP_BUNDLE/AppIcon60x60@2x.png" "$TOUR_DIR/icon-from-built-ipa-120.png"
+          fi
           python3 - "$OUT_IPA" "$APP_BUNDLE" "$TOUR_DIR/ipa-size-report.json" <<'PY'
           import json, pathlib, sys
           ipa_p, app_p, out_p = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])

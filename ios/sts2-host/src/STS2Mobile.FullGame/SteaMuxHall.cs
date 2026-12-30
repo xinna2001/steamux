@@ -703,8 +703,14 @@ public sealed partial class SteaMuxHall : Control
         contentPad.AddThemeConstantOverride("margin_bottom", 30);
 
         var outerCol = new VBoxContainer { SizeFlagsVertical = SizeFlags.ExpandFill };
-        string topStatus = installed ? "● 最近游玩  ·  已保存到手机" : "● 正版直连  ·  已保存到手机";
-        outerCol.AddChild(MakeLabel(topStatus, 28, Emerald, bold: true));
+        string topStatus = installed ? "● 最近游玩  ·  已保存到手机" : "● 正版直连  ·  手机独立存档";
+        var topBadge = new PanelContainer { SizeFlagsHorizontal = SizeFlags.ShrinkBegin };
+        topBadge.AddThemeStyleboxOverride("panel", Box(
+            new Color(7f / 255f, 12f / 255f, 19f / 255f, 0.76f),
+            new Color("1e3d35"),
+            2, 99, 20, 8));
+        topBadge.AddChild(MakeLabel(topStatus, 26, new Color("6ee7b7"), bold: true));
+        outerCol.AddChild(topBadge);
         outerCol.AddChild(new Control { SizeFlagsVertical = SizeFlags.ExpandFill, MouseFilter = MouseFilterEnum.Ignore });
 
         var bottomRow = new HBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
@@ -832,9 +838,22 @@ public sealed partial class SteaMuxHall : Control
         var posterTex = _launcher.HallArt.TryGetOrFetch(game.AppId, hero: false, Rebuild);
         if (posterTex != null)
         {
+            Texture2D displayTex = posterTex;
+            if (compactSquircle && minHeight <= 261f && (game.AppId == 413150 || game.AppId == 1942280))
+            {
+                int pw = posterTex.GetWidth(), ph = posterTex.GetHeight();
+                if (ph > pw && pw > 0)
+                {
+                    displayTex = new AtlasTexture
+                    {
+                        Atlas = posterTex,
+                        Region = new Rect2(0, ph - pw, pw, pw),
+                    };
+                }
+            }
             host.AddChild(new TextureRect
             {
-                Texture = posterTex,
+                Texture = displayTex,
                 ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize,
                 StretchMode = TextureRect.StretchModeEnum.KeepAspectCovered,
                 AnchorRight = 1,
@@ -893,6 +912,8 @@ public sealed partial class SteaMuxHall : Control
         Rebuild();
     }
 
+    private bool _tourPreviewDownloading;
+
     // =========================================================================
     // 03 & 05: 游戏详情 (全宽渐隐 Hero + 悬浮 < 游戏库 + 2:3 迷你海报 + 原位下载卡片 + 极简无框图标三行)
     // =========================================================================
@@ -900,7 +921,7 @@ public sealed partial class SteaMuxHall : Control
     {
         var game = SteaMuxCatalog.Find(_selectedAppId);
         bool installed = _launcher.HallIsAppInstalled(game.AppId);
-        bool downloading = _launcher.HallIsAppDownloading(game.AppId);
+        bool downloading = _tourPreviewDownloading || _launcher.HallIsAppDownloading(game.AppId);
         bool hasPending = _launcher.HallHasAppPendingDownload(game.AppId);
 
         // 1. Full-Bleed Top Hero Banner + Smooth Vertical Fade + Overlapping 2:3 Mini Poster
@@ -1555,14 +1576,6 @@ public sealed partial class SteaMuxHall : Control
             }
         };
         searchInner.AddChild(queryEdit);
-        if (!_browseNexusTab && game.SupportsWorkshop)
-        {
-            searchInner.AddChild(MakePillButton("搜索", CyanChipBg, Cyan, () =>
-            {
-                _workshopSubscribedOnly = false;
-                _launcher.HallSearchWorkshopAsync(game.AppId, _workshopQuery, false).FireAndForget("Workshop search");
-            }, border: CyanPillBorder));
-        }
         searchBox.AddChild(searchInner);
         body.AddChild(searchBox);
 
@@ -2521,7 +2534,7 @@ public sealed partial class SteaMuxHall : Control
                 img.SavePng(System.IO.Path.Combine(tourDir, fileName));
             }
 
-            // 01: Poster Wall
+            // 01: Poster Wall (2-Column 2:3 Official Steam Posters)
             _launcher!.HallPrefs.FilterInstalledOnly = false;
             _launcher.HallPrefs.Layout = SteaMuxLibraryLayout.PosterWall;
             _screen = HallScreen.Library;
@@ -2534,18 +2547,32 @@ public sealed partial class SteaMuxHall : Control
             Rebuild();
             await CaptureAsync("02-banner-grid.png");
 
-            // 03: Game Detail
+            // 03: Game Detail (Ready / Uninstalled)
             _selectedAppId = 2868840;
+            _tourPreviewDownloading = false;
             _screen = HallScreen.GameDetail;
             Rebuild();
             await CaptureAsync("03-game-detail.png");
+
+            // 04: Steam QR / Password Login Sheet
+            OpenSteamLoginPromptSheet();
+            await CaptureAsync("04-steam-login-sheet.png");
+            CloseSheet();
+
+            // 05: In-Place Download Progress Card (68%)
+            _tourPreviewDownloading = true;
+            _screen = HallScreen.GameDetail;
+            Rebuild();
+            UpdateDownloadUiOnly(0.68, "正在下载游戏", "1.63 GB / 2.40 GB  ·  预计还需 30 秒");
+            await CaptureAsync("05-inline-download-progress.png");
+            _tourPreviewDownloading = false;
 
             // 06: Import & Settings
             _screen = HallScreen.ImportAndSettings;
             Rebuild();
             await CaptureAsync("06-import-settings.png");
 
-            // 07: Cloud Replace Confirm Sheet (preview mock only in tour mode)
+            // 07: Cloud Upload Replace Confirm Sheet
             DateTimeOffset now = DateTimeOffset.Now;
             var mockLocal = new List<SaveFileState> { new("profile_1/progress.save", "a1b2c3", 24576, now.AddMinutes(-12)) };
             var mockCloud = new List<CloudFileInfo> { new("profile_1/progress.save", 28672, now.AddHours(-5), "d4e5f6", null) };
@@ -2553,22 +2580,27 @@ public sealed partial class SteaMuxHall : Control
             OpenCloudConfirmSheet(new SteaMuxCloudPreview(true, SaveSetKind.Modded, mockCmp, mockLocal, mockCloud));
             await CaptureAsync("07-cloud-sheet.png");
 
+            // 08: Cloud Download Replace Confirm Sheet
+            OpenCloudConfirmSheet(new SteaMuxCloudPreview(false, SaveSetKind.Modded, mockCmp, mockLocal, mockCloud));
+            await CaptureAsync("08-cloud-download-sheet.png");
+
             // 09: Mod Config
             CloseSheet();
             _screen = HallScreen.ModConfig;
             Rebuild();
             await CaptureAsync("09-mod-config.png");
 
-            // 10: Browse Mods (populate preview workshop items in tour mode if offline/signed-out)
+            // 10: Browse Mods — Steam Workshop (4 preview items in tour mode if signed-out)
+            uint nowSec = (uint)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             _browseNexusTab = false;
             if (_workshopItems.Count == 0)
             {
-                uint ts = (uint)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
                 _workshopItems =
                 [
-                    new WorkshopItem(3001, "伤害统计", 3L << 20, "查看每回合造成的详细伤害与出牌效率", 0, ts, 1, [], [], null),
-                    new WorkshopItem(3002, "路线规划", 2L << 20, "在地图上标记下一步最优爬塔路线", 0, ts, 1, [], [], null),
-                    new WorkshopItem(3003, "战斗记录", 4L << 20, "回看本局每一层的完整战斗数据", 0, ts, 1, [], [], null),
+                    new WorkshopItem(3001, "伤害统计", 0, "查看每回合造成的伤害", nowSec, 3UL << 20, 1, [], [], null),
+                    new WorkshopItem(3002, "路线规划", 0, "在地图上标记下一步", nowSec, 2UL << 20, 1, [], [], null),
+                    new WorkshopItem(3003, "战斗记录", 0, "回看本局的战斗数据", nowSec, 4UL << 20, 1, [], [], null),
+                    new WorkshopItem(3004, "遗物图鉴", 0, "按名称检索已见过的遗物", nowSec, 5UL << 20, 1, [], [], null),
                 ];
                 _workshopInstalledIds = [3001];
             }
@@ -2576,14 +2608,19 @@ public sealed partial class SteaMuxHall : Control
             Rebuild();
             await CaptureAsync("10-browse-mods.png");
 
-            // 12: One-Tap Scoped Update Sheet (preview mock only in tour mode)
+            // 11: Browse Mods — Nexus Mods Tab
+            _browseNexusTab = true;
+            Rebuild();
+            await CaptureAsync("11-browse-mods-nexus.png");
+            _browseNexusTab = false;
+
+            // 12: One-Tap Scoped Update Sheet (92 MB + 3 MB + 7 MB = 102 MB)
             _screen = HallScreen.GameDetail;
             Rebuild();
-            uint nowSec = (uint)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             var mockUpdates = new List<WorkshopDownload>
             {
-                new(new WorkshopItem(3001, "伤害统计", 3L << 20, "", 0, nowSec, 2, [], [], null), 2),
-                new(new WorkshopItem(3004, "卡牌预览增强", 7L << 20, "", 0, nowSec, 2, [], [], null), 2),
+                new(new WorkshopItem(3001, "伤害统计", 0, "", nowSec, 3UL << 20, 2, [], [], null), 2),
+                new(new WorkshopItem(3005, "卡牌预览增强", 0, "", nowSec, 7UL << 20, 2, [], [], null), 2),
             };
             OpenUpdateSheet(new SteaMuxUpdatePlan(
                 AppId: 2868840,
@@ -2595,14 +2632,62 @@ public sealed partial class SteaMuxHall : Control
                 PendingDlcChanges: 0,
                 ModUpdates: mockUpdates));
             await CaptureAsync("12-update-sheet.png");
+            CloseSheet();
+
+            // 13: Backups & Restore Sheet (10-slot snapshots)
+            _screen = HallScreen.ImportAndSettings;
+            Rebuild();
+            OpenBackupsSheet(2868840,
+            [
+                new SteaMuxBackupSlot("b1", IsManual: true, now.AddMinutes(-18), Files: 3, TotalBytes: 86016),
+                new SteaMuxBackupSlot("b2", IsManual: false, now.AddHours(-6), Files: 3, TotalBytes: 81920),
+            ]);
+            await CaptureAsync("13-backups-sheet.png");
+            CloseSheet();
+
+            // 14: Local Game ZIP Import Sheet (showing Brotato + multi-DLC auto-merge)
+            OpenGameFileImportSheet(1942280);
+            await CaptureAsync("14-import-game-zip-sheet.png");
+            CloseSheet();
+
+            // 15: Local Save ZIP Import Confirmation Sheet
+            OpenSaveImportConfirmSheet(new SteaMuxSaveZipInspection(
+                AppId: 2868840,
+                ArchivePath: "/tmp/sts2-saves-20261231.zip",
+                Files: 3,
+                Profiles: 1,
+                UncompressedBytes: 94208,
+                HasModded: true));
+            await CaptureAsync("15-import-save-confirm-sheet.png");
+            CloseSheet();
 
             // 16: Account & Settings
-            CloseSheet();
             _launcher.HallPrefs.Layout = SteaMuxLibraryLayout.PosterWall;
             _screen = HallScreen.AccountAndSettings;
             Rebuild();
             await CaptureAsync("16-account-settings.png");
 
+            // 17: Storage Space Info Sheet
+            var (instCnt, usedB, freeB) = _launcher.HallReadStorageSummary();
+            OpenSimpleInfoSheet("手机存储空间",
+                $"已安装正版游戏：{instCnt} / {SteaMuxCatalog.Games.Count} 款\n" +
+                $"游戏与 Mod 占用：{usedB}\n" +
+                $"手机剩余可用空间：{freeB}\n\n" +
+                "所有游戏资源与本地存档均已标记排除在 iCloud 自动整机备份之外，不挤占云空间。");
+            await CaptureAsync("17-storage-sheet.png");
+            CloseSheet();
+
+            // 18: Ownership Boundary Sheet (unowned Steam account prompt)
+            OpenNotOwnedSheet(413150);
+            await CaptureAsync("18-not-owned-boundary-sheet.png");
+            CloseSheet();
+
+            // 19: ARMux-Grade Dual-Origin Ed25519 In-App Self-Update Sheet
+            OpenSelfUpdateSheet();
+            await CaptureAsync("19-self-update-sheet.png");
+            CloseSheet();
+
+            Rebuild();
             System.IO.File.WriteAllText(System.IO.Path.Combine(tourDir, "tour-done.txt"), "done\n");
         }
         catch (Exception error)

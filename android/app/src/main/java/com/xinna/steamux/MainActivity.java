@@ -503,13 +503,17 @@ public final class MainActivity extends Activity {
         LinearLayout topBadgeRow = new LinearLayout(this);
         topBadgeRow.setOrientation(LinearLayout.HORIZONTAL);
         topBadgeRow.setGravity(Gravity.CENTER_VERTICAL);
+        topBadgeRow.setPadding(dp(10), dp(4), dp(11), dp(4));
+        topBadgeRow.setBackground(box(0xBF070C13, 99, 0xFF1E3D35, 1));
         View dot = new View(this);
         dot.setBackground(box(C_EMERALD, 99, 0, 0));
         topBadgeRow.addView(dot, new LinearLayout.LayoutParams(dp(6), dp(6)));
-        TextView topTag = label(installed ? "最近游玩  ·  已保存到手机" : "精选支持  ·  手机本地保存", 11.5f, 0xFF6EE7B7, true);
+        TextView topTag = label(installed ? "最近游玩  ·  已保存到手机" : "正版直连  ·  手机独立存档", 11.5f, 0xFF6EE7B7, true);
         topTag.setPadding(dp(7), 0, 0, 0);
         topBadgeRow.addView(topTag);
-        content.addView(topBadgeRow);
+        LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        content.addView(topBadgeRow, badgeLp);
 
         content.addView(new View(this), new LinearLayout.LayoutParams(dp(1), 0, 1f));
 
@@ -530,7 +534,7 @@ public final class MainActivity extends Activity {
         titles.addView(subTv);
         bottomRow.addView(titles, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        bottomRow.addView(makePlayPillBtn(installed ? "继续玩" : "进入", () -> openDetail(game.appId)));
+        bottomRow.addView(makePlayPillBtn(installed ? "继续玩" : "开始游戏", () -> openDetail(game.appId)));
         content.addView(bottomRow);
 
         frame.addView(content, new FrameLayout.LayoutParams(

@@ -379,15 +379,17 @@ public static class SteaMuxIcons
                 break;
 
             case SteaMuxIconKind.ModPuzzle:
-                // Jigsaw puzzle piece outline matching 02-img left & 03-img left
-                Seg(0.22f, 0.30f, 0.39f, 0.30f);
-                Arc(0.47f, 0.26f, 0.085f, 155f, 385f, 16);
-                Seg(0.55f, 0.30f, 0.72f, 0.30f);
-                Seg(0.72f, 0.30f, 0.72f, 0.45f);
-                Arc(0.76f, 0.53f, 0.085f, -115f, 115f, 16);
-                Seg(0.72f, 0.61f, 0.72f, 0.78f);
-                Seg(0.72f, 0.78f, 0.22f, 0.78f);
-                Seg(0.22f, 0.78f, 0.22f, 0.30f);
+                // Classic 4-side jigsaw puzzle piece outline matching 02-img left & 03-img left
+                Seg(0.20f, 0.31f, 0.37f, 0.31f);
+                Arc(0.47f, 0.25f, 0.105f, 150f, 390f, 18);
+                Seg(0.57f, 0.31f, 0.72f, 0.31f);
+                Seg(0.72f, 0.31f, 0.72f, 0.44f);
+                Arc(0.78f, 0.54f, 0.105f, -120f, 120f, 18);
+                Seg(0.72f, 0.64f, 0.72f, 0.80f);
+                Seg(0.72f, 0.80f, 0.20f, 0.80f);
+                Seg(0.20f, 0.80f, 0.20f, 0.64f);
+                Arc(0.25f, 0.55f, 0.090f, -110f, 110f, 16);
+                Seg(0.20f, 0.46f, 0.20f, 0.31f);
                 break;
 
             case SteaMuxIconKind.ImportBox:
