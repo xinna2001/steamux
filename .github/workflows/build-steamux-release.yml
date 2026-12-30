@@ -150,19 +150,34 @@ jobs:
 
   build-steamux-ios:
     name: Build SteaMux Native iOS IPA (arm64 Godot 4.5.1 + Mono) & SideStore Sources
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 90
     needs: unit-and-hygiene-tests
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
     steps:
       - uses: actions/checkout@v4
 
-      - name: Free Hosted Runner Disk Space for Mono AOT Build
+      - name: Select Newest Xcode (26.x+) & Free Hosted Runner Disk Space
         if: runner.environment == 'github-hosted'
         run: |
+          set -euo pipefail
+          uname -a
+          CHOSEN_XCODE=""
+          for cand in /Applications/Xcode_27*.app /Applications/Xcode_26.3.app /Applications/Xcode_26*.app /Applications/Xcode.app; do
+            if [[ -x "$cand/Contents/Developer/usr/bin/xcodebuild" ]]; then
+              CHOSEN_XCODE="$(cd "$cand" && pwd -P)"
+              break
+            fi
+          done
+          echo "Selected Xcode: ${CHOSEN_XCODE}"
+          echo "DEVELOPER_DIR=${CHOSEN_XCODE}/Contents/Developer" >> "$GITHUB_ENV"
           df -h .
-          sudo rm -rf /Applications/Xcode_26.0*.app /Applications/Xcode_26.1*.app /Applications/Xcode_26.2*.app /Applications/Xcode_26.3*.app /Applications/Xcode_26.4*.app /Applications/Xcode_26.5*.app || true
+          for app in /Applications/Xcode_*.app; do
+            [[ -e "$app" || -L "$app" ]] || continue
+            resolved="$(cd "$app" 2>/dev/null && pwd -P || true)"
+            if [[ "$resolved" != "$CHOSEN_XCODE" ]]; then
+              sudo rm -rf "$app" || true
+            fi
+          done
           rm -rf "${ANDROID_HOME:-}" || true
           df -h .
 

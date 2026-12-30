@@ -26,18 +26,30 @@ jobs:
 
   build-and-verify-ios-ipa:
     name: Compile Native arm64 iOS IPA (Godot 4.5.1 + Mono) & Verify Mach-O + Zero Assets
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 90
     needs: dotnet-and-c11-verification
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
     steps:
       - uses: actions/checkout@v4
 
-      - name: Free Hosted Runner Disk Space
+      - name: Select Newest Xcode & Free Hosted Runner Disk Space
         if: runner.environment == 'github-hosted'
         run: |
-          sudo rm -rf /Applications/Xcode_26.0*.app /Applications/Xcode_26.1*.app /Applications/Xcode_26.2*.app /Applications/Xcode_26.3*.app /Applications/Xcode_26.4*.app /Applications/Xcode_26.5*.app || true
+          CHOSEN_XCODE=""
+          for cand in /Applications/Xcode_27*.app /Applications/Xcode_26.3.app /Applications/Xcode_26*.app /Applications/Xcode.app; do
+            if [[ -x "$cand/Contents/Developer/usr/bin/xcodebuild" ]]; then
+              CHOSEN_XCODE="$(cd "$cand" && pwd -P)"
+              break
+            fi
+          done
+          echo "DEVELOPER_DIR=${CHOSEN_XCODE}/Contents/Developer" >> "$GITHUB_ENV"
+          for app in /Applications/Xcode_*.app; do
+            [[ -e "$app" || -L "$app" ]] || continue
+            resolved="$(cd "$app" 2>/dev/null && pwd -P || true)"
+            if [[ "$resolved" != "$CHOSEN_XCODE" ]]; then
+              sudo rm -rf "$app" || true
+            fi
+          done
           rm -rf "${ANDROID_HOME:-}" || true
 
       - name: Compile SteaMux arm64 IPA & Audit Binary
