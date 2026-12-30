@@ -38,7 +38,8 @@ public sealed record WorkshopItem(ulong Id, string Title, ulong Creator, string 
     private static string? ProblemWith(PublishedFileDetails details, string title, uint appId, List<WorkshopSnapshot> snapshots)
     {
         if ((EResult)details.result != EResult.OK) return $"Steam has no Workshop item {details.publishedfileid} that this account can see ({(EResult)details.result}).";
-        if (details.consumer_appid != appId) return title + " is not a Workshop item for this game.";
+        if (details.consumer_appid != appId)
+            return appId == 2868840 ? title + " is not a Slay the Spire 2 item." : title + " is not a Workshop item for this game.";
         if (details.banned) return title + " was removed from the Workshop.";
         if (details.file_type != CommunityItem) return title + " is not a mod: it is a collection, guide or other Workshop page.";
         // An older kind of upload is a single file on a host outside Steam's content servers, which NETWORK.md does not allow.
