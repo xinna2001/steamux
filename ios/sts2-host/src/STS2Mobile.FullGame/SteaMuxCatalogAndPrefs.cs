@@ -285,23 +285,9 @@ public static class SteaMuxGameZipImporter
     }
 }
 
-public static unsafe class SteaMuxExternalLinks
+public static class SteaMuxExternalLinks
 {
-    private static readonly delegate* unmanaged<uint, int> AppStoreFn =
-        (delegate* unmanaged<uint, int>)NativeExports.Find("sts2_request_app_store_page");
-    private static readonly delegate* unmanaged<uint, int> NexusFn =
-        (delegate* unmanaged<uint, int>)NativeExports.Find("sts2_request_nexus_mods_page");
-    private static readonly delegate* unmanaged<int> FallbackStoreFn =
-        (delegate* unmanaged<int>)NativeExports.Find("sts2_request_store_page");
+    public static void OpenSteamStore(uint appId) => AppAbout.RequestAppStorePage(appId);
 
-    public static void OpenSteamStore(uint appId)
-    {
-        if (AppStoreFn != null) { AppStoreFn(appId); return; }
-        if (FallbackStoreFn != null) FallbackStoreFn();
-    }
-
-    public static void OpenNexusMods(uint appId)
-    {
-        if (NexusFn != null) NexusFn(appId);
-    }
+    public static void OpenNexusMods(uint appId) => AppAbout.RequestNexusModsPage(appId);
 }

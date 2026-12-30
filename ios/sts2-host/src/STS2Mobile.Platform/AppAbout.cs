@@ -32,4 +32,17 @@ public static unsafe class AppAbout
         var prompt = (delegate* unmanaged<int>)NativeExports.Find("sts2_request_releases_page");
         return prompt != null && prompt() != 0;
     }
+
+    public static bool RequestAppStorePage(uint appId)
+    {
+        var prompt = (delegate* unmanaged<uint, int>)NativeExports.Find("sts2_request_app_store_page");
+        if (prompt != null) return prompt(appId) != 0;
+        return RequestStorePage();
+    }
+
+    public static bool RequestNexusModsPage(uint appId)
+    {
+        var prompt = (delegate* unmanaged<uint, int>)NativeExports.Find("sts2_request_nexus_mods_page");
+        return prompt != null && prompt(appId) != 0;
+    }
 }
