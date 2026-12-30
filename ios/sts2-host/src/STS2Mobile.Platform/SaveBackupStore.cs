@@ -299,7 +299,7 @@ public sealed class SaveBackupStore
         }
     }
 
-    internal string? CreateSafetyBackup(string account, DateTime utc, string tag)
+    public string? CreateSafetyBackup(string account, DateTime utc, string tag)
     {
         ValidateAccount(account);
         return CreateAccountBackup(account, Path.Combine(_userRoot, SavesFolder, account), tag, utc);
@@ -503,7 +503,7 @@ public sealed class SaveBackupStore
     internal static bool IsLink(FileSystemInfo item) =>
         item.LinkTarget != null || (item.Exists && item.Attributes.HasFlag(FileAttributes.ReparsePoint));
 
-    internal static IEnumerable<FileInfo> EnumerateRegularFiles(string rootPath)
+    public static IEnumerable<FileInfo> EnumerateRegularFiles(string rootPath)
     {
         var root = new DirectoryInfo(rootPath);
         if (!root.Exists || IsLink(root)) yield break;
