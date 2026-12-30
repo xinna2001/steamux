@@ -42,6 +42,12 @@ jobs:
         with:
           dotnet-version: '8.0.x'
 
+      - name: Setup JDK 21 for Android Store & Restore Regression Suite
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
       - name: Run Full Cross-Language Verification Suite
         run: python3 -m unittest discover -s tests -v
 
@@ -147,11 +153,40 @@ jobs:
           python3 scripts/scan_no_game_files.py "$OUT_APK"
           ls -lh "$OUT_APK"
 
+      - name: Enable KVM Permissions for Headless Android UI Tour
+        run: |
+          if [[ -e /dev/kvm ]]; then
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+            sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm || true
+            sudo chmod 666 /dev/kvm || true
+          fi
+
+      - name: Capture Real Android Emulator Screenshots from Signed APK
+        if: ${{ hashFiles('scripts/capture_android_ui_tour.py') != '' }}
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: default
+          arch: x86_64
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: |
+            python3 scripts/capture_android_ui_tour.py \
+              --apk "artifacts/SteaMux-*-android-arm64.apk" \
+              --out-dir "artifacts/android-ui-tour"
+
       - name: Upload SteaMux Android APK
         uses: actions/upload-artifact@v4
         with:
           name: steamux-android-apk
           path: artifacts/SteaMux-*-android-arm64.apk
+          if-no-files-found: error
+
+      - name: Upload SteaMux Android UI Tour Screenshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: steamux-android-ui-tour
+          path: artifacts/android-ui-tour/**
           if-no-files-found: error
 
   build-steamux-ios:
@@ -272,27 +307,39 @@ jobs:
                 rm -rf "$SIM_TOUR_DIR"
                 mkdir -p "$SIM_TOUR_DIR"
                 SIMCTL_CHILD_STEAMUX_TOUR_DIR="$SIM_TOUR_DIR" xcrun simctl launch --terminate-running-process "$SIM_UDID" "$SIM_BUNDLE" || true
-                for _i in $(seq 1 75); do
+                for _i in $(seq 1 120); do
                   if [[ -f "$SIM_TOUR_DIR/tour-done.txt" || -f "$SIM_TOUR_DIR/tour-error.txt" ]]; then
                     break
                   fi
                   sleep 1
                 done
-                xcrun simctl io "$SIM_UDID" screenshot "$TOUR_DIR/00-ios-simulator-screen.png" || true
+                xcrun simctl io "$SIM_UDID" screenshot "$TOUR_DIR/00-ios-simulator-inapp.png" || true
                 cp -R "$SIM_TOUR_DIR/." "$TOUR_DIR/" || true
                 xcrun simctl terminate "$SIM_UDID" "$SIM_BUNDLE" || true
+                sleep 1.5
+                xcrun simctl io "$SIM_UDID" screenshot "$TOUR_DIR/00-ios-home-screen.png" || true
                 xcrun simctl shutdown "$SIM_UDID" || true
-              } || true
+              }
+            fi
+            if [[ -f "$TOUR_DIR/tour-error.txt" ]]; then
+              echo "::error::iOS Simulator UI tour reported an error:" >&2
+              cat "$TOUR_DIR/tour-error.txt" >&2
+              exit 1
             fi
             if [[ ! -s "$TOUR_DIR/01-poster-wall.png" ]]; then
               echo "[ui-tour] Falling back to macOS Godot 4.5.1 portrait window render..."
               export PATH="$PWD/tools/ios-dotnet:$PATH"
               export DOTNET_ROOT="$PWD/tools/ios-dotnet"
-              dotnet build src/STS2Mobile.FullGame/STS2Mobile.FullGame.csproj -c Debug -v:q || true
-              STEAMUX_TOUR_DIR="$TOUR_DIR" ./scripts/godot.sh --path src/STS2Mobile.FullGame --resolution 390x844 --quit-after 420 || true
+              dotnet build src/STS2Mobile.FullGame/STS2Mobile.FullGame.csproj -c Debug -v:q
+              STEAMUX_TOUR_DIR="$TOUR_DIR" ./scripts/godot.sh --path src/STS2Mobile.FullGame --resolution 390x844 --quit-after 540
             fi
-          ) || true
-          ls -lh "$TOUR_DIR" || true
+          )
+          if [[ -f "$TOUR_DIR/tour-error.txt" || ! -f "$TOUR_DIR/tour-done.txt" ]]; then
+            echo "::error::UI tour did not complete cleanly!" >&2
+            cat "$TOUR_DIR/tour-error.txt" 2>/dev/null >&2 || true
+            exit 1
+          fi
+          ls -lh "$TOUR_DIR"
 
           if [[ -n "${GITHUB_TOKEN:-}" || -n "${GH_TOKEN:-}" ]]; then
             PREVIEW_TMP="$(mktemp -d)"
@@ -351,6 +398,13 @@ jobs:
             artifacts/altstore-source-cnb.json
           if-no-files-found: error
 
+      - name: Upload SteaMux iOS Simulator UI Tour Screenshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: steamux-ios-ui-tour
+          path: artifacts/ui-tour-shots/**
+          if-no-files-found: error
+
   publish-dual-origin-release:
     name: Sign Manifest & Publish to CNB Domestic Mirror + GitHub Releases
     runs-on: ubuntu-24.04
@@ -381,7 +435,7 @@ jobs:
           PROMOTED_RUN_ID: ${{ inputs.reuse_run_id }}
         run: |
           set -euo pipefail
-          gh run download "$PROMOTED_RUN_ID" -R "$GITHUB_REPOSITORY" -D release-staging-raw
+          gh run download "$PROMOTED_RUN_ID" -R "$GITHUB_REPOSITORY" -n steamux-android-apk -n steamux-ios-ipa -D release-staging-raw
           mkdir -p release-staging
           find release-staging-raw -type f -exec mv -f {} release-staging/ \;
           ls -lh release-staging/
@@ -479,7 +533,7 @@ jobs:
               "- **Apple iOS / iPadOS (arm64, Godot 4.5.1 + Mono 无损瘦身底座 · 免越狱 SideStore / AltStore)**:",
               f"  - 国内极速订阅源: `https://cnb.cool/xinna2001/steamux/-/releases/download/{tag}/altstore-source-cnb.json`",
               f"  - GitHub 订阅源: `https://github.com/xinna2001/steamux/releases/download/{tag}/altstore-source.json`",
-              "  - 完整支持 3 款开源引擎游戏：《杀戮尖塔 2》(2868840)、《星露谷物语》(413150)、《土豆兄弟》(1942280，支持多 DLC 自动检测与合并下载)。",
+              "  - 支持游戏：《杀戮尖塔 2》(2868840) 内嵌 Godot 4.5.1 + Mono 原生直玩；《星露谷物语》(413150) 与《土豆兄弟》(1942280) 支持 Steam 多 DLC 自动检测合包下载、本机存档备份与文件导出。",
               "- **Android (arm64, 19 屏极简黑曜原生界面 + 固定签名证书无缝覆盖升级)**:",
               f"  - 国内极速直链: `https://cnb.cool/xinna2001/steamux/-/releases/download/{tag}/SteaMux-{ver}-android-arm64.apk`",
               f"  - GitHub 直链: `https://github.com/xinna2001/steamux/releases/download/{tag}/SteaMux-{ver}-android-arm64.apk`",

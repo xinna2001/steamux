@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.Intent;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Bundle;
 import android.os.Process;
 import android.view.Gravity;
@@ -16,10 +17,8 @@ import java.io.File;
 
 /**
  * Multi-process isolated runtime launcher (:engine_sts2, :engine_sdv, :engine_csff, :engine_brotato, :engine_dst).
- * - Tracks SteamPresenceSyncService session start/exit boundaries cleanly.
- * - Delegates directly to installed per-game native Android runner packages when present
- *   (e.g. com.godot.game for STS2, abc.smapi.gameloader / com.zane.stardewvalley / io.github.cinderbox for Stardew,
- *   org.godotengine.brotato for Brotato, com.winlator for CSFF/DST) with isolated depot/mods/saves extras.
+ * - Validates base game depot & external runner availability BEFORE recording recent launch or starting session ledger.
+ * - Provides clear, honest recoverable UI states when base files are missing, runner APK is absent, or handoff fails.
  * - Zero haptics anywhere (setHapticFeedbackEnabled(false)).
  */
 public final class IsolatedEngineActivities {
@@ -27,8 +26,9 @@ public final class IsolatedEngineActivities {
     private abstract static class BaseIsolatedEngineActivity extends Activity {
         protected abstract String engineRuntimeLabel();
         protected abstract String touchProfileSummary();
+        protected abstract String expectedRunnerHint();
 
-        private int launchedAppId = 0;
+        private int activeSessionAppId = 0;
 
         @Override
         protected void onCreate(Bundle savedInstanceState) {
@@ -38,34 +38,54 @@ public final class IsolatedEngineActivities {
             }
 
             SteaMuxCatalogAndStore store = new SteaMuxCatalogAndStore(this);
-            launchedAppId = getIntent().getIntExtra("app_id", SteaMuxCatalogAndStore.APP_STS2);
-            String title = getIntent().getStringExtra("game_title");
-            String procName = getIntent().getStringExtra("process_name");
-
-            store.recordGameLaunched(launchedAppId);
-            notifyPresenceService(SteamPresenceSyncService.ACTION_GAME_STARTED, launchedAppId);
+            final int appId = getIntent().getIntExtra("app_id", SteaMuxCatalogAndStore.APP_STS2);
+            final String title = getIntent().getStringExtra("game_title");
+            final String procName = getIntent().getStringExtra("process_name");
 
             // Prepare per-game runtime cache / retargeted headers / merged DLCs before handoff
-            SteaMuxCatalogAndStore.DepotInspection inspection = store.inspectGameDepotAndRuntime(launchedAppId);
-            File depotDir = store.gameDepotDir(launchedAppId);
-            File modsDir = new File(store.gameRoot(launchedAppId), "mods");
-            File savesDir = store.savesDir(launchedAppId, store.isModsMasterEnabled(launchedAppId));
+            SteaMuxCatalogAndStore.DepotInspection inspection = store.prepareAndInspectDepotForLaunch(appId);
+            File depotDir = store.gameDepotDir(appId);
+            File modsDir = new File(store.gameRoot(appId), "mods");
+            File savesDir = store.savesDir(appId, store.isModsMasterEnabled(appId));
 
-            Intent externalRunner = store.getRunnerLaunchIntentForGame(launchedAppId);
-            if (externalRunner != null) {
-                externalRunner.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                externalRunner.putExtra("steamux_app_id", launchedAppId);
-                externalRunner.putExtra("steamux_depot_dir", depotDir.getAbsolutePath());
-                externalRunner.putExtra("steamux_mods_dir", modsDir.getAbsolutePath());
-                externalRunner.putExtra("steamux_saves_dir", savesDir.getAbsolutePath());
-                externalRunner.putExtra("steamux_mods_enabled", store.isModsMasterEnabled(launchedAppId));
-                startActivity(externalRunner);
-                finish();
-                return;
+            String blockerTitle = null;
+            String blockerReason = null;
+
+            if (!inspection.valid) {
+                blockerTitle = "尚未导入完整游戏本体";
+                blockerReason = inspection.headline + "。请先在「导入与设置」导入正版游戏目录压缩包并通过完整性校验。";
+            } else if (!depotDir.exists() || !depotDir.canRead()) {
+                blockerTitle = "无法访问本机游戏资源目录";
+                blockerReason = "目录不可读：" + depotDir.getAbsolutePath() + "。请在「导入与设置」重新导入游戏文件。";
+            } else {
+                Intent externalRunner = store.getRunnerLaunchIntentForGame(appId);
+                if (externalRunner == null) {
+                    blockerTitle = "未检测到对应的安卓运行器";
+                    blockerReason = expectedRunnerHint() + "\n当前游戏文件与 Mod 已在本机就绪，安装对应运行器后即可直接启动。";
+                } else {
+                    try {
+                        externalRunner.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        externalRunner.putExtra("steamux_app_id", appId);
+                        externalRunner.putExtra("steamux_depot_dir", depotDir.getAbsolutePath());
+                        externalRunner.putExtra("steamux_mods_dir", modsDir.getAbsolutePath());
+                        externalRunner.putExtra("steamux_saves_dir", savesDir.getAbsolutePath());
+                        externalRunner.putExtra("steamux_mods_enabled", store.isModsMasterEnabled(appId));
+                        startActivity(externalRunner);
+                        // Only mark as recently played AFTER external runner launch succeeds!
+                        store.recordGameLaunched(appId);
+                        activeSessionAppId = appId;
+                        notifyPresenceService(SteamPresenceSyncService.ACTION_GAME_STARTED, appId);
+                        finish();
+                        return;
+                    } catch (Throwable launchErr) {
+                        blockerTitle = "启动外部运行器失败";
+                        blockerReason = "运行器未能响应启动请求（" + launchErr.getClass().getSimpleName() + "）。请检查运行器安装状态或重试。";
+                    }
+                }
             }
 
             float density = getResources().getDisplayMetrics().density;
-            int pad = (int) (26 * density + 0.5f);
+            int pad = (int) (24 * density + 0.5f);
 
             LinearLayout root = new LinearLayout(this);
             root.setHapticFeedbackEnabled(false);
@@ -88,22 +108,21 @@ public final class IsolatedEngineActivities {
             header.setText((title != null ? title : "独立游戏") + " · " + engineRuntimeLabel());
             header.setTextColor(0xFFF8FAFC);
             header.setTypeface(Typeface.DEFAULT_BOLD);
-            header.setTextSize(18.5f);
+            header.setTextSize(18f);
             card.addView(header);
 
             TextView status = new TextView(this);
-            status.setText("● " + inspection.headline);
-            status.setTextColor(inspection.valid ? 0xFF34D399 : 0xFF38BDF8);
+            status.setText("● " + blockerTitle);
+            status.setTextColor(0xFFF59E0B);
             status.setTypeface(Typeface.DEFAULT_BOLD);
             status.setTextSize(13.5f);
             status.setPadding(0, (int) (10 * density), 0, (int) (6 * density));
             card.addView(status);
 
             TextView detail = new TextView(this);
-            detail.setText("独立子进程: PID " + Process.myPid() + " (" + procName + ")\n"
-                    + "只读游戏仓库: " + depotDir.getAbsolutePath() + "\n"
-                    + "隔离存档目录: " + savesDir.getAbsolutePath() + "\n"
-                    + "校验与补丁状态: " + inspection.detail + "\n"
+            detail.setText(blockerReason + "\n\n"
+                    + "独立子进程: PID " + Process.myPid() + " (" + procName + ")\n"
+                    + "校验状态: " + inspection.detail + "\n"
                     + "触控配置: " + touchProfileSummary());
             detail.setTextColor(0xFF94A3B8);
             detail.setTextSize(12.5f);
@@ -111,19 +130,44 @@ public final class IsolatedEngineActivities {
             detail.setPadding(0, 0, 0, (int) (18 * density));
             card.addView(detail);
 
+            LinearLayout btnRow = new LinearLayout(this);
+            btnRow.setOrientation(LinearLayout.HORIZONTAL);
+
+            Button importBtn = new Button(this);
+            importBtn.setHapticFeedbackEnabled(false);
+            importBtn.setText("前往导入与设置");
+            importBtn.setAllCaps(false);
+            importBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            importBtn.setTextColor(0xFF042016);
+            GradientDrawable primaryBg = new GradientDrawable();
+            primaryBg.setColor(0xFF23C48E);
+            primaryBg.setCornerRadius(12 * density);
+            importBtn.setBackground(primaryBg);
+            importBtn.setOnClickListener(v -> {
+                Intent back = new Intent(this, MainActivity.class);
+                back.setData(Uri.parse("steamux://import?app_id=" + appId));
+                back.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                startActivity(back);
+                finish();
+            });
+            btnRow.addView(importBtn, new LinearLayout.LayoutParams(0, (int) (44 * density), 1f));
+
             Button backBtn = new Button(this);
             backBtn.setHapticFeedbackEnabled(false);
-            backBtn.setText("保存会话并返回游戏库");
+            backBtn.setText("返回详情");
             backBtn.setAllCaps(false);
             backBtn.setTypeface(Typeface.DEFAULT_BOLD);
-            backBtn.setTextColor(0xFF042016);
-            GradientDrawable bg = new GradientDrawable();
-            bg.setColor(0xFF23C48E);
-            bg.setCornerRadius(14 * density);
-            backBtn.setBackground(bg);
-            backBtn.setPadding(pad, (int) (11 * density), pad, (int) (11 * density));
+            backBtn.setTextColor(0xFFF8FAFC);
+            GradientDrawable secBg = new GradientDrawable();
+            secBg.setColor(0xFF172334);
+            secBg.setCornerRadius(12 * density);
+            backBtn.setBackground(secBg);
             backBtn.setOnClickListener(v -> finish());
-            card.addView(backBtn, new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams backLp = new LinearLayout.LayoutParams(0, (int) (44 * density), 1f);
+            backLp.leftMargin = (int) (10 * density);
+            btnRow.addView(backBtn, backLp);
+
+            card.addView(btnRow, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
             root.addView(card, new LinearLayout.LayoutParams(
@@ -134,8 +178,8 @@ public final class IsolatedEngineActivities {
 
         @Override
         protected void onDestroy() {
-            if (launchedAppId != 0) {
-                notifyPresenceService(SteamPresenceSyncService.ACTION_GAME_EXITED_SYNC_CLOUD, launchedAppId);
+            if (activeSessionAppId != 0) {
+                notifyPresenceService(SteamPresenceSyncService.ACTION_GAME_EXITED, activeSessionAppId);
             }
             super.onDestroy();
         }
@@ -160,6 +204,11 @@ public final class IsolatedEngineActivities {
         protected String touchProfileSummary() {
             return "内置卡牌桌面直触层常驻（轻点抬起预览 · 上滑出牌 · 回合结束防误触）";
         }
+
+        @Override
+        protected String expectedRunnerHint() {
+            return "请先在游戏详情页下载并安装《杀戮尖塔 2》Godot 4.5.1 Mono 原生引擎包（com.godot.game）。";
+        }
     }
 
     public static final class StardewEngineActivity extends BaseIsolatedEngineActivity {
@@ -171,6 +220,11 @@ public final class IsolatedEngineActivities {
         @Override
         protected String touchProfileSummary() {
             return "内置俯视角农场网格直触常驻（A* 点地寻路 · 双指缩放防挥刀 · 玩家 Mod 零默认按钮）";
+        }
+
+        @Override
+        protected String expectedRunnerHint() {
+            return "需安装 SMAPI Android 运行器（abc.smapi.gameloader / com.zane.stardewvalley）或兼容星露谷安卓端以启动。";
         }
     }
 
@@ -184,6 +238,11 @@ public final class IsolatedEngineActivities {
         protected String touchProfileSummary() {
             return "内置卡牌桌面直触层复用（横向滚槽与竖向拖拽解耦 · CSFFModFramework 已就绪）";
         }
+
+        @Override
+        protected String expectedRunnerHint() {
+            return "《卡牌生存：奇幻森林》需通过本机容器运行器（如 Winlator com.winlator）加载隔离重定向后的游戏目录。";
+        }
     }
 
     public static final class BrotatoEngineActivity extends BaseIsolatedEngineActivity {
@@ -196,6 +255,11 @@ public final class IsolatedEngineActivities {
         protected String touchProfileSummary() {
             return "左半屏任意按压动态浮动摇杆 + 原生自动瞄准保留";
         }
+
+        @Override
+        protected String expectedRunnerHint() {
+            return "需安装 Godot 3.5 土豆兄弟运行器（org.godotengine.brotato）加载本机合并后的 Brotato.pck 与 DLC 扩展包。";
+        }
     }
 
     public static final class DstEngineActivity extends BaseIsolatedEngineActivity {
@@ -207,6 +271,11 @@ public final class IsolatedEngineActivities {
         @Override
         protected String touchProfileSummary() {
             return "饥荒联机版触控走位交互层 + Klei 跨端联机房与工坊 Lua 模组同步";
+        }
+
+        @Override
+        protected String expectedRunnerHint() {
+            return "《饥荒联机版》需通过本机 PC 容器运行器（如 Winlator com.winlator）启动已同步 modoverrides.lua 的游戏目录。";
         }
     }
 }

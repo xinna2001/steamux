@@ -578,8 +578,21 @@ public static class SteaMuxGameZipImporter
 
             string? parent = System.IO.Path.GetDirectoryName(destinationFolder);
             if (!string.IsNullOrEmpty(parent)) System.IO.Directory.CreateDirectory(parent);
-            if (System.IO.Directory.Exists(destinationFolder)) System.IO.Directory.Delete(destinationFolder, recursive: true);
-            System.IO.Directory.Move(staging, destinationFolder);
+            string rollback = destinationFolder.TrimEnd(System.IO.Path.DirectorySeparatorChar) + ".import-rollback";
+            if (System.IO.Directory.Exists(rollback)) System.IO.Directory.Delete(rollback, recursive: true);
+            bool hadExisting = System.IO.Directory.Exists(destinationFolder);
+            if (hadExisting) System.IO.Directory.Move(destinationFolder, rollback);
+            try
+            {
+                System.IO.Directory.Move(staging, destinationFolder);
+            }
+            catch
+            {
+                if (hadExisting && System.IO.Directory.Exists(rollback) && !System.IO.Directory.Exists(destinationFolder))
+                    System.IO.Directory.Move(rollback, destinationFolder);
+                throw;
+            }
+            if (System.IO.Directory.Exists(rollback)) System.IO.Directory.Delete(rollback, recursive: true);
             DeviceStorage.ExcludeFromBackup(destinationFolder);
         }
         catch

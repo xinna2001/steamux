@@ -19,11 +19,11 @@ namespace STS2Mobile.FullGame;
 /// </summary>
 public partial class Launcher : Control
 {
-    private const string Reopen = "The game is ready.\nClose the app and open it again from the Home Screen, and the game starts.";
-    private const string ReopenAfterFailure = "Close the app, then open it again.";
+    private const string Reopen = "游戏首次准备已完成。\n请从主屏幕关闭并重新打开 SteaMux，即可直接进入游戏。";
+    private const string ReopenAfterFailure = "请关闭 SteaMux 后重新打开再试。";
     private static string NoGame => EntryScreen.NoGameText(LauncherTheme.DeviceNoun());
-    private static string Damaged => $"The game's pack on this {LauncherTheme.DeviceNoun()} could not be opened. Download the game again.";
-    private const string Unsupported = "This game version does not run with this app.\nOpen the app again and choose another version under Game version.";
+    private static string Damaged => $"这台 {LauncherTheme.DeviceNoun()} 上的游戏资源包无法打开，请重新下载游戏。";
+    private const string Unsupported = "当前游戏版本暂不兼容。\n请重新打开应用并在版本设置中切换其他版本。";
     private const string OpenGameNext = "user://launcher/open-game-next-launch";
     private const string PlayWithoutWarmup = "play-without-warmup";
     private readonly CancellationTokenSource _stop = new();
@@ -344,7 +344,7 @@ public partial class Launcher : Control
             catch (Exception error)
             {
                 GD.PushError("Shader warmup stopped early: " + error.GetType().Name + ": " + error.Message);
-                ShowReopen("Some effects could not be prepared. Close and reopen the app to play. Effects may pause briefly the first time they appear.",
+                ShowReopen("部分着色器特效未能提前完成预热。\n请关闭并重新打开 SteaMux 进入游戏（首次出现部分特效时可能短暂加载）。",
                     openGameNext: true, skipWarmup: true);
                 return;
             }
@@ -707,7 +707,7 @@ public partial class Launcher : Control
         if (error is MissingMemberException or TypeLoadException)
             ShowReopen(Unsupported);
         else if (_entry?.GameCreated == true)
-            ShowReopen("The game could not finish starting (" + error.GetType().Name + ").\n" + ReopenAfterFailure);
+            ShowReopen("游戏未能完成启动（" + error.GetType().Name + "）。\n" + ReopenAfterFailure);
         else
         {
             bool atStart = _gameStartFailed;

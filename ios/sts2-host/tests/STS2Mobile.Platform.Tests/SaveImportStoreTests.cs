@@ -187,20 +187,82 @@ public sealed class SaveImportStoreTests : IDisposable
         Assert.Equal((2, 2), SaveImportStore.Describe(["profile.save", "profile1/saves/history/1.run", "profile2/saves/history/2.run", "profile2/saves/progress.save"]));
 
     [Fact]
-    public void AppliedImportBecomesTheModdedProfilesTooAndKeepsModFiles()
+    public void DefaultUnscopedApplyReplacesOnlyStandardAndKeepsModdedProfilesIntact()
     {
         Put($"steam/{Account}/modded/profile1/saves/progress.save", "modded progress");
         Put($"steam/{Account}/modded/profile3/saves/current_run.save", "modded only run");
         Put($"steam/{Account}/modded/quickmatch_voice.json", "voice settings");
         StageCloudSaves();
         string backup = _imports.Apply(_imports.FindPending(Account)!, DateTime.UtcNow);
-        Assert.Equal("cloud progress", Read($"steam/{Account}/modded/profile2/saves/progress.save"));
-        Assert.Equal("run two", Read($"steam/{Account}/modded/profile3/saves/history/2.run"));
-        Assert.False(File.Exists(Path.Combine(_sandbox, $"steam/{Account}/modded/profile1/saves/progress.save")));
-        Assert.False(File.Exists(Path.Combine(_sandbox, $"steam/{Account}/modded/profile3/saves/current_run.save")));
+        Assert.Equal("cloud progress", Read($"steam/{Account}/profile2/saves/progress.save"));
+        Assert.Equal("modded progress", Read($"steam/{Account}/modded/profile1/saves/progress.save"));
+        Assert.Equal("modded only run", Read($"steam/{Account}/modded/profile3/saves/current_run.save"));
         Assert.Equal("voice settings", Read($"steam/{Account}/modded/quickmatch_voice.json"));
         Assert.Equal("modded progress", File.ReadAllText(Path.Combine(backup, "modded/profile1/saves/progress.save")));
-        Assert.True(_imports.ModdedMatchesSynced(Account));
+        Assert.False(_imports.ModdedMatchesSynced(Account));
+    }
+
+    [Fact]
+    public void ScopedStandardImportReplacesOnlyStandardAndLeavesModdedUntouched()
+    {
+        Put($"steam/{Account}/profile1/saves/progress.save", "STD");
+        Put($"steam/{Account}/modded/profile1/saves/progress.save", "MOD");
+        Put($"steam/{Account}/modded/profile3/saves/current_run.save", "MOD_RUN");
+        Put($"steam/{Account}/modded/quickmatch_voice.json", "voice settings");
+
+        _imports.Stage(
+            Account,
+            [new StagedSave("profile1/saves/progress.save", Bytes("CLOUD"), Sha1("CLOUD"), 1790845763)],
+            "Steam Cloud download",
+            new DateTime(2026, 12, 31, 1, 0, 0, DateTimeKind.Utc),
+            targetSet: SaveSetKind.Standard);
+
+        var pending = _imports.FindPending(Account)!;
+        Assert.Equal(SaveSetKind.Standard, pending.TargetSet);
+
+        string backup = _imports.Apply(pending, new DateTime(2026, 12, 31, 1, 0, 1, DateTimeKind.Utc));
+        Assert.True(Directory.Exists(backup));
+        Assert.Equal("CLOUD", Read($"steam/{Account}/profile1/saves/progress.save"));
+        Assert.False(File.Exists(Path.Combine(_sandbox, $"steam/{Account}/profile1/saves/current_run.save")));
+        Assert.Equal("phone settings", Read($"steam/{Account}/settings.save"));
+
+        // Modded progress and mod sidecar files MUST remain 100% untouched!
+        Assert.Equal("MOD", Read($"steam/{Account}/modded/profile1/saves/progress.save"));
+        Assert.Equal("MOD_RUN", Read($"steam/{Account}/modded/profile3/saves/current_run.save"));
+        Assert.Equal("voice settings", Read($"steam/{Account}/modded/quickmatch_voice.json"));
+    }
+
+    [Fact]
+    public void ScopedModdedImportReplacesOnlyModdedAndLeavesStandardUntouched()
+    {
+        Put($"steam/{Account}/profile1/saves/progress.save", "STD");
+        Put($"steam/{Account}/profile1/saves/current_run.save", "STD_RUN");
+        Put($"steam/{Account}/modded/profile1/saves/progress.save", "MOD");
+        Put($"steam/{Account}/modded/profile3/saves/current_run.save", "OLD_MOD_RUN");
+        Put($"steam/{Account}/modded/quickmatch_voice.json", "voice settings");
+
+        _imports.Stage(
+            Account,
+            [new StagedSave("profile1/saves/progress.save", Bytes("CLOUD_MOD"), Sha1("CLOUD_MOD"), 1790845763)],
+            "Steam Cloud download",
+            new DateTime(2026, 12, 31, 2, 0, 0, DateTimeKind.Utc),
+            targetSet: SaveSetKind.Modded);
+
+        var pending = _imports.FindPending(Account)!;
+        Assert.Equal(SaveSetKind.Modded, pending.TargetSet);
+
+        string backup = _imports.Apply(pending, new DateTime(2026, 12, 31, 2, 0, 1, DateTimeKind.Utc));
+        Assert.True(Directory.Exists(backup));
+
+        // Standard progress and device settings MUST remain 100% untouched!
+        Assert.Equal("STD", Read($"steam/{Account}/profile1/saves/progress.save"));
+        Assert.Equal("STD_RUN", Read($"steam/{Account}/profile1/saves/current_run.save"));
+        Assert.Equal("phone settings", Read($"steam/{Account}/settings.save"));
+
+        // Modded profiles are replaced with Cloud saves, while non-profile mod sidecar stays!
+        Assert.Equal("CLOUD_MOD", Read($"steam/{Account}/modded/profile1/saves/progress.save"));
+        Assert.False(File.Exists(Path.Combine(_sandbox, $"steam/{Account}/modded/profile3/saves/current_run.save")));
+        Assert.Equal("voice settings", Read($"steam/{Account}/modded/quickmatch_voice.json"));
     }
 
     [Fact]

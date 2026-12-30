@@ -77,7 +77,8 @@ public sealed record SteaMuxUpdatePlan(
     long EstimatedGameBytes,
     BranchBuild? TargetGameBuild,
     int PendingDlcChanges,
-    IReadOnlyList<WorkshopDownload> ModUpdates);
+    IReadOnlyList<WorkshopDownload> ModUpdates,
+    bool IsEstimatedSize = true);
 
 /// <summary>
 /// Isolated multi-game storage, real SteamKit2 chunk-verified depot downloader, automatic owned Multi-DLC merger,
@@ -87,45 +88,85 @@ public sealed record SteaMuxUpdatePlan(
 public sealed class SteaMuxMultiGameManager
 {
     private const string InstalledBuildFile = "installed-build.json";
+    private const string InstalledMarkerCompatFile = ".steamux_installed.json";
     private const string MergedDlcsFile = "steamux-merged-dlcs.json";
     private const string ModsSettingsFile = "mods-settings.json";
     private const int MaxBackupSlots = 10;
+    private const long MaxSaveArchiveBytes = 128L * 1024 * 1024;
 
     private readonly string _gamesRoot;
+    private string _currentAccountKey = "local";
 
     public SteaMuxMultiGameManager(string userRootOnDisk)
     {
         _gamesRoot = System.IO.Path.Combine(userRootOnDisk, "games");
     }
 
+    /// <summary>
+    /// Active Steam account key partitioning saves &amp; backups per (appId, accountKey). Defaults to "local".
+    /// </summary>
+    public string CurrentAccountKey
+    {
+        get => _currentAccountKey;
+        set => _currentAccountKey = SanitizeAccountKey(value);
+    }
+
+    public static string SanitizeAccountKey(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return "local";
+        var chars = raw.Trim()
+            .Select(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' ? c : '_')
+            .ToArray();
+        string cleaned = new string(chars).Trim('_');
+        return cleaned.Length > 0 ? cleaned : "local";
+    }
+
     public string GetGameRoot(uint appId) =>
         System.IO.Path.Combine(_gamesRoot, appId.ToString(CultureInfo.InvariantCulture));
+
+    public string GetAccountRoot(uint appId)
+    {
+        string acct = SanitizeAccountKey(_currentAccountKey);
+        string acctRoot = System.IO.Path.Combine(GetGameRoot(appId), "accounts", acct);
+        if (acct == "local")
+            MigrateLegacyLocalDataIfNeeded(appId, acctRoot);
+        return acctRoot;
+    }
+
+    private string GetSavesRoot(uint appId) =>
+        System.IO.Path.Combine(GetAccountRoot(appId), "saves");
 
     public string GetDepotFolder(uint appId) =>
         System.IO.Path.Combine(GetGameRoot(appId), "depot");
 
     public string GetSavesFolder(uint appId, bool modded) =>
-        System.IO.Path.Combine(GetGameRoot(appId), "saves", modded ? "modded" : "standard");
+        System.IO.Path.Combine(GetSavesRoot(appId), modded ? "modded" : "standard");
 
     public string GetBackupsFolder(uint appId) =>
-        System.IO.Path.Combine(GetGameRoot(appId), "backups");
+        System.IO.Path.Combine(GetAccountRoot(appId), "backups");
 
     public string GetModsFolder(uint appId) =>
         System.IO.Path.Combine(GetGameRoot(appId), "mods");
 
     public void EnsureIsolatedFolders(uint appId)
     {
-        string root = GetGameRoot(appId);
-        System.IO.Directory.CreateDirectory(GetDepotFolder(appId));
+        RecoverInterruptedDepotSwap(appId);
+        RecoverInterruptedSavesSwap(appId);
+        string depot = GetDepotFolder(appId);
+        string mods = GetModsFolder(appId);
+        System.IO.Directory.CreateDirectory(depot);
         System.IO.Directory.CreateDirectory(GetSavesFolder(appId, modded: false));
         System.IO.Directory.CreateDirectory(GetSavesFolder(appId, modded: true));
         System.IO.Directory.CreateDirectory(GetBackupsFolder(appId));
-        System.IO.Directory.CreateDirectory(GetModsFolder(appId));
-        DeviceStorage.ExcludeFromBackup(root);
+        System.IO.Directory.CreateDirectory(mods);
+        // Exclude only re-downloadable game depots & mods from iCloud backup; keep precious local saves distinct!
+        DeviceStorage.ExcludeFromBackup(depot);
+        DeviceStorage.ExcludeFromBackup(mods);
     }
 
     public bool IsInstalled(uint appId)
     {
+        RecoverInterruptedDepotSwap(appId);
         string depot = GetDepotFolder(appId);
         if (!System.IO.Directory.Exists(depot)) return false;
         if (ReadInstalledMeta(appId) == null) return false;
@@ -135,21 +176,43 @@ public sealed class SteaMuxMultiGameManager
         if (appId == 1942280)
             return System.IO.File.Exists(System.IO.Path.Combine(depot, "Brotato.pck"));
 
-        return System.IO.Directory.EnumerateFiles(depot, "*", System.IO.SearchOption.AllDirectories).Any();
+        return System.IO.Directory.EnumerateFiles(depot, "*", System.IO.SearchOption.AllDirectories)
+            .Any(f => !f.EndsWith(DepotDownload.PartialSuffix, StringComparison.OrdinalIgnoreCase));
     }
 
     public bool HasPartialDownload(uint appId)
     {
+        RecoverInterruptedDepotSwap(appId);
         if (IsInstalled(appId)) return false;
-        string depot = GetDepotFolder(appId);
-        if (!System.IO.Directory.Exists(depot)) return false;
-        return System.IO.Directory.EnumerateFiles(depot, "*" + DepotDownload.PartialSuffix, System.IO.SearchOption.AllDirectories).Any();
+        foreach (string dir in new[] { GetDepotFolder(appId) + ".staging", GetDepotFolder(appId) })
+        {
+            if (!System.IO.Directory.Exists(dir)) continue;
+            if (System.IO.Directory.EnumerateFiles(dir, "*", System.IO.SearchOption.AllDirectories).Any())
+                return true;
+        }
+        return false;
     }
 
     public long TotalUsedBytes()
     {
         if (!System.IO.Directory.Exists(_gamesRoot)) return 0;
         return SumDirectoryBytes(_gamesRoot);
+    }
+
+    public (long GameAndModBytes, long SaveAndBackupBytes) SplitUsedBytes()
+    {
+        if (!System.IO.Directory.Exists(_gamesRoot)) return (0, 0);
+        long gameMod = 0, saveBak = 0;
+        foreach (string appDir in System.IO.Directory.EnumerateDirectories(_gamesRoot))
+        {
+            gameMod += SumDirectoryBytes(System.IO.Path.Combine(appDir, "depot"));
+            gameMod += SumDirectoryBytes(System.IO.Path.Combine(appDir, "depot.staging"));
+            gameMod += SumDirectoryBytes(System.IO.Path.Combine(appDir, "mods"));
+            saveBak += SumDirectoryBytes(System.IO.Path.Combine(appDir, "accounts"));
+            saveBak += SumDirectoryBytes(System.IO.Path.Combine(appDir, "saves"));
+            saveBak += SumDirectoryBytes(System.IO.Path.Combine(appDir, "backups"));
+        }
+        return (gameMod, saveBak);
     }
 
     public SteaMuxInstalledGameMeta? ReadInstalledMeta(uint appId)
@@ -254,6 +317,8 @@ public sealed class SteaMuxMultiGameManager
     {
         EnsureIsolatedFolders(entry.AppId);
         string depotFolder = GetDepotFolder(entry.AppId);
+        string stagingFolder = depotFolder + ".staging";
+        bool updatingExisting = IsInstalled(entry.AppId);
 
         onProgress(0.02, "正在核验 Steam 入库", $"正在确认账号拥有《{entry.TitleZh}》...");
         await login.ConnectAndVerifyAppAsync(entry.AppId, ct).ConfigureAwait(false);
@@ -285,7 +350,7 @@ public sealed class SteaMuxMultiGameManager
 
         try
         {
-            var baseFiles = MapManifestFiles(baseDepot.Manifest, depotFolder);
+            var baseFiles = MapManifestFiles(baseDepot.Manifest, stagingFolder);
             long baseBytes = baseFiles.Sum(f => (long)f.Source.TotalSize);
 
             foreach (var dlc in ownedDlcs)
@@ -298,7 +363,7 @@ public sealed class SteaMuxMultiGameManager
                     dlc.ManifestId,
                     dlc.Branch,
                     ct).ConfigureAwait(false);
-                var dlcFiles = MapManifestFiles(dlcDepot.Manifest, depotFolder);
+                var dlcFiles = MapManifestFiles(dlcDepot.Manifest, stagingFolder);
                 long dlcBytes = dlcFiles.Sum(f => (long)f.Source.TotalSize);
                 openedDlcDepots.Add((dlc, dlcDepot, dlcFiles, dlcBytes));
             }
@@ -309,6 +374,9 @@ public sealed class SteaMuxMultiGameManager
             {
                 throw new System.IO.IOException($"手机剩余存储空间不足：需要约 {AppStorage.FormatBytes(grandTotal)}。");
             }
+
+            // Stage into depot.staging so an interrupted update NEVER corrupts or mixes files into the live depot!
+            PrepareDepotStaging(depotFolder, stagingFolder, baseFiles.Concat(openedDlcDepots.SelectMany(d => d.Files)), updatingExisting, ct);
 
             long completedPriorBytes = 0;
             int lastPct = -1;
@@ -330,7 +398,7 @@ public sealed class SteaMuxMultiGameManager
             await new DepotDownload(
                 baseDepot,
                 baseFiles,
-                (done, _) => ReportChunkProgress(done, "正在下载游戏", dlcPlanHint)).RunAsync(ct).ConfigureAwait(false);
+                (done, _) => ReportChunkProgress(done, updatingExisting ? "正在更新游戏" : "正在下载游戏", dlcPlanHint)).RunAsync(ct).ConfigureAwait(false);
 
             completedPriorBytes += baseBytes;
 
@@ -351,11 +419,19 @@ public sealed class SteaMuxMultiGameManager
                 dlcManifestMap[dlcInfo.DepotId] = dlcInfo.ManifestId;
 
                 var relNames = dlcFiles
-                    .Select(f => System.IO.Path.GetRelativePath(depotFolder, f.Path).Replace('\\', '/'))
+                    .Select(f => System.IO.Path.GetRelativePath(stagingFolder, f.Path).Replace('\\', '/'))
                     .Order(StringComparer.OrdinalIgnoreCase)
                     .ToList();
                 mergedItems.Add(new SteaMuxMergedDlcItem(dlcInfo.DlcAppId, dlcInfo.DepotId, dlcInfo.ManifestId, relNames));
             }
+
+            // Remove any leftover .partial files in staging before committing the atomic swap.
+            foreach (string partialFile in System.IO.Directory.EnumerateFiles(stagingFolder, "*" + DepotDownload.PartialSuffix, System.IO.SearchOption.AllDirectories).ToList())
+            {
+                try { System.IO.File.Delete(partialFile); } catch { }
+            }
+
+            CommitStagedDepotSwap(depotFolder, stagingFolder);
 
             var mergedSummary = new SteaMuxMergedDlcSummary(
                 entry.AppId,
@@ -463,6 +539,13 @@ public sealed class SteaMuxMultiGameManager
 
     public (string StatusLine, string CardSubtitle, int BackupCount) ReadLocalSaveInfo(uint appId)
     {
+        var (_, _, statusLine, cardSub, backups) = ReadLocalSaveDetails(appId);
+        return (statusLine, cardSub, backups);
+    }
+
+    public (int ActiveFiles, DateTimeOffset? LastModified, string StatusLine, string CardSubtitle, int BackupCount) ReadLocalSaveDetails(uint appId)
+    {
+        RecoverInterruptedSavesSwap(appId);
         bool modsOn = IsModsMasterEnabled(appId);
         string modeTag = modsOn ? "Mod 存档" : "原版存档";
         string activeDir = GetSavesFolder(appId, modsOn);
@@ -472,20 +555,21 @@ public sealed class SteaMuxMultiGameManager
 
         if (System.IO.Directory.Exists(activeDir))
         {
-            var files = System.IO.Directory.EnumerateFiles(activeDir, "*", System.IO.SearchOption.AllDirectories)
-                .Select(f => new System.IO.FileInfo(f))
-                .ToList();
+            var files = SaveBackupStore.EnumerateRegularFiles(activeDir).ToList();
             if (files.Count > 0)
             {
-                DateTime newest = files.Max(f => f.LastWriteTime);
-                return ($"已保存到手机 · {newest:HH:mm}{dlcNote}", $"{modeTag}  ·  {newest:MM-dd HH:mm}  ·  {files.Count} 个文件", backups);
+                DateTime newestUtc = files.Max(f => f.LastWriteTimeUtc);
+                DateTimeOffset newestLocal = new DateTimeOffset(newestUtc, TimeSpan.Zero).ToLocalTime();
+                return (
+                    files.Count,
+                    newestLocal,
+                    $"已保存到手机 · {newestLocal:HH:mm}{dlcNote}",
+                    $"{modeTag}  ·  {newestLocal:MM-dd HH:mm}  ·  {files.Count} 个文件",
+                    backups);
             }
         }
 
-        if (IsInstalled(appId))
-            return ($"已保存到手机{dlcNote}", $"{modeTag}  ·  独立沙盒存储就绪", backups);
-
-        return ($"手机本地独立存储", $"{modeTag}  ·  与原版互不覆盖", backups);
+        return (0, null, $"暂无本机存档{dlcNote}", "游玩或导入存档后，进度默认保存在这台手机", backups);
     }
 
     public IReadOnlyList<SteaMuxBackupSlot> ListBackups(uint appId)
@@ -493,114 +577,168 @@ public sealed class SteaMuxMultiGameManager
         string folder = GetBackupsFolder(appId);
         if (!System.IO.Directory.Exists(folder)) return [];
 
-        var list = new List<SteaMuxBackupSlot>();
-        foreach (string zipPath in System.IO.Directory.EnumerateFiles(folder, "*.zip"))
-        {
-            try
-            {
-                string metaPath = zipPath + ".json";
-                var fi = new System.IO.FileInfo(zipPath);
-                string id = System.IO.Path.GetFileNameWithoutExtension(zipPath);
-                bool manual = id.EndsWith("-manual", StringComparison.OrdinalIgnoreCase);
-                DateTimeOffset created = fi.CreationTimeUtc;
-                int fileCount = 1;
-                long totalBytes = fi.Length;
-
-                if (System.IO.File.Exists(metaPath))
-                {
-                    using var doc = JsonDocument.Parse(System.IO.File.ReadAllText(metaPath));
-                    var r = doc.RootElement;
-                    if (r.TryGetProperty("manual", out var m) && m.ValueKind is JsonValueKind.True or JsonValueKind.False)
-                        manual = m.GetBoolean();
-                    if (r.TryGetProperty("createdUtc", out var c) && DateTimeOffset.TryParse(c.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var dto))
-                        created = dto;
-                    if (r.TryGetProperty("files", out var fc) && fc.TryGetInt32(out int fci))
-                        fileCount = fci;
-                    if (r.TryGetProperty("totalBytes", out var tb) && tb.TryGetInt64(out long tbi))
-                        totalBytes = tbi;
-                }
-
-                list.Add(new SteaMuxBackupSlot(id, manual, created, fileCount, totalBytes));
-            }
-            catch { }
-        }
-
-        return list.OrderByDescending(b => b.CreatedUtc).Take(MaxBackupSlots).ToList();
+        return ReadAllBackupSlots(folder)
+            .Take(MaxBackupSlots)
+            .Select(s => s.Slot)
+            .ToList();
     }
 
-    public SteaMuxBackupSlot? CreateBackup(uint appId, bool manual)
+    public SteaMuxBackupSlot? CreateBackup(uint appId, bool manual) =>
+        CreateBackupInternal(appId, manual, pruneOld: true);
+
+    internal SteaMuxBackupSlot? CreateBackupInternal(uint appId, bool manual, bool pruneOld)
     {
         EnsureIsolatedFolders(appId);
-        string savesRoot = System.IO.Path.Combine(GetGameRoot(appId), "saves");
-        var allFiles = System.IO.Directory.Exists(savesRoot)
-            ? System.IO.Directory.EnumerateFiles(savesRoot, "*", System.IO.SearchOption.AllDirectories).ToList()
-            : [];
+        string savesRoot = GetSavesRoot(appId);
+        var allFiles = SaveBackupStore.EnumerateRegularFiles(savesRoot).ToList();
         if (allFiles.Count == 0) return null;
 
         DateTimeOffset now = DateTimeOffset.UtcNow;
-        string id = $"{now:yyyyMMdd-HHmmssfff}-{(manual ? "manual" : "auto")}";
-        string zipPath = System.IO.Path.Combine(GetBackupsFolder(appId), id + ".zip");
-        long rawBytes = 0;
+        string baseId = $"{now:yyyyMMdd-HHmmssfff}-{(manual ? "manual" : "auto")}";
+        string backupsDir = GetBackupsFolder(appId);
+        System.IO.Directory.CreateDirectory(backupsDir);
 
-        using (var zip = ZipFile.Open(zipPath, ZipArchiveMode.Create))
+        string id = baseId;
+        int suffix = 2;
+        while (System.IO.File.Exists(System.IO.Path.Combine(backupsDir, id + ".zip")))
         {
-            foreach (string file in allFiles)
-            {
-                rawBytes += new System.IO.FileInfo(file).Length;
-                string rel = System.IO.Path.GetRelativePath(savesRoot, file).Replace('\\', '/');
-                zip.CreateEntryFromFile(file, rel, CompressionLevel.Optimal);
-            }
+            id = $"{baseId}-{suffix++}";
         }
 
-        var meta = new JsonObject
-        {
-            ["id"] = id,
-            ["manual"] = manual,
-            ["createdUtc"] = now.ToString("O", CultureInfo.InvariantCulture),
-            ["files"] = allFiles.Count,
-            ["totalBytes"] = rawBytes,
-        };
-        System.IO.File.WriteAllText(zipPath + ".json", meta.ToJsonString() + "\n");
+        string zipPath = System.IO.Path.Combine(backupsDir, id + ".zip");
+        string partialZip = zipPath + ".partial";
+        if (System.IO.File.Exists(partialZip)) System.IO.File.Delete(partialZip);
+        long rawBytes = 0;
 
-        PruneOldBackups(appId);
+        try
+        {
+            using (var zip = ZipFile.Open(partialZip, ZipArchiveMode.Create))
+            {
+                foreach (var file in allFiles)
+                {
+                    rawBytes += file.Length;
+                    string rel = System.IO.Path.GetRelativePath(savesRoot, file.FullName).Replace('\\', '/');
+                    zip.CreateEntryFromFile(file.FullName, rel, CompressionLevel.Optimal);
+                }
+            }
+            System.IO.File.Move(partialZip, zipPath, overwrite: true);
+
+            var meta = new JsonObject
+            {
+                ["id"] = id,
+                ["account"] = SanitizeAccountKey(_currentAccountKey),
+                ["manual"] = manual,
+                ["createdUtc"] = now.ToString("O", CultureInfo.InvariantCulture),
+                ["files"] = allFiles.Count,
+                ["totalBytes"] = rawBytes,
+            };
+            WriteJsonAtomically(zipPath + ".json", meta);
+        }
+        catch
+        {
+            try { if (System.IO.File.Exists(partialZip)) System.IO.File.Delete(partialZip); } catch { }
+            try { if (System.IO.File.Exists(zipPath)) System.IO.File.Delete(zipPath); } catch { }
+            throw;
+        }
+
+        if (pruneOld)
+            PruneBackups(appId, MaxBackupSlots, protectedBackupId: null);
+
         return new SteaMuxBackupSlot(id, manual, now, allFiles.Count, rawBytes);
     }
 
     public int RestoreBackup(uint appId, string backupId)
     {
-        string zipPath = System.IO.Path.Combine(GetBackupsFolder(appId), backupId + ".zip");
+        if (string.IsNullOrWhiteSpace(backupId) || backupId.Contains('/') || backupId.Contains('\\') || backupId.Contains("..", StringComparison.Ordinal))
+            throw new ArgumentException("无效的备份标识。", nameof(backupId));
+
+        RecoverInterruptedSavesSwap(appId);
+        string backupsFolder = GetBackupsFolder(appId);
+        string zipPath = System.IO.Path.Combine(backupsFolder, backupId + ".zip");
         if (!System.IO.File.Exists(zipPath))
-            throw new System.IO.FileNotFoundException("未找到该历史备份档位。");
+            throw new System.IO.FileNotFoundException("未找到该历史备份档位。", zipPath);
 
-        // Always snapshot current progress before replacing
-        CreateBackup(appId, manual: false);
-
-        string savesRoot = System.IO.Path.Combine(GetGameRoot(appId), "saves");
-        string staging = savesRoot + ".restore-staging";
-        if (System.IO.Directory.Exists(staging)) System.IO.Directory.Delete(staging, recursive: true);
-        System.IO.Directory.CreateDirectory(System.IO.Path.Combine(staging, "standard"));
-        System.IO.Directory.CreateDirectory(System.IO.Path.Combine(staging, "modded"));
+        string accountRoot = GetAccountRoot(appId);
+        System.IO.Directory.CreateDirectory(accountRoot);
+        string stageDir = System.IO.Path.Combine(accountRoot, "restore-stage-" + Guid.NewGuid().ToString("N"));
+        string rollbackDir = System.IO.Path.Combine(accountRoot, "rollback-" + Guid.NewGuid().ToString("N"));
+        string savesRoot = GetSavesRoot(appId);
 
         int count = 0;
-        string rootFull = System.IO.Path.GetFullPath(staging) + System.IO.Path.DirectorySeparatorChar;
-        using (var zip = ZipFile.OpenRead(zipPath))
+        try
         {
-            foreach (var entry in zip.Entries)
-            {
-                if (string.IsNullOrEmpty(entry.Name)) continue;
-                string norm = entry.FullName.Replace('\\', '/').TrimStart('/');
-                string dest = System.IO.Path.GetFullPath(System.IO.Path.Combine(staging, norm));
-                if (!dest.StartsWith(rootFull, StringComparison.Ordinal))
-                    throw new System.IO.InvalidDataException("备份压缩包路径非法。");
-                System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(dest)!);
-                entry.ExtractToFile(dest, overwrite: true);
-                count++;
-            }
-        }
+            // Step a: Extract and verify 100% of the archive into a fresh temporary staging folder BEFORE
+            // creating any pre-restore auto-backup or touching active saves!
+            System.IO.Directory.CreateDirectory(System.IO.Path.Combine(stageDir, "standard"));
+            System.IO.Directory.CreateDirectory(System.IO.Path.Combine(stageDir, "modded"));
+            string rootFull = System.IO.Path.GetFullPath(stageDir).TrimEnd(System.IO.Path.DirectorySeparatorChar) + System.IO.Path.DirectorySeparatorChar;
+            long extractedBytes = 0;
 
-        if (System.IO.Directory.Exists(savesRoot)) System.IO.Directory.Delete(savesRoot, recursive: true);
-        System.IO.Directory.Move(staging, savesRoot);
-        return count;
+            using (var zip = ZipFile.OpenRead(zipPath))
+            {
+                foreach (var entry in zip.Entries)
+                {
+                    int unixMode = (entry.ExternalAttributes >> 16) & 0xF000;
+                    if (unixMode == 0xA000)
+                        throw new System.IO.InvalidDataException("备份压缩包包含不安全的符号链接。");
+                    if (string.IsNullOrEmpty(entry.Name) && entry.FullName.EndsWith('/')) continue;
+
+                    string norm = entry.FullName.Replace('\\', '/').TrimStart('/');
+                    if (norm.Length == 0 || norm.Contains(':') || norm.Contains('\0') || norm.Split('/').Any(p => p is ".." or "." or ""))
+                        throw new System.IO.InvalidDataException("备份压缩包路径非法。");
+
+                    string dest = System.IO.Path.GetFullPath(System.IO.Path.Combine(stageDir, norm.Replace('/', System.IO.Path.DirectorySeparatorChar)));
+                    if (!dest.StartsWith(rootFull, StringComparison.Ordinal))
+                        throw new System.IO.InvalidDataException("备份压缩包路径非法。");
+
+                    System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(dest)!);
+                    ExtractEntryVerified(entry, dest, MaxSaveArchiveBytes, ref extractedBytes);
+                    count++;
+                }
+            }
+
+            if (count == 0)
+                throw new System.IO.InvalidDataException("备份压缩包内没有可恢复的存档文件。");
+
+            // Step b: If active saves are non-empty, create pre-restore auto-backup with pruneOld: false
+            // so backupId is NEVER pruned before swap, and abort fail-closed if backup fails!
+            if (SaveBackupStore.EnumerateRegularFiles(savesRoot).Any())
+            {
+                var safetySlot = CreateBackupInternal(appId, manual: false, pruneOld: false);
+                if (safetySlot == null)
+                    throw new System.IO.IOException("无法为当前存档创建恢复前保护备份，已中止恢复。");
+            }
+
+            // Step c: Atomic swap via rollback-<guid>, then delete rollback, then prune while protecting backupId!
+            bool hadActive = System.IO.Directory.Exists(savesRoot);
+            if (hadActive)
+                System.IO.Directory.Move(savesRoot, rollbackDir);
+            try
+            {
+                System.IO.Directory.Move(stageDir, savesRoot);
+            }
+            catch
+            {
+                if (hadActive && System.IO.Directory.Exists(rollbackDir) && !System.IO.Directory.Exists(savesRoot))
+                    System.IO.Directory.Move(rollbackDir, savesRoot);
+                throw;
+            }
+
+            if (System.IO.Directory.Exists(rollbackDir))
+                System.IO.Directory.Delete(rollbackDir, recursive: true);
+
+            PruneBackups(appId, maxKeep: MaxBackupSlots, protectedBackupId: backupId);
+            return count;
+        }
+        finally
+        {
+            try
+            {
+                if (System.IO.Directory.Exists(stageDir))
+                    System.IO.Directory.Delete(stageDir, recursive: true);
+            }
+            catch { }
+        }
     }
 
     public SteaMuxSaveZipInspection InspectSaveZip(uint appId, string archivePath)
@@ -613,19 +751,26 @@ public sealed class SteaMuxMultiGameManager
 
         foreach (var entry in zip.Entries)
         {
-            if (string.IsNullOrEmpty(entry.Name)) continue;
+            int unixMode = (entry.ExternalAttributes >> 16) & 0xF000;
+            if (unixMode == 0xA000)
+                throw new System.IO.InvalidDataException("存档压缩包包含不安全的符号链接。");
+            if (string.IsNullOrEmpty(entry.Name) && entry.FullName.EndsWith('/')) continue;
+
             string norm = entry.FullName.Replace('\\', '/').TrimStart('/');
-            if (norm.Length == 0 || norm.Contains("..", StringComparison.Ordinal) || norm.Contains(':'))
+            if (norm.Length == 0 || norm.Contains(':') || norm.Contains('\0') || norm.Split('/').Any(p => p is ".." or "." or ""))
                 throw new System.IO.InvalidDataException("存档压缩包包含不安全的相对路径。");
+            if (norm.StartsWith("__MACOSX/", StringComparison.OrdinalIgnoreCase) || norm.EndsWith(".DS_Store", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            ExtractEntryDryRun(entry, MaxSaveArchiveBytes, ref bytes);
             files++;
-            bytes += entry.Length;
             if (norm.StartsWith("modded/", StringComparison.OrdinalIgnoreCase)) hasModded = true;
             int slash = norm.IndexOf('/');
             if (slash > 0) topFolders.Add(norm[..slash]);
         }
 
         if (files == 0)
-            throw new System.IO.InvalidDataException("所选存档压缩包内没有任何文件。");
+            throw new System.IO.InvalidDataException("所选存档压缩包内没有任何有效存档文件。");
 
         return new SteaMuxSaveZipInspection(appId, archivePath, files, Math.Max(1, topFolders.Count), bytes, hasModded);
     }
@@ -633,77 +778,170 @@ public sealed class SteaMuxMultiGameManager
     public int ImportSaveZip(uint appId, string archivePath)
     {
         EnsureIsolatedFolders(appId);
-        CreateBackup(appId, manual: false);
-
         bool targetModded = IsModsMasterEnabled(appId);
-        string savesRoot = System.IO.Path.Combine(GetGameRoot(appId), "saves");
-        string activeTarget = GetSavesFolder(appId, targetModded);
+        string accountRoot = GetAccountRoot(appId);
+        string savesRoot = GetSavesRoot(appId);
+        string stageDir = System.IO.Path.Combine(accountRoot, "import-stage-" + Guid.NewGuid().ToString("N"));
+        string rollbackDir = System.IO.Path.Combine(accountRoot, "rollback-" + Guid.NewGuid().ToString("N"));
 
-        using var zip = ZipFile.OpenRead(archivePath);
-        var validEntries = zip.Entries
-            .Where(e => !string.IsNullOrEmpty(e.Name))
-            .Select(e => (Entry: e, Norm: e.FullName.Replace('\\', '/').TrimStart('/')))
-            .ToList();
-
-        bool structured = validEntries.Any(e =>
-            e.Norm.StartsWith("standard/", StringComparison.OrdinalIgnoreCase) ||
-            e.Norm.StartsWith("modded/", StringComparison.OrdinalIgnoreCase));
-
-        string baseDest = structured ? savesRoot : activeTarget;
-        string baseFull = System.IO.Path.GetFullPath(baseDest) + System.IO.Path.DirectorySeparatorChar;
         int imported = 0;
-
-        foreach (var (entry, norm) in validEntries)
+        try
         {
-            if (norm.Contains("..", StringComparison.Ordinal) || norm.Contains(':'))
-                throw new System.IO.InvalidDataException("存档路径越界，已拒绝导入。");
-            string dest = System.IO.Path.GetFullPath(System.IO.Path.Combine(baseDest, norm));
-            if (!dest.StartsWith(baseFull, StringComparison.Ordinal))
-                throw new System.IO.InvalidDataException("存档路径越界，已拒绝导入。");
-            System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(dest)!);
-            entry.ExtractToFile(dest, overwrite: true);
-            imported++;
-        }
+            System.IO.Directory.CreateDirectory(System.IO.Path.Combine(stageDir, "standard"));
+            System.IO.Directory.CreateDirectory(System.IO.Path.Combine(stageDir, "modded"));
 
-        return imported;
+            using (var zip = ZipFile.OpenRead(archivePath))
+            {
+                var validEntries = new List<(ZipArchiveEntry Entry, string Norm)>();
+                foreach (var entry in zip.Entries)
+                {
+                    int unixMode = (entry.ExternalAttributes >> 16) & 0xF000;
+                    if (unixMode == 0xA000)
+                        throw new System.IO.InvalidDataException("存档压缩包包含符号链接，已拒绝导入。");
+                    if (string.IsNullOrEmpty(entry.Name) && entry.FullName.EndsWith('/')) continue;
+
+                    string norm = entry.FullName.Replace('\\', '/').TrimStart('/');
+                    if (norm.Length == 0 || norm.Contains(':') || norm.Contains('\0') || norm.Split('/').Any(p => p is ".." or "." or ""))
+                        throw new System.IO.InvalidDataException("存档路径越界，已拒绝导入。");
+                    if (norm.StartsWith("__MACOSX/", StringComparison.OrdinalIgnoreCase) || norm.EndsWith(".DS_Store", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    validEntries.Add((entry, norm));
+                }
+
+                if (validEntries.Count == 0)
+                    throw new System.IO.InvalidDataException("所选存档压缩包为空，已拒绝导入。");
+
+                bool hasStandardPrefix = validEntries.Any(e => e.Norm.StartsWith("standard/", StringComparison.OrdinalIgnoreCase));
+                bool hasModdedPrefix = validEntries.Any(e => e.Norm.StartsWith("modded/", StringComparison.OrdinalIgnoreCase));
+                bool structured = hasStandardPrefix || hasModdedPrefix;
+
+                // Preserve any save set NOT targeted by this archive so the other mode's progress is never wiped!
+                if (!structured)
+                {
+                    string keepMode = targetModded ? "standard" : "modded";
+                    CopySubtreeIfPresent(
+                        System.IO.Path.Combine(savesRoot, keepMode),
+                        System.IO.Path.Combine(stageDir, keepMode));
+                }
+                else
+                {
+                    if (!hasStandardPrefix)
+                        CopySubtreeIfPresent(System.IO.Path.Combine(savesRoot, "standard"), System.IO.Path.Combine(stageDir, "standard"));
+                    if (!hasModdedPrefix)
+                        CopySubtreeIfPresent(System.IO.Path.Combine(savesRoot, "modded"), System.IO.Path.Combine(stageDir, "modded"));
+                }
+
+                string extractBase = structured
+                    ? stageDir
+                    : System.IO.Path.Combine(stageDir, targetModded ? "modded" : "standard");
+                string baseFull = System.IO.Path.GetFullPath(extractBase).TrimEnd(System.IO.Path.DirectorySeparatorChar) + System.IO.Path.DirectorySeparatorChar;
+                long totalExtractedBytes = 0;
+
+                foreach (var (entry, norm) in validEntries)
+                {
+                    string dest = System.IO.Path.GetFullPath(System.IO.Path.Combine(extractBase, norm.Replace('/', System.IO.Path.DirectorySeparatorChar)));
+                    if (!dest.StartsWith(baseFull, StringComparison.Ordinal))
+                        throw new System.IO.InvalidDataException("存档路径越界，已拒绝导入。");
+                    System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(dest)!);
+                    ExtractEntryVerified(entry, dest, MaxSaveArchiveBytes, ref totalExtractedBytes);
+                    imported++;
+                }
+            }
+
+            // Fail-closed pre-import safety backup of existing saves BEFORE touching savesRoot!
+            if (SaveBackupStore.EnumerateRegularFiles(savesRoot).Any())
+            {
+                var safetySlot = CreateBackupInternal(appId, manual: false, pruneOld: false);
+                if (safetySlot == null)
+                    throw new System.IO.IOException("无法在导入前备份当前存档，已中止导入。");
+            }
+
+            bool hadActive = System.IO.Directory.Exists(savesRoot);
+            if (hadActive)
+                System.IO.Directory.Move(savesRoot, rollbackDir);
+            try
+            {
+                System.IO.Directory.Move(stageDir, savesRoot);
+            }
+            catch
+            {
+                if (hadActive && System.IO.Directory.Exists(rollbackDir) && !System.IO.Directory.Exists(savesRoot))
+                    System.IO.Directory.Move(rollbackDir, savesRoot);
+                throw;
+            }
+
+            if (System.IO.Directory.Exists(rollbackDir))
+                System.IO.Directory.Delete(rollbackDir, recursive: true);
+
+            PruneBackups(appId, maxKeep: MaxBackupSlots, protectedBackupId: null);
+            return imported;
+        }
+        finally
+        {
+            try
+            {
+                if (System.IO.Directory.Exists(stageDir))
+                    System.IO.Directory.Delete(stageDir, recursive: true);
+            }
+            catch { }
+        }
     }
 
     public string? ExportSavesZip(SteaMuxGameEntry entry)
     {
-        string savesRoot = System.IO.Path.Combine(GetGameRoot(entry.AppId), "saves");
+        RecoverInterruptedSavesSwap(entry.AppId);
+        string savesRoot = GetSavesRoot(entry.AppId);
         if (!System.IO.Directory.Exists(savesRoot)) return null;
-        var allFiles = System.IO.Directory.EnumerateFiles(savesRoot, "*", System.IO.SearchOption.AllDirectories).ToList();
+        var allFiles = SaveBackupStore.EnumerateRegularFiles(savesRoot).ToList();
         if (allFiles.Count == 0) return null;
 
         string outDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "shared-saves");
         System.IO.Directory.CreateDirectory(outDir);
         string safeTitle = entry.TitleEn.Replace(' ', '-');
         string outPath = System.IO.Path.Combine(outDir, $"{safeTitle}-Saves-{DateTime.Now:yyyyMMdd-HHmmss}.zip");
-        if (System.IO.File.Exists(outPath)) System.IO.File.Delete(outPath);
+        string partial = outPath + ".partial";
+        if (System.IO.File.Exists(partial)) System.IO.File.Delete(partial);
 
-        using var zip = ZipFile.Open(outPath, ZipArchiveMode.Create);
-        foreach (string f in allFiles)
+        using (var zip = ZipFile.Open(partial, ZipArchiveMode.Create))
         {
-            string rel = System.IO.Path.GetRelativePath(savesRoot, f).Replace('\\', '/');
-            zip.CreateEntryFromFile(f, rel, CompressionLevel.Optimal);
+            foreach (var f in allFiles)
+            {
+                string rel = System.IO.Path.GetRelativePath(savesRoot, f.FullName).Replace('\\', '/');
+                zip.CreateEntryFromFile(f.FullName, rel, CompressionLevel.Optimal);
+            }
         }
+        System.IO.File.Move(partial, outPath, overwrite: true);
         return outPath;
     }
 
-    private void PruneOldBackups(uint appId)
+    public void PruneBackups(uint appId, int maxKeep = MaxBackupSlots, string? protectedBackupId = null)
     {
         string folder = GetBackupsFolder(appId);
         if (!System.IO.Directory.Exists(folder)) return;
-        var zips = System.IO.Directory.EnumerateFiles(folder, "*.zip")
-            .Select(p => new System.IO.FileInfo(p))
-            .OrderByDescending(f => f.CreationTimeUtc)
-            .ToList();
-        for (int i = MaxBackupSlots; i < zips.Count; i++)
+
+        var ordered = ReadAllBackupSlots(folder);
+        if (ordered.Count <= maxKeep) return;
+
+        var keepIds = new HashSet<string>(StringComparer.Ordinal);
+        if (!string.IsNullOrEmpty(protectedBackupId) && ordered.Any(s => string.Equals(s.Slot.Id, protectedBackupId, StringComparison.Ordinal)))
         {
+            keepIds.Add(protectedBackupId);
+        }
+
+        foreach (var item in ordered)
+        {
+            if (keepIds.Count >= maxKeep) break;
+            keepIds.Add(item.Slot.Id);
+        }
+
+        foreach (var item in ordered)
+        {
+            if (keepIds.Contains(item.Slot.Id)) continue;
             try
             {
-                zips[i].Delete();
-                string meta = zips[i].FullName + ".json";
+                if (System.IO.File.Exists(item.ZipPath)) System.IO.File.Delete(item.ZipPath);
+                string meta = item.ZipPath + ".json";
                 if (System.IO.File.Exists(meta)) System.IO.File.Delete(meta);
             }
             catch { }
@@ -1059,6 +1297,226 @@ public sealed class SteaMuxMultiGameManager
             ["dlcManifests"] = dlcObj,
         };
         WriteJsonAtomically(System.IO.Path.Combine(GetGameRoot(meta.AppId), InstalledBuildFile), obj);
+        WriteJsonAtomically(System.IO.Path.Combine(GetGameRoot(meta.AppId), InstalledMarkerCompatFile), obj);
+    }
+
+    private void MigrateLegacyLocalDataIfNeeded(uint appId, string localAcctRoot)
+    {
+        try
+        {
+            string gameRoot = GetGameRoot(appId);
+            string legacySaves = System.IO.Path.Combine(gameRoot, "saves");
+            string targetSaves = System.IO.Path.Combine(localAcctRoot, "saves");
+            if (System.IO.Directory.Exists(legacySaves) &&
+                SaveBackupStore.EnumerateRegularFiles(legacySaves).Any() &&
+                !SaveBackupStore.EnumerateRegularFiles(targetSaves).Any())
+            {
+                CopySubtreeIfPresent(legacySaves, targetSaves);
+            }
+
+            string legacyBackups = System.IO.Path.Combine(gameRoot, "backups");
+            string targetBackups = System.IO.Path.Combine(localAcctRoot, "backups");
+            if (System.IO.Directory.Exists(legacyBackups) &&
+                System.IO.Directory.EnumerateFiles(legacyBackups, "*.zip").Any() &&
+                (!System.IO.Directory.Exists(targetBackups) || !System.IO.Directory.EnumerateFiles(targetBackups, "*.zip").Any()))
+            {
+                System.IO.Directory.CreateDirectory(targetBackups);
+                foreach (string file in System.IO.Directory.EnumerateFiles(legacyBackups))
+                {
+                    string dest = System.IO.Path.Combine(targetBackups, System.IO.Path.GetFileName(file));
+                    if (!System.IO.File.Exists(dest))
+                    {
+                        System.IO.File.Copy(file, dest);
+                        System.IO.File.SetLastWriteTimeUtc(dest, System.IO.File.GetLastWriteTimeUtc(file));
+                    }
+                }
+            }
+        }
+        catch { }
+    }
+
+    private void RecoverInterruptedDepotSwap(uint appId)
+    {
+        string depot = GetDepotFolder(appId);
+        string rollback = depot + ".rollback";
+        if (!System.IO.Directory.Exists(depot) && System.IO.Directory.Exists(rollback))
+        {
+            try { System.IO.Directory.Move(rollback, depot); } catch { }
+        }
+        else if (System.IO.Directory.Exists(depot) && System.IO.Directory.Exists(rollback))
+        {
+            try { System.IO.Directory.Delete(rollback, recursive: true); } catch { }
+        }
+    }
+
+    private void RecoverInterruptedSavesSwap(uint appId)
+    {
+        string acctRoot = System.IO.Path.Combine(GetGameRoot(appId), "accounts", SanitizeAccountKey(_currentAccountKey));
+        if (!System.IO.Directory.Exists(acctRoot)) return;
+        string savesRoot = System.IO.Path.Combine(acctRoot, "saves");
+        foreach (string dir in System.IO.Directory.EnumerateDirectories(acctRoot, "rollback-*").ToList())
+        {
+            if (!System.IO.Directory.Exists(savesRoot))
+            {
+                try { System.IO.Directory.Move(dir, savesRoot); } catch { }
+            }
+            else
+            {
+                try { System.IO.Directory.Delete(dir, recursive: true); } catch { }
+            }
+        }
+    }
+
+    private static void PrepareDepotStaging(
+        string liveDepotFolder,
+        string stagingFolder,
+        IEnumerable<DepotFile> manifestFiles,
+        bool seedFromLiveDepot,
+        CancellationToken ct)
+    {
+        System.IO.Directory.CreateDirectory(stagingFolder);
+        var expectedPaths = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var df in manifestFiles)
+        {
+            expectedPaths.Add(System.IO.Path.GetFullPath(df.Path));
+            expectedPaths.Add(System.IO.Path.GetFullPath(df.Path + DepotDownload.PartialSuffix));
+        }
+
+        // Remove any stale files in staging not belonging to the target manifests (preserving valid .partial chunks for resume).
+        foreach (string existing in System.IO.Directory.EnumerateFiles(stagingFolder, "*", System.IO.SearchOption.AllDirectories).ToList())
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!expectedPaths.Contains(System.IO.Path.GetFullPath(existing)))
+            {
+                try { System.IO.File.Delete(existing); } catch { }
+            }
+        }
+
+        // Seed unchanged files from live depot when updating an existing installation so unchanged bytes are reused locally.
+        if (seedFromLiveDepot && System.IO.Directory.Exists(liveDepotFolder))
+        {
+            foreach (var df in manifestFiles)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (System.IO.File.Exists(df.Path)) continue;
+                string rel = System.IO.Path.GetRelativePath(stagingFolder, df.Path);
+                string liveCandidate = System.IO.Path.Combine(liveDepotFolder, rel);
+                var liveInfo = new System.IO.FileInfo(liveCandidate);
+                if (liveInfo.Exists && liveInfo.Length == (long)df.Source.TotalSize)
+                {
+                    System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(df.Path)!);
+                    System.IO.File.Copy(liveCandidate, df.Path, overwrite: false);
+                }
+            }
+        }
+    }
+
+    private static void CommitStagedDepotSwap(string depotFolder, string stagingFolder)
+    {
+        string rollback = depotFolder + ".rollback";
+        if (System.IO.Directory.Exists(rollback))
+            System.IO.Directory.Delete(rollback, recursive: true);
+
+        bool hadLive = System.IO.Directory.Exists(depotFolder);
+        if (hadLive)
+            System.IO.Directory.Move(depotFolder, rollback);
+        try
+        {
+            System.IO.Directory.Move(stagingFolder, depotFolder);
+        }
+        catch
+        {
+            if (hadLive && System.IO.Directory.Exists(rollback) && !System.IO.Directory.Exists(depotFolder))
+                System.IO.Directory.Move(rollback, depotFolder);
+            throw;
+        }
+
+        if (System.IO.Directory.Exists(rollback))
+            System.IO.Directory.Delete(rollback, recursive: true);
+    }
+
+    private static List<(SteaMuxBackupSlot Slot, string ZipPath)> ReadAllBackupSlots(string folder)
+    {
+        var list = new List<(SteaMuxBackupSlot Slot, string ZipPath)>();
+        foreach (string zipPath in System.IO.Directory.EnumerateFiles(folder, "*.zip"))
+        {
+            try
+            {
+                string metaPath = zipPath + ".json";
+                var fi = new System.IO.FileInfo(zipPath);
+                string id = System.IO.Path.GetFileNameWithoutExtension(zipPath);
+                bool manual = id.Contains("-manual", StringComparison.OrdinalIgnoreCase);
+                DateTimeOffset created = new DateTimeOffset(fi.LastWriteTimeUtc, TimeSpan.Zero);
+                int fileCount = 1;
+                long totalBytes = fi.Length;
+
+                if (System.IO.File.Exists(metaPath))
+                {
+                    using var doc = JsonDocument.Parse(System.IO.File.ReadAllText(metaPath));
+                    var r = doc.RootElement;
+                    if (r.TryGetProperty("manual", out var m) && m.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                        manual = m.GetBoolean();
+                    if (r.TryGetProperty("createdUtc", out var c) && DateTimeOffset.TryParse(c.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var dto))
+                        created = dto;
+                    if (r.TryGetProperty("files", out var fc) && fc.TryGetInt32(out int fci))
+                        fileCount = fci;
+                    if (r.TryGetProperty("totalBytes", out var tb) && tb.TryGetInt64(out long tbi))
+                        totalBytes = tbi;
+                }
+
+                list.Add((new SteaMuxBackupSlot(id, manual, created, fileCount, totalBytes), zipPath));
+            }
+            catch { }
+        }
+
+        return list
+            .OrderByDescending(x => x.Slot.CreatedUtc)
+            .ThenByDescending(x => x.Slot.Id, StringComparer.Ordinal)
+            .ToList();
+    }
+
+    private static void CopySubtreeIfPresent(string fromDir, string toDir)
+    {
+        foreach (var file in SaveBackupStore.EnumerateRegularFiles(fromDir))
+        {
+            string rel = System.IO.Path.GetRelativePath(fromDir, file.FullName);
+            string dest = System.IO.Path.Combine(toDir, rel);
+            System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(dest)!);
+            System.IO.File.Copy(file.FullName, dest, overwrite: true);
+            System.IO.File.SetLastWriteTimeUtc(dest, file.LastWriteTimeUtc);
+        }
+    }
+
+    private static void ExtractEntryVerified(ZipArchiveEntry entry, string destPath, long maxTotalBytes, ref long runningTotal)
+    {
+        byte[] buffer = new byte[16 * 1024];
+        using var src = entry.Open();
+        using var dst = new System.IO.FileStream(destPath, System.IO.FileMode.Create, System.IO.FileAccess.Write, System.IO.FileShare.None);
+        while (true)
+        {
+            int read = src.Read(buffer, 0, buffer.Length);
+            if (read == 0) break;
+            if (read > maxTotalBytes - runningTotal)
+                throw new System.IO.InvalidDataException("存档压缩包解压后体积超出安全上限。");
+            dst.Write(buffer, 0, read);
+            runningTotal += read;
+        }
+        if (entry.LastWriteTime.UtcDateTime.Year >= 1980)
+            System.IO.File.SetLastWriteTimeUtc(destPath, entry.LastWriteTime.UtcDateTime);
+    }
+
+    private static void ExtractEntryDryRun(ZipArchiveEntry entry, long maxTotalBytes, ref long runningTotal)
+    {
+        byte[] buffer = new byte[16 * 1024];
+        using var src = entry.Open();
+        while (true)
+        {
+            int read = src.Read(buffer, 0, buffer.Length);
+            if (read == 0) break;
+            if (read > maxTotalBytes - runningTotal)
+                throw new System.IO.InvalidDataException("存档压缩包解压后体积超出安全上限。");
+            runningTotal += read;
+        }
     }
 
     private void WriteMergedDlcs(uint appId, SteaMuxMergedDlcSummary summary)

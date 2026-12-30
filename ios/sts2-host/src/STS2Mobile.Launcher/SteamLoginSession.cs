@@ -22,6 +22,9 @@ public sealed class SteamLoginSession : IDisposable
     private readonly ILogger _logger;
     private readonly Func<string, string, CancellationToken, Task> _revoke;
     private SteamConnection? _connection;
+    private string? _connectedAccountName;
+    private ulong? _authenticatedSteamId;
+    private string? _authenticatedPersonaName;
 
     /// <summary>Steam is about to be asked whether the account owns the game. May be raised on any thread.</summary>
     public event Action? VerifyingOwnership;
@@ -43,8 +46,22 @@ public sealed class SteamLoginSession : IDisposable
     /// needed no Steam): it reads the token and connects when first used, for example by a lobby.
     /// </summary>
     public SteamConnection Connection => _connection ??= _credentials.HasCredentials
-        ? new SteamConnection(_credentials.AccountName!, ReadRefreshToken, _logger)
+        ? CreateTrackedConnection(_credentials.AccountName!, ReadRefreshToken)
         : throw new InvalidOperationException("Not signed in.");
+
+    private SteamConnection CreateTrackedConnection(string accountName, Func<string> readToken, bool signInOnce = false)
+    {
+        _connectedAccountName = accountName;
+        return new SteamConnection(accountName, readToken, _logger, signInOnce);
+    }
+
+    /// <summary>Disconnects any active Steam socket so switching accounts never reuses a previous account's live session.</summary>
+    public void DisconnectActiveConnection()
+    {
+        Dispose();
+        _authenticatedSteamId = null;
+        _authenticatedPersonaName = null;
+    }
 
     /// <summary>Blocks while the player answers a Face ID or passcode prompt, so it runs off the UI thread.</summary>
     private string ReadRefreshToken() => _credentials.ReadRefreshToken()
@@ -66,7 +83,7 @@ public sealed class SteamLoginSession : IDisposable
     public SteamConnection ConnectionForGame(bool signInOnce)
     {
         ReleaseRefreshToken();
-        return _connection = new SteamConnection(AccountName, OpenRefreshToken, _logger, signInOnce);
+        return _connection = CreateTrackedConnection(AccountName, OpenRefreshToken, signInOnce);
     }
 
     /// <summary>
@@ -102,9 +119,14 @@ public sealed class SteamLoginSession : IDisposable
         Task.Run(_credentials.TryRelockToken, cancellationToken);
 
     /// <summary>The account's Steam ID: the one kept when Steam confirmed the sign-in owns the game, so no connection is needed.</summary>
-    public ulong SteamId => _credentials.SteamId ?? LiveSteamId ?? throw new InvalidOperationException("No authenticated Steam ID.");
+    public ulong SteamId => _credentials.SteamId ?? LiveSteamId ?? _authenticatedSteamId ?? throw new InvalidOperationException("No authenticated Steam ID.");
 
-    private ulong? LiveSteamId => _connection?.Client.SteamID?.ConvertToUInt64() is > 0 and var id ? id : null;
+    private ulong? LiveSteamId =>
+        _connection != null &&
+        string.Equals(_connectedAccountName, _credentials.AccountName, StringComparison.OrdinalIgnoreCase) &&
+        _connection.Client.SteamID?.ConvertToUInt64() is > 0 and var id
+            ? id
+            : null;
 
     public string AccountName => _credentials.AccountName ?? throw new InvalidOperationException("Not signed in.");
 
@@ -112,7 +134,7 @@ public sealed class SteamLoginSession : IDisposable
     /// The name the game shows for the local player: the account's Steam name, as other players see it, from this launch's connection
     /// or as stored at the last one, or a placeholder if Steam has never sent it. Never the account name, which is half of the sign-in.
     /// </summary>
-    public string PlayerName => _connection?.PersonaName ?? _credentials.PersonaName ?? UnnamedPlayer;
+    public string PlayerName => _connection?.PersonaName ?? _credentials.PersonaName ?? _authenticatedPersonaName ?? UnnamedPlayer;
 
     public bool HasStoredCredentials => _credentials.HasCredentials;
 
@@ -185,6 +207,9 @@ public sealed class SteamLoginSession : IDisposable
 
     private void Retain(AuthPollResult result)
     {
+        // Always close any previous account's live Steam connection BEFORE storing new credentials
+        // so ConnectAccountAsync / ConnectAndVerifyAsync never short-circuit on the old socket!
+        DisconnectActiveConnection();
         // Only the account name and refresh token are kept. Steam's Guard data is not: nothing reads it, as a stored sign-in renews with the token alone.
         // A new sign-in replaces any Steam ID kept for the last one, so it plays without Steam only after its own ownership check.
         if (!_credentials.Save(result.AccountName, result.RefreshToken))
@@ -218,15 +243,19 @@ public sealed class SteamLoginSession : IDisposable
     public async Task ConnectAndVerifyAsync(CancellationToken cancellationToken)
     {
         if (!_credentials.HasCredentials) throw new InvalidOperationException("Steam sign-in required.");
-        // Reuse an already-connected verified session in the same launch so back-to-back Cloud/Workshop actions
-        // do not drop the socket or re-prompt for Face ID.
-        if (_connection is { IsConnected: true } && _credentials.OwnershipConfirmed) return;
+        // Reuse an already-connected verified session ONLY when it belongs to the exact currently stored account!
+        if (_connection is { IsConnected: true } &&
+            string.Equals(_connectedAccountName, _credentials.AccountName, StringComparison.OrdinalIgnoreCase) &&
+            _credentials.OwnershipConfirmed)
+        {
+            return;
+        }
         VerifyingOwnership?.Invoke();
         bool owns;
         for (int attempt = 1; ; attempt++)
         {
-            _connection?.Dispose();
-            _connection = new SteamConnection(_credentials.AccountName!, ReadRefreshToken, _logger);
+            Dispose();
+            _connection = CreateTrackedConnection(_credentials.AccountName!, ReadRefreshToken);
             try
             {
                 // The connection's first sign-in blocks its caller; keep it off the UI thread.
@@ -254,6 +283,8 @@ public sealed class SteamLoginSession : IDisposable
             throw new UnauthorizedAccessException("The signed-in Steam account does not own Slay the Spire 2.");
         }
         ulong steamId = LiveSteamId ?? throw new InvalidOperationException("Steam did not provide an authenticated account identity.");
+        _authenticatedSteamId = steamId;
+        _authenticatedPersonaName = _connection!.PersonaName;
         // Kept with the sign-in, so from now on Play and the game's own check need no connection, and the game gets the same identity offline.
         if (!_credentials.RecordOwnership(steamId, _connection!.PersonaName))
             _logger.Warn("Ownership", "Confirmed ownership could not be stored; the next launch asks Steam again");
@@ -265,6 +296,7 @@ public sealed class SteamLoginSession : IDisposable
     /// </summary>
     public async Task SignInQrGeneralAsync(Action<string> displayChallenge, CancellationToken cancellationToken)
     {
+        DisconnectActiveConnection();
         using (var steam = new SteamSignInClient())
         {
             await steam.EnsureConnectedAsync(cancellationToken).ConfigureAwait(false);
@@ -286,6 +318,7 @@ public sealed class SteamLoginSession : IDisposable
     /// </summary>
     public async Task SignInWithPasswordGeneralAsync(string accountName, string password, ISteamGuardPrompt guard, CancellationToken cancellationToken)
     {
+        DisconnectActiveConnection();
         using (var steam = new SteamSignInClient())
         {
             await steam.EnsureConnectedAsync(cancellationToken).ConfigureAwait(false);
@@ -316,12 +349,17 @@ public sealed class SteamLoginSession : IDisposable
     public async Task ConnectAccountAsync(CancellationToken cancellationToken)
     {
         if (!_credentials.HasCredentials) throw new InvalidOperationException("Steam sign-in required.");
-        if (_connection is { IsConnected: true } && LiveSteamId != null) return;
+        if (_connection is { IsConnected: true } &&
+            string.Equals(_connectedAccountName, _credentials.AccountName, StringComparison.OrdinalIgnoreCase) &&
+            LiveSteamId != null)
+        {
+            return;
+        }
         bool ownsSts2 = false;
         for (int attempt = 1; ; attempt++)
         {
-            _connection?.Dispose();
-            _connection = new SteamConnection(_credentials.AccountName!, ReadRefreshToken, _logger);
+            Dispose();
+            _connection = CreateTrackedConnection(_credentials.AccountName!, ReadRefreshToken);
             try
             {
                 ownsSts2 = await Task.Run(() => VerifyOwnershipAsync(cancellationToken), cancellationToken).WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -337,9 +375,14 @@ public sealed class SteamLoginSession : IDisposable
                 await Task.Delay(TimeSpan.FromSeconds(attempt), cancellationToken).ConfigureAwait(false);
             }
         }
-        if (ownsSts2 && LiveSteamId is { } sid)
+        if (LiveSteamId is { } sid)
         {
-            _credentials.RecordOwnership(sid, _connection!.PersonaName);
+            _authenticatedSteamId = sid;
+            _authenticatedPersonaName = _connection?.PersonaName;
+            if (ownsSts2)
+                _credentials.RecordOwnership(sid, _connection!.PersonaName);
+            else
+                _credentials.ForgetOwnership();
         }
     }
 
@@ -365,7 +408,7 @@ public sealed class SteamLoginSession : IDisposable
     public async Task<SignOutResult> SignOutAsync(CancellationToken cancellationToken)
     {
         // Another connection signed in with the same token could be what Steam ends first.
-        Dispose();
+        DisconnectActiveConnection();
         bool revoked = false;
         if (_credentials.HasCredentials)
         {
@@ -400,5 +443,10 @@ public sealed class SteamLoginSession : IDisposable
     /// <summary>Results that mean "this server cannot take you now", never "this account is refused".</summary>
     public static bool IsServerBusy(EResult result) => result is EResult.TryAnotherCM or EResult.ServiceUnavailable;
 
-    public void Dispose() { _connection?.Dispose(); _connection = null; }
+    public void Dispose()
+    {
+        _connection?.Dispose();
+        _connection = null;
+        _connectedAccountName = null;
+    }
 }

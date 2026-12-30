@@ -12,101 +12,139 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.lang.ref.WeakReference;
 import java.net.HttpURLConnection;
 import java.net.URL;
-import java.util.Collections;
-import java.util.HashSet;
-import java.util.Set;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
  * Asynchronous Steam CDN official poster (600x900) and hero banner loader with RAM + disk cache.
+ * Supports coalesced multi-ImageView listeners so rapid page switches on weak networks never drop updates,
+ * plus optional top-edge trim for squircle icons (e.g. removing top logo pixels on Stardew Valley).
  */
 public final class SteaMuxArtworkLoader {
 
     private static final ExecutorService POOL = Executors.newFixedThreadPool(3);
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
-    private static final LruCache<String, Bitmap> MEM_CACHE = new LruCache<String, Bitmap>(24 * 1024) {
+    private static final LruCache<String, Bitmap> MEM_CACHE = new LruCache<String, Bitmap>(28 * 1024) {
         @Override
         protected int sizeOf(String key, Bitmap value) {
             return Math.max(1, value.getByteCount() / 1024);
         }
     };
-    private static final Set<String> INFLIGHT = Collections.synchronizedSet(new HashSet<>());
+    private static final Object LOCK = new Object();
+    private static final Map<String, List<WeakReference<ImageView>>> INFLIGHT = new HashMap<>();
 
     private SteaMuxArtworkLoader() {}
 
     public static void bind(Context context, int appId, boolean hero, ImageView target) {
-        final String key = appId + (hero ? "_hero" : "_poster");
-        target.setTag(key);
+        bind(context, appId, hero, 0f, target);
+    }
 
-        Bitmap mem = MEM_CACHE.get(key);
-        if (mem != null) {
-            target.setImageBitmap(mem);
+    public static void bind(Context context, int appId, boolean hero, float cropTopFraction, ImageView target) {
+        final int cropKeyPct = Math.max(0, Math.min(30, Math.round(cropTopFraction * 100f)));
+        final String rawKey = appId + (hero ? "_hero" : "_poster");
+        final String memKey = cropKeyPct > 0 ? (rawKey + "_crop" + cropKeyPct) : rawKey;
+        target.setTag(memKey);
+
+        Bitmap cached = MEM_CACHE.get(memKey);
+        if (cached != null && !cached.isRecycled()) {
+            target.setImageBitmap(cached);
             return;
         }
 
-        final File cacheDir = new File(context.getCacheDir(), "steamux_art");
+        synchronized (LOCK) {
+            List<WeakReference<ImageView>> waiters = INFLIGHT.get(memKey);
+            if (waiters != null) {
+                waiters.add(new WeakReference<>(target));
+                return;
+            }
+            waiters = new ArrayList<>();
+            waiters.add(new WeakReference<>(target));
+            INFLIGHT.put(memKey, waiters);
+        }
+
+        final File cacheDir = new File(context.getApplicationContext().getCacheDir(), "steamux_art");
         if (!cacheDir.exists()) {
             cacheDir.mkdirs();
         }
-        final File diskFile = new File(cacheDir, key + ".jpg");
+        final File diskFile = new File(cacheDir, rawKey + ".jpg");
 
         POOL.execute(() -> {
-            if (diskFile.isFile() && diskFile.length() > 512) {
-                Bitmap diskBmp = BitmapFactory.decodeFile(diskFile.getAbsolutePath());
-                if (diskBmp != null) {
-                    MEM_CACHE.put(key, diskBmp);
-                    MAIN.post(() -> {
-                        if (key.equals(target.getTag())) {
-                            target.setImageBitmap(diskBmp);
-                        }
-                    });
-                    return;
-                }
-            }
-
-            if (!INFLIGHT.add(key)) {
-                return;
-            }
+            Bitmap result = null;
             try {
-                String[] urls = hero
-                        ? new String[]{
-                        "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/" + appId + "/library_hero.jpg",
-                        "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/" + appId + "/header.jpg"
+                Bitmap baseBmp = MEM_CACHE.get(rawKey);
+                if (baseBmp == null || baseBmp.isRecycled()) {
+                    if (diskFile.isFile() && diskFile.length() > 512) {
+                        baseBmp = BitmapFactory.decodeFile(diskFile.getAbsolutePath());
+                    }
                 }
-                        : new String[]{
-                        "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/" + appId + "/library_600x900_2x.jpg",
-                        "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/" + appId + "/library_600x900.jpg"
-                };
+                if (baseBmp == null) {
+                    String[] urls = hero
+                            ? new String[]{
+                            "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/" + appId + "/library_hero.jpg",
+                            "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/" + appId + "/header.jpg"
+                    }
+                            : new String[]{
+                            "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/" + appId + "/library_600x900_2x.jpg",
+                            "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/" + appId + "/library_600x900.jpg"
+                    };
 
-                byte[] downloaded = null;
-                for (String u : urls) {
-                    downloaded = fetchBytes(u);
+                    byte[] downloaded = null;
+                    for (String u : urls) {
+                        downloaded = fetchBytes(u);
+                        if (downloaded != null && downloaded.length > 512) {
+                            break;
+                        }
+                    }
                     if (downloaded != null && downloaded.length > 512) {
-                        break;
+                        File tmp = new File(cacheDir, rawKey + "." + Thread.currentThread().getId() + ".tmp");
+                        try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                            fos.write(downloaded);
+                        }
+                        if (!tmp.renameTo(diskFile)) {
+                            tmp.delete();
+                        }
+                        baseBmp = BitmapFactory.decodeByteArray(downloaded, 0, downloaded.length);
                     }
                 }
-                if (downloaded != null && downloaded.length > 512) {
-                    File tmp = new File(cacheDir, key + ".tmp");
-                    try (FileOutputStream fos = new FileOutputStream(tmp)) {
-                        fos.write(downloaded);
+
+                if (baseBmp != null) {
+                    MEM_CACHE.put(rawKey, baseBmp);
+                    if (cropKeyPct > 0 && baseBmp.getHeight() > 32) {
+                        int yOff = Math.min(baseBmp.getHeight() / 3, Math.round(baseBmp.getHeight() * (cropKeyPct / 100f)));
+                        int side = Math.min(baseBmp.getWidth(), baseBmp.getHeight() - yOff);
+                        int xOff = Math.max(0, (baseBmp.getWidth() - side) / 2);
+                        result = Bitmap.createBitmap(baseBmp, xOff, yOff, side, side);
+                    } else {
+                        result = baseBmp;
                     }
-                    tmp.renameTo(diskFile);
-                    Bitmap bmp = BitmapFactory.decodeByteArray(downloaded, 0, downloaded.length);
-                    if (bmp != null) {
-                        MEM_CACHE.put(key, bmp);
-                        MAIN.post(() -> {
-                            if (key.equals(target.getTag())) {
-                                target.setImageBitmap(bmp);
-                            }
-                        });
+                    if (result != null) {
+                        MEM_CACHE.put(memKey, result);
                     }
                 }
             } catch (Exception ignored) {
-            } finally {
-                INFLIGHT.remove(key);
+            }
+
+            final Bitmap finalBmp = result;
+            final List<WeakReference<ImageView>> notifyList;
+            synchronized (LOCK) {
+                notifyList = INFLIGHT.remove(memKey);
+            }
+            if (finalBmp != null && notifyList != null) {
+                MAIN.post(() -> {
+                    for (WeakReference<ImageView> ref : notifyList) {
+                        ImageView iv = ref.get();
+                        if (iv != null && memKey.equals(iv.getTag())) {
+                            iv.setImageBitmap(finalBmp);
+                        }
+                    }
+                });
             }
         });
     }

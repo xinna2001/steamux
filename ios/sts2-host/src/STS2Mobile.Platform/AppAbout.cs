@@ -71,4 +71,13 @@ public static unsafe class AppAbout
             return call(ptr, preferCnb ? 1 : 0);
         }
     }
+
+    public static bool IsOnCellularNetwork()
+    {
+        string? forced = Environment.GetEnvironmentVariable("STEAMUX_FORCE_CELLULAR");
+        if (forced == "1") return true;
+        if (forced == "0") return false;
+        var call = (delegate* unmanaged<int>)NativeExports.Find("sts2_network_is_cellular");
+        return call != null && call() != 0;
+    }
 }

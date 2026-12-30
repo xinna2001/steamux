@@ -64,11 +64,14 @@ public sealed class SaveImportStore
     /// swaps the staged files into their place atomically. Returns the backup directory. If anything
     /// fails before the swap commits, the previous saves and staged import remain intact.
     /// </summary>
-    public string Apply(PendingSaveImport pending, DateTime utc) => Apply(pending, utc, beforeSwap: null, afterSwap: null);
+    public string Apply(PendingSaveImport pending, DateTime utc, SaveSetKind? targetSet = null) =>
+        Apply(pending, utc, beforeSwap: null, afterSwap: null, targetSetOverride: targetSet);
 
-    internal string Apply(PendingSaveImport pending, DateTime utc, Action? beforeSwap, Action? afterSwap = null)
+    internal string Apply(PendingSaveImport pending, DateTime utc, Action? beforeSwap, Action? afterSwap = null, SaveSetKind? targetSetOverride = null)
     {
         string saves = AccountSaves(pending.Account);
+        // Default unscoped imports strictly to SaveSetKind.Standard so modded/ profiles are NEVER silently overwritten!
+        SaveSetKind scopedSet = targetSetOverride ?? pending.TargetSet ?? SaveSetKind.Standard;
         string backup = UniqueDirectory(Path.Combine(_userRoot, "save-backups", utc.ToString("yyyyMMdd'T'HHmmss'Z'")));
         string backupPartial = backup + ".partial";
         string pendingFiles = SaveBackupStore.TryGetRealDirectory(pending.Directory, FilesDirectory)
@@ -81,17 +84,41 @@ public sealed class SaveImportStore
         {
             SaveBackupStore.RestoreStagedDirectory(saves, staging =>
             {
-                CopyDirectory(pendingFiles, staging);
-                foreach (string name in DeviceFiles)
+                if (scopedSet == SaveSetKind.Modded)
                 {
-                    string? previous = SaveBackupStore.TryGetRealFile(saves, name);
-                    if (previous != null) File.Copy(previous, Path.Combine(staging, name), overwrite: true);
+                    // Scoped Modded import: keep 100% of Standard saves + device settings untouched,
+                    // keep non-profile mod sidecars under modded/, and replace only modded profile saves.
+                    if (SaveBackupStore.TryGetRealDirectory(saves) != null)
+                    {
+                        foreach (FileInfo existing in SaveBackupStore.EnumerateRegularFiles(saves))
+                        {
+                            string rel = Path.GetRelativePath(saves, existing.FullName).Replace(Path.DirectorySeparatorChar, '/');
+                            if (rel.StartsWith(ModdedDirectory + "/", StringComparison.OrdinalIgnoreCase))
+                            {
+                                string innerRel = rel[(ModdedDirectory.Length + 1)..];
+                                if (IsProfileFile(innerRel)) continue;
+                            }
+                            string target = Path.Combine(staging, rel.Replace('/', Path.DirectorySeparatorChar));
+                            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                            File.Copy(existing.FullName, target, overwrite: true);
+                            File.SetLastWriteTimeUtc(target, existing.LastWriteTimeUtc);
+                        }
+                    }
+                    CopyDirectory(pendingFiles, Path.Combine(staging, ModdedDirectory));
                 }
-                // The modded mirror never syncs, so an import has none. What the game keeps there besides the profiles (mods' own files) stays;
-                // the profiles become the imported ones, so they show with mods on too. The old mirror stays in the backup.
-                string? modded = SaveBackupStore.TryGetRealDirectory(saves, ModdedDirectory);
-                if (modded != null) CopyDirectory(modded, Path.Combine(staging, ModdedDirectory));
-                ReplaceModdedProfiles(staging);
+                else
+                {
+                    // Scoped Standard import (default): replace Standard saves (preserving device settings)
+                    // and leave the entire modded/ save tree 100% untouched!
+                    CopyDirectory(pendingFiles, staging);
+                    foreach (string name in DeviceFiles)
+                    {
+                        string? previous = SaveBackupStore.TryGetRealFile(saves, name);
+                        if (previous != null) File.Copy(previous, Path.Combine(staging, name), overwrite: true);
+                    }
+                    string? modded = SaveBackupStore.TryGetRealDirectory(saves, ModdedDirectory);
+                    if (modded != null) CopyDirectory(modded, Path.Combine(staging, ModdedDirectory));
+                }
 
                 SaveBackupStore.DeleteDirectoryOrLink(backupPartial);
                 Directory.CreateDirectory(backupPartial);
@@ -124,13 +151,15 @@ public sealed class SaveImportStore
     /// never offered; on failure the folder is removed. Each file keeps its source's time, so the
     /// newest save on this iPhone means the same after a Get as on Steam Cloud. Returns the staging folder.
     /// </summary>
-    public string Stage(string account, IReadOnlyList<StagedSave> files, string source, DateTime utc)
+    public string Stage(string account, IReadOnlyList<StagedSave> files, string source, DateTime utc, SaveSetKind? targetSet = null)
     {
         string stamp = utc.ToString("yyyyMMdd'T'HHmmss'Z'");
         string directory = UniqueDirectory(Path.Combine(ImportRoot, stamp));
         if (files.Count == 0 || files.Any(file => !IsImportable(file.Name)) || files.Select(file => file.Name).Distinct(StringComparer.Ordinal).Count() != files.Count)
             throw new InvalidDataException("The saves to stage include a file an import may not contain.");
-        WriteSet(directory, account, files, source, stamp);
+        if (targetSet == SaveSetKind.Modded && files.Any(file => !IsProfileFile(file.Name)))
+            throw new InvalidDataException("Modded cloud saves may only stage profile save files.");
+        WriteSet(directory, account, files, source, stamp, targetSet);
         return directory;
     }
 
@@ -242,7 +271,7 @@ public sealed class SaveImportStore
     }
 
     // The profile list and the profiles' own files, the part of the saves the game copies into its modded mirror.
-    private static bool IsProfileFile(string name) =>
+    public static bool IsProfileFile(string name) =>
         name.Split('/')[0] is var first && (first == "profile.save" || first.Length > 7 && first.StartsWith("profile", StringComparison.Ordinal) && first[7..].All(char.IsAsciiDigit));
 
     // The modded mirror's profile list and profiles (with their history and replays) give way to copies of the synced ones; anything else
@@ -319,7 +348,7 @@ public sealed class SaveImportStore
     /// The files, each with the time its source gave it, then the manifest last, so an interrupted write is never taken as whole. On
     /// failure the folder is removed.
     /// </summary>
-    private static void WriteSet(string directory, string account, IReadOnlyList<StagedSave> files, string source, string stamp)
+    private static void WriteSet(string directory, string account, IReadOnlyList<StagedSave> files, string source, string stamp, SaveSetKind? targetSet = null)
     {
         try
         {
@@ -338,6 +367,8 @@ public sealed class SaveImportStore
                 writer.WriteString("account", account);
                 writer.WriteString("source", source);
                 writer.WriteString("createdUtc", stamp);
+                if (targetSet != null)
+                    writer.WriteString("targetSet", targetSet == SaveSetKind.Modded ? "modded" : "standard");
                 writer.WriteStartArray("files");
                 foreach (StagedSave file in files.OrderBy(file => file.Name, StringComparer.Ordinal))
                 {
@@ -436,6 +467,16 @@ public sealed class SaveImportStore
         JsonElement root = manifest.RootElement;
         if (root.GetProperty("format").GetInt32() != 1) throw new InvalidDataException("The save import has an unknown format.");
         if (root.GetProperty("account").GetString() != account) throw new InvalidDataException("The save import is for a different Steam account.");
+        SaveSetKind? targetSet = null;
+        if (root.TryGetProperty("targetSet", out JsonElement targetProp) && targetProp.ValueKind != JsonValueKind.Null)
+        {
+            targetSet = targetProp.GetString() switch
+            {
+                "standard" => SaveSetKind.Standard,
+                "modded" => SaveSetKind.Modded,
+                _ => throw new InvalidDataException("The save import specifies an unknown target save set."),
+            };
+        }
         string? files = SaveBackupStore.TryGetRealDirectory(directory, FilesDirectory);
         var listed = new HashSet<string>(StringComparer.Ordinal);
         long newest = 0;
@@ -443,6 +484,8 @@ public sealed class SaveImportStore
         {
             string name = entry.GetProperty("name").GetString() ?? "";
             if (!IsImportable(name) || !listed.Add(name)) throw new InvalidDataException("The save import lists a file it may not contain.");
+            if (targetSet == SaveSetKind.Modded && !IsProfileFile(name))
+                throw new InvalidDataException("A modded save import may only contain profile save files.");
             string? path = files == null ? null : SaveBackupStore.TryGetRealFile(files, name);
             if (path == null || new FileInfo(path).Length != entry.GetProperty("size").GetInt64() ||
                 !Convert.ToHexStringLower(SHA1.HashData(File.ReadAllBytes(path))).Equals(entry.GetProperty("sha1").GetString(), StringComparison.Ordinal))
@@ -454,7 +497,8 @@ public sealed class SaveImportStore
         if (present != listed.Count) throw new InvalidDataException("The save import contains files its manifest does not list.");
         var (profiles, finishedRuns) = Describe(listed);
         return new PendingSaveImport(directory, account, listed.Count, profiles, finishedRuns,
-            newest > 0 ? DateTimeOffset.FromUnixTimeSeconds(newest).UtcDateTime : null);
+            newest > 0 ? DateTimeOffset.FromUnixTimeSeconds(newest).UtcDateTime : null,
+            targetSet);
     }
 
     /// <summary>

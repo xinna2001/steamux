@@ -7,13 +7,12 @@ import android.content.SharedPreferences;
 import android.os.IBinder;
 
 /**
- * Dedicated lightweight :steam_sync background process keeping Steam ClientGamesPlayed
- * playtime heartbeat active during gameplay and queueing bidirectional Steam Cloud save
- * upload immediately upon game process exit.
+ * Dedicated lightweight :steam_sync background process recording local gameplay session
+ * duration cleanly across isolated engine sub-processes.
  */
 public final class SteamPresenceSyncService extends Service {
     public static final String ACTION_GAME_STARTED = "com.xinna.steamux.GAME_STARTED";
-    public static final String ACTION_GAME_EXITED_SYNC_CLOUD = "com.xinna.steamux.GAME_EXITED_SYNC_CLOUD";
+    public static final String ACTION_GAME_EXITED = "com.xinna.steamux.GAME_EXITED";
 
     private long activeStartEpochMs = 0L;
 
@@ -25,14 +24,14 @@ public final class SteamPresenceSyncService extends Service {
             if (ACTION_GAME_STARTED.equals(intent.getAction())) {
                 activeStartEpochMs = System.currentTimeMillis();
                 prefs.edit().putInt("active_app_id", appId).apply();
-            } else if (ACTION_GAME_EXITED_SYNC_CLOUD.equals(intent.getAction())) {
+            } else if (ACTION_GAME_EXITED.equals(intent.getAction())) {
                 long elapsedSec = activeStartEpochMs > 0
                         ? Math.max(1L, (System.currentTimeMillis() - activeStartEpochMs) / 1000L)
-                        : 60L;
+                        : 0L;
                 long prevSec = prefs.getLong("playtime_sec_" + appId, 0L);
                 prefs.edit()
                         .putLong("playtime_sec_" + appId, prevSec + elapsedSec)
-                        .putLong("last_cloud_sync_ms_" + appId, System.currentTimeMillis())
+                        .putLong("last_exited_ms_" + appId, System.currentTimeMillis())
                         .remove("active_app_id")
                         .apply();
                 stopSelf();

@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Real Android Emulator UI Tour Capturer for SteaMux APK.
+
+Installs the signed release APK on a booted Android Emulator via adb, navigates
+through the core SteaMux screens using UIAutomator XML bounds lookup, and saves
+full-resolution PNG screenshots + a JSON manifest for dual-platform visual audit.
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import pathlib
+import re
+import subprocess
+import time
+import xml.etree.ElementTree as ET
+
+BOUNDS_RE = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
+
+
+def adb(*args: str, check: bool = True) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(["adb", *args], check=check, capture_output=True)
+
+
+def adb_shell(cmd: str, check: bool = True) -> str:
+    res = adb("shell", cmd, check=check)
+    return res.stdout.decode("utf-8", errors="replace").strip()
+
+
+def wait_boot_ready(timeout_sec: int = 120) -> None:
+    adb("wait-for-device")
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        if adb_shell("getprop sys.boot_completed", check=False) == "1":
+            break
+        time.sleep(2)
+    adb_shell("wm size 1080x2400", check=False)
+    adb_shell("wm density 420", check=False)
+    adb_shell("settings put global window_animation_scale 0", check=False)
+    adb_shell("settings put global transition_animation_scale 0", check=False)
+    adb_shell("settings put global animator_duration_scale 0", check=False)
+    adb_shell("input keyevent 82", check=False)
+    adb_shell("wm dismiss-keyguard", check=False)
+    time.sleep(1.5)
+
+
+def dump_ui_nodes() -> list[dict[str, object]]:
+    for _ in range(3):
+        adb_shell("uiautomator dump /sdcard/steamux_ui.xml", check=False)
+        raw = adb_shell("cat /sdcard/steamux_ui.xml", check=False)
+        idx = raw.find("<?xml")
+        if idx >= 0:
+            raw = raw[idx:]
+        if "<hierarchy" in raw:
+            try:
+                root = ET.fromstring(raw)
+                nodes: list[dict[str, object]] = []
+                for elem in root.iter("node"):
+                    bounds = elem.attrib.get("bounds", "")
+                    m = BOUNDS_RE.fullmatch(bounds)
+                    if not m:
+                        continue
+                    x1, y1, x2, y2 = map(int, m.groups())
+                    if x2 <= x1 or y2 <= y1:
+                        continue
+                    nodes.append(
+                        {
+                            "text": elem.attrib.get("text", ""),
+                            "desc": elem.attrib.get("content-desc", ""),
+                            "clickable": elem.attrib.get("clickable", "") == "true",
+                            "bounds": (x1, y1, x2, y2),
+                            "center": ((x1 + x2) // 2, (y1 + y2) // 2),
+                        }
+                    )
+                return nodes
+            except ET.ParseError:
+                pass
+        time.sleep(0.6)
+    return []
+
+
+def tap_by_label(substrings: list[str], *, prefer_bottom: bool = False) -> tuple[int, int] | None:
+    nodes = dump_ui_nodes()
+    matches: list[dict[str, object]] = []
+    for sub in substrings:
+        sub_low = sub.lower()
+        for n in nodes:
+            txt = str(n["text"]).lower()
+            dsc = str(n["desc"]).lower()
+            if sub_low in txt or sub_low in dsc:
+                matches.append(n)
+        if matches:
+            break
+    if not matches:
+        return None
+    if prefer_bottom:
+        matches.sort(key=lambda item: item["center"][1], reverse=True)  # type: ignore[index]
+    chosen = matches[0]
+    cx, cy = chosen["center"]  # type: ignore[misc]
+    adb_shell(f"input tap {cx} {cy}")
+    time.sleep(1.1)
+    return (cx, cy)
+
+
+def screencap(out_path: pathlib.Path) -> dict[str, object]:
+    data = adb("exec-out", "screencap", "-p").stdout
+    if len(data) < 1024 or data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise RuntimeError(f"Invalid PNG screencap for {out_path.name} ({len(data)} bytes)")
+    out_path.write_bytes(data)
+    width = int.from_bytes(data[16:20], "big")
+    height = int.from_bytes(data[20:24], "big")
+    return {"file": out_path.name, "bytes": len(data), "width": width, "height": height}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--apk", required=True, help="Path or glob to signed SteaMux APK")
+    ap.add_argument("--out-dir", required=True, type=pathlib.Path, help="Output directory for screenshots")
+    args = ap.parse_args()
+
+    apk_matches = sorted(glob.glob(args.apk))
+    if not apk_matches:
+        raise SystemExit(f"APK not found for pattern: {args.apk}")
+    apk_path = apk_matches[0]
+
+    out_dir: pathlib.Path = args.out_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    wait_boot_ready()
+    adb("install", "-r", apk_path)
+
+    adb_shell("am force-stop com.xinna.steamux", check=False)
+    adb_shell("am start -W -n com.xinna.steamux/.MainActivity")
+    # Allow async Steam CDN posters to warm into memory cache
+    time.sleep(3.5)
+
+    shots: list[dict[str, object]] = []
+    shots.append(screencap(out_dir / "android-01-poster-wall.png"))
+
+    tap_by_label(["切换网格图标视图"])
+    time.sleep(1.5)
+    shots.append(screencap(out_dir / "android-02-squircle-grid-5games.png"))
+
+    tap_by_label(["切换海报墙视图"])
+    if tap_by_label(["杀戮尖塔 2", "杀戮尖塔"]):
+        time.sleep(1.2)
+        shots.append(screencap(out_dir / "android-03-game-detail-sts2.png"))
+
+        if tap_by_label(["导入与设置"]):
+            shots.append(screencap(out_dir / "android-04-import-and-settings-honest.png"))
+            if tap_by_label(["备份与恢复"]):
+                shots.append(screencap(out_dir / "android-05-backups-sheet-dimmed.png"))
+                if not tap_by_label(["关闭弹层"]):
+                    adb_shell("input keyevent 4")
+                    time.sleep(0.8)
+            adb_shell("input keyevent 4")
+            time.sleep(0.8)
+
+        if not tap_by_label(["游戏库"]):
+            adb_shell("input keyevent 4")
+            time.sleep(0.8)
+
+    adb_shell("input swipe 540 1800 540 650 320")
+    time.sleep(1.0)
+    shots.append(screencap(out_dir / "android-06-poster-wall-lower.png"))
+
+    if tap_by_label(["土豆兄弟"]):
+        time.sleep(1.2)
+        shots.append(screencap(out_dir / "android-07-game-detail-brotato-dlc.png"))
+        adb_shell("input keyevent 4")
+        time.sleep(0.8)
+
+    if tap_by_label(["卡牌生存：奇幻森林", "奇幻森林", "卡牌生存"]):
+        time.sleep(1.2)
+        shots.append(screencap(out_dir / "android-08-game-detail-cardsurvival.png"))
+        adb_shell("input keyevent 4")
+        time.sleep(0.8)
+
+    tap_by_label(["账号与设置"], prefer_bottom=True)
+    shots.append(screencap(out_dir / "android-09-account-and-settings.png"))
+
+    manifest = {
+        "apk": pathlib.Path(apk_path).name,
+        "count": len(shots),
+        "screenshots": shots,
+    }
+    (out_dir / "android-tour-manifest.json").write_text(
+        json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    print(f"[android-ui-tour] Captured {len(shots)} real emulator screenshots into {out_dir}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

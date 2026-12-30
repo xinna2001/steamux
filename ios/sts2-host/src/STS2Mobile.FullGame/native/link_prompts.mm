@@ -1,5 +1,12 @@
 #import <UIKit/UIKit.h>
 #include <os/lock.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <stdlib.h>
+#include <string.h>
 #include "ed25519_verify.h"
 
 // Pinned Ed25519 release-manifest public key (shared across SteaMux & ARMux dual-origin pipeline).
@@ -188,9 +195,11 @@ extern "C" __attribute__((used, visibility("default"))) void sts2_updater_check_
 			NSString *verifiedSha = nil;
 			NSInteger verifiedBuild = 0;
 			NSInteger verifiedSize = 0;
-			bool preferCnb = true;
+			bool cnbVerifiedOk = false;
+			bool ghVerifiedOk = false;
 
-			// Try GitHub latest direct redirect + CNB Domestic Mirror for each candidate tag
+			// Try CNB Domestic Mirror + GitHub Releases for each candidate tag; ONLY select an origin whose
+			// manifest fetch actually returned HTTP 200 AND passed Ed25519 signature verification!
 			NSMutableArray<NSDictionary *> *manifestUrls = [NSMutableArray array];
 			for (NSString *t in candidateTags) {
 				[manifestUrls addObject:@{@"url": [NSString stringWithFormat:@"https://cnb.cool/xinna2001/steamux/-/releases/download/%@/release-manifest.json", t], @"cnb": @YES}];
@@ -199,10 +208,9 @@ extern "C" __attribute__((used, visibility("default"))) void sts2_updater_check_
 			[manifestUrls addObject:@{@"url": @"https://github.com/xinna2001/steamux/releases/latest/download/release-manifest.json", @"cnb": @NO}];
 
 			for (NSDictionary *entry in manifestUrls) {
-				CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
-				NSData *mData = sync_http_get([NSURL URLWithString:entry[@"url"]], 4.5, NULL);
-				CFAbsoluteTime elapsed = CFAbsoluteTimeGetCurrent() - t0;
-				if (!mData) continue;
+				NSInteger httpStatus = 0;
+				NSData *mData = sync_http_get([NSURL URLWithString:entry[@"url"]], 4.5, &httpStatus);
+				if (!mData || httpStatus != 200) continue;
 				NSDictionary *mDict = [NSJSONSerialization JSONObjectWithData:mData options:0 error:nil];
 				NSString *v = nil, *tg = nil, *sh = nil;
 				NSInteger b = 0, sz = 0;
@@ -213,7 +221,11 @@ extern "C" __attribute__((used, visibility("default"))) void sts2_updater_check_
 						verifiedTag = tg;
 						verifiedSha = sh;
 						verifiedSize = sz;
-						preferCnb = [entry[@"cnb"] boolValue] || (elapsed > 2.2);
+						if ([entry[@"cnb"] boolValue]) {
+							cnbVerifiedOk = true;
+						} else {
+							ghVerifiedOk = true;
+						}
 					}
 					break;
 				}
@@ -227,14 +239,22 @@ extern "C" __attribute__((used, visibility("default"))) void sts2_updater_check_
 				});
 			} else {
 				bool hasUpdate = (verifiedBuild > currentBuild);
-				// Probe CNB availability for fast domestic SideStore handoff
-				if (hasUpdate && !preferCnb) {
-					NSInteger st = 0;
+				// Only mark CNB available if its own manifest returns HTTP 200 AND passes Ed25519 signature check for this exact release!
+				if (hasUpdate && !cnbVerifiedOk && verifiedTag.length > 0) {
+					NSInteger cnbStatus = 0;
 					NSString *cnbManifest = [NSString stringWithFormat:@"https://cnb.cool/xinna2001/steamux/-/releases/download/%@/release-manifest.json", verifiedTag];
-					if (sync_http_get([NSURL URLWithString:cnbManifest], 2.5, &st) != nil && st == 200) {
-						preferCnb = true;
+					NSData *cnbData = sync_http_get([NSURL URLWithString:cnbManifest], 2.5, &cnbStatus);
+					if (cnbData && cnbStatus == 200) {
+						NSDictionary *cnbDict = [NSJSONSerialization JSONObjectWithData:cnbData options:0 error:nil];
+						NSString *cv = nil, *ctg = nil, *csh = nil;
+						NSInteger cb = 0, csz = 0;
+						if (verify_manifest_dict(cnbDict, &cv, &cb, &ctg, &csh, &csz) &&
+						    cb == verifiedBuild && [ctg isEqualToString:verifiedTag]) {
+							cnbVerifiedOk = true;
+						}
 					}
 				}
+				bool preferCnb = cnbVerifiedOk;
 				set_updater_json(@{
 					@"state": @"ready",
 					@"hasUpdate": @(hasUpdate),
@@ -244,6 +264,8 @@ extern "C" __attribute__((used, visibility("default"))) void sts2_updater_check_
 					@"ipaSha256": verifiedSha,
 					@"ipaSize": @(verifiedSize),
 					@"preferCnb": @(preferCnb),
+					@"cnbVerified": @(cnbVerifiedOk),
+					@"ghVerified": @(ghVerifiedOk),
 					@"routeLabel": preferCnb ? @"CNB 国内极速源" : @"GitHub 官方源"
 				});
 			}
@@ -292,6 +314,37 @@ extern "C" __attribute__((used, visibility("default"))) int sts2_updater_install
 	return 3;
 }
 
+extern "C" __attribute__((used, visibility("default"))) int sts2_network_is_cellular(void) {
+	const char *forced = getenv("STEAMUX_FORCE_CELLULAR");
+	if (forced && forced[0] == '1') return 1;
+	if (forced && forced[0] == '0') return 0;
+
+	struct ifaddrs *interfaces = NULL;
+	if (getifaddrs(&interfaces) != 0 || !interfaces) {
+		return 0;
+	}
+	bool hasActiveWifi = false;
+	bool hasActiveCellular = false;
+	for (struct ifaddrs *ifa = interfaces; ifa != NULL; ifa = ifa->ifa_next) {
+		if (!ifa->ifa_name || !ifa->ifa_addr) continue;
+		unsigned int flags = ifa->ifa_flags;
+		if ((flags & IFF_UP) == 0 || (flags & IFF_RUNNING) == 0 || (flags & IFF_LOOPBACK) != 0) continue;
+		sa_family_t fam = ifa->ifa_addr->sa_family;
+		if (fam != AF_INET && fam != AF_INET6) continue;
+		if (fam == AF_INET6) {
+			const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)ifa->ifa_addr;
+			if (IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr)) continue;
+		}
+		if (strncmp(ifa->ifa_name, "en", 2) == 0) {
+			hasActiveWifi = true;
+		} else if (strncmp(ifa->ifa_name, "pdp_ip", 6) == 0) {
+			hasActiveCellular = true;
+		}
+	}
+	freeifaddrs(interfaces);
+	return (hasActiveCellular && !hasActiveWifi) ? 1 : 0;
+}
+
 __attribute__((used)) static void *volatile gLinkPromptExports[] = {
 	(void *)&sts2_request_steam_profile,
 	(void *)&sts2_request_store_page,
@@ -300,5 +353,6 @@ __attribute__((used)) static void *volatile gLinkPromptExports[] = {
 	(void *)&sts2_request_nexus_mods_page,
 	(void *)&sts2_updater_check_start,
 	(void *)&sts2_updater_poll_json,
-	(void *)&sts2_updater_install_sidestore
+	(void *)&sts2_updater_install_sidestore,
+	(void *)&sts2_network_is_cellular
 };

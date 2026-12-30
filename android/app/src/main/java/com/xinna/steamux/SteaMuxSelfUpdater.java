@@ -68,6 +68,8 @@ public final class SteaMuxSelfUpdater {
     private static final int PROBE_READ_TIMEOUT_MS = 3200;
 
     private static final AtomicBoolean DOWNLOAD_IN_FLIGHT = new AtomicBoolean(false);
+    private static final AtomicBoolean DOWNLOAD_CANCELLED = new AtomicBoolean(false);
+    private static final AtomicBoolean DEFER_AUTO_INSTALL = new AtomicBoolean(false);
     private static final AtomicLong CHECK_EPOCH = new AtomicLong(1L);
     private static volatile File pendingVerifiedApkFile = null;
     private static volatile String pendingVerifiedSha256 = "";
@@ -235,8 +237,37 @@ public final class SteaMuxSelfUpdater {
         return FALLBACK_VERSION;
     }
 
+    public static long getInstalledVersionCode(Context context) {
+        if (context != null) {
+            try {
+                PackageInfo pi = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
+                if (pi != null) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        return pi.getLongVersionCode();
+                    }
+                    return pi.versionCode;
+                }
+            } catch (Throwable ignored) {}
+        }
+        return FALLBACK_BUILD_NUMBER;
+    }
+
     public static boolean isDownloadInFlight() {
         return DOWNLOAD_IN_FLIGHT.get();
+    }
+
+    public static void cancelActiveDownload() {
+        DOWNLOAD_CANCELLED.set(true);
+        DEFER_AUTO_INSTALL.set(false);
+    }
+
+    public static void deferAutoInstallForActiveDownload() {
+        DEFER_AUTO_INSTALL.set(true);
+    }
+
+    public static boolean hasVerifiedReadyApk() {
+        File f = pendingVerifiedApkFile;
+        return f != null && f.isFile() && verifyFileSha256(f, pendingVerifiedSha256);
     }
 
     public static boolean hasPendingPermissionInstall(Context context) {
@@ -400,6 +431,7 @@ public final class SteaMuxSelfUpdater {
     public static void checkForUpdates(final Context context, final CheckCallback cb) {
         final Context appCtx = context != null ? context.getApplicationContext() : null;
         final String installedVer = getInstalledVersionName(appCtx);
+        final long installedCode = getInstalledVersionCode(appCtx);
         final long reqEpoch = CHECK_EPOCH.get();
         final Handler main = new Handler(Looper.getMainLooper());
 
@@ -445,7 +477,7 @@ public final class SteaMuxSelfUpdater {
             if (CHECK_EPOCH.get() != reqEpoch) return;
 
             if (verified != null) {
-                final ReleaseInfo routed = buildRoutedReleaseInfo(installedVer, verified);
+                final ReleaseInfo routed = buildRoutedReleaseInfo(installedVer, installedCode, verified);
                 main.post(() -> {
                     if (CHECK_EPOCH.get() != reqEpoch) return;
                     if (cb != null) cb.onResult(routed, null);
@@ -552,8 +584,15 @@ public final class SteaMuxSelfUpdater {
         return null;
     }
 
-    private static ReleaseInfo buildRoutedReleaseInfo(String installedVer, VerifiedManifest m) {
-        boolean newer = compareSemver(m.version, installedVer) > 0;
+    public static boolean isManifestNewer(String installedVer, long installedBuildCode, VerifiedManifest m) {
+        if (m == null) return false;
+        int cmp = compareSemver(m.version, installedVer);
+        if (cmp > 0) return true;
+        return cmp == 0 && installedBuildCode > 0 && m.buildNumber > installedBuildCode;
+    }
+
+    private static ReleaseInfo buildRoutedReleaseInfo(String installedVer, long installedBuildCode, VerifiedManifest m) {
+        boolean newer = isManifestNewer(installedVer, installedBuildCode, m);
         String cnbApk = CNB_DOWNLOAD_BASE + "/" + m.releaseTag + "/" + m.apkName;
         String ghApk = GITHUB_DOWNLOAD_BASE + "/" + m.releaseTag + "/" + m.apkName;
 
@@ -580,14 +619,21 @@ public final class SteaMuxSelfUpdater {
         ProbeMetrics ghProbe = probeBinarySource(ghApk);
 
         boolean preferCnb;
+        String summary;
         if (cnbProbe.ok && !ghProbe.ok) {
             preferCnb = true;
+            summary = "已优选 CNB 国内极速源 · Ed25519 验签通过（GitHub 保底）";
         } else if (!cnbProbe.ok && ghProbe.ok) {
             preferCnb = false;
+            summary = "已优选 GitHub 官方直连源 · Ed25519 验签通过（CNB 保底）";
         } else if (cnbProbe.ok && ghProbe.ok) {
             preferCnb = cnbProbe.bytesPerSec >= ghProbe.bytesPerSec * 0.90 || cnbProbe.ttfbMs < ghProbe.ttfbMs;
+            summary = preferCnb
+                    ? "已优选 CNB 国内极速源 · Ed25519 验签通过（GitHub 保底）"
+                    : "已优选 GitHub 官方直连源 · Ed25519 验签通过（CNB 保底）";
         } else {
             preferCnb = true;
+            summary = "Ed25519 验签通过 · 下载时自动轮询 CNB 与 GitHub 双源";
         }
 
         String primary = preferCnb ? cnbApk : ghApk;
@@ -595,9 +641,6 @@ public final class SteaMuxSelfUpdater {
         String htmlUrl = preferCnb
                 ? (CNB_REPO_URL + "/-/releases/tag/" + m.releaseTag)
                 : (GITHUB_RELEASES_WEB + "/tag/" + m.releaseTag);
-        String summary = preferCnb
-                ? "已优选 CNB 国内极速源 · Ed25519 验签通过（GitHub 保底）"
-                : "已优选 GitHub 官方直连源 · Ed25519 验签通过（CNB 保底）";
 
         return new ReleaseInfo(
                 true,
@@ -632,6 +675,8 @@ public final class SteaMuxSelfUpdater {
             if (cb != null) cb.onFinished(false, "SteaMux 更新包正在下载中，请稍候");
             return;
         }
+        DOWNLOAD_CANCELLED.set(false);
+        DEFER_AUTO_INSTALL.set(false);
 
         final long downloadEpoch = CHECK_EPOCH.get();
         final Handler main = new Handler(Looper.getMainLooper());
@@ -639,7 +684,8 @@ public final class SteaMuxSelfUpdater {
         Thread dlThread = new Thread(() -> {
             try {
                 File sharedDir = SteaMuxApkFileProvider.sharedDir(activity);
-                String safeName = "SteaMux-" + info.latestVersion.replaceAll("[^0-9A-Za-z._-]", "") + "-android-arm64.apk";
+                String safeName = "SteaMux-" + info.latestVersion.replaceAll("[^0-9A-Za-z._-]", "")
+                        + "-b" + info.buildNumber + "-android-arm64.apk";
                 final File outFile = new File(sharedDir, safeName);
                 final File tmpFile = new File(sharedDir, safeName + ".part");
 
@@ -665,14 +711,27 @@ public final class SteaMuxSelfUpdater {
                 Throwable lastFailure = null;
                 boolean ok = false;
                 for (String candidateUrl : candidates) {
+                    if (DOWNLOAD_CANCELLED.get()) break;
                     try {
                         streamApkFailClosed(candidateUrl, tmpFile, info.apkSizeBytes, normExpectedSha, main, cb);
                         ok = true;
+                        break;
+                    } catch (InterruptedException cancelEx) {
+                        if (tmpFile.exists()) tmpFile.delete();
+                        lastFailure = cancelEx;
                         break;
                     } catch (Throwable err) {
                         if (tmpFile.exists()) tmpFile.delete();
                         lastFailure = err;
                     }
+                }
+
+                if (DOWNLOAD_CANCELLED.get()) {
+                    if (tmpFile.exists()) tmpFile.delete();
+                    main.post(() -> {
+                        if (cb != null) cb.onFinished(false, "已取消更新下载");
+                    });
+                    return;
                 }
 
                 if (!ok) {
@@ -712,13 +771,29 @@ public final class SteaMuxSelfUpdater {
             long expectedEpoch,
             DownloadCallback cb
     ) {
-        if (CHECK_EPOCH.get() != expectedEpoch || activity.isFinishing() || activity.isDestroyed()) {
-            if (cb != null) cb.onFinished(false, "页面状态已变更，已取消自动安装");
+        if (DOWNLOAD_CANCELLED.get()) {
+            if (cb != null) cb.onFinished(false, "已取消更新");
             return;
         }
         if (!verifyFileSha256(verifiedApk, expectedSha256)) {
             verifiedApk.delete();
             if (cb != null) cb.onFinished(false, "安装前二次 SHA-256 核验未通过，已拦截");
+            return;
+        }
+        if (DEFER_AUTO_INSTALL.get()) {
+            pendingVerifiedApkFile = verifiedApk;
+            pendingVerifiedSha256 = expectedSha256;
+            pendingVerifiedVersion = targetVersion;
+            if (cb != null) {
+                cb.onFinished(false, "v" + targetVersion + " 更新包已在后台下载并校验完成，可随时点击安装");
+            }
+            return;
+        }
+        if (CHECK_EPOCH.get() != expectedEpoch || activity.isFinishing() || activity.isDestroyed()) {
+            pendingVerifiedApkFile = verifiedApk;
+            pendingVerifiedSha256 = expectedSha256;
+            pendingVerifiedVersion = targetVersion;
+            if (cb != null) cb.onFinished(false, "页面状态已变更，更新包已保留校验缓存");
             return;
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !activity.getPackageManager().canRequestPackageInstalls()) {
@@ -794,6 +869,9 @@ public final class SteaMuxSelfUpdater {
             int lastPct = -1;
             int n;
             while ((n = is.read(buf)) > 0) {
+                if (DOWNLOAD_CANCELLED.get()) {
+                    throw new InterruptedException("已取消更新下载");
+                }
                 fos.write(buf, 0, n);
                 md.update(buf, 0, n);
                 read += n;

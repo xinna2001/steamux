@@ -57,6 +57,7 @@ public static class SteaMuxIcons
     private static readonly Dictionary<(SteaMuxIconKind Kind, int Px, uint Rgba), Texture2D> Cache = new();
     private static Texture2D? _heroFade;
     private static Texture2D? _subpageFade;
+    private static Texture2D? _emeraldButtonGradient;
     private static readonly Dictionary<uint, Texture2D> PosterPlaceholders = new();
 
     public static Texture2D Get(SteaMuxIconKind kind, Color tint, int px)
@@ -116,6 +117,30 @@ public static class SteaMuxIcons
         }
         _subpageFade = ImageTexture.CreateFromImage(img);
         return _subpageFade;
+    }
+
+    /// <summary>Vibrant emerald vertical/diagonal button gradient (#37DF9D top-left -> #22BA80 bottom-right).</summary>
+    public static Texture2D GetEmeraldButtonGradientTexture()
+    {
+        if (_emeraldButtonGradient != null) return _emeraldButtonGradient;
+        const int w = 64, h = 64;
+        var img = Image.CreateEmpty(w, h, false, Image.Format.Rgba8);
+        Color top = new("36de9c");
+        Color mid = new("2ecc8f");
+        Color bot = new("20b57b");
+        for (int y = 0; y < h; y++)
+        {
+            float ty = y / (float)(h - 1);
+            for (int x = 0; x < w; x++)
+            {
+                float tx = x / (float)(w - 1);
+                float t = Math.Clamp(ty * 0.72f + tx * 0.28f, 0f, 1f);
+                Color c = t < 0.5f ? top.Lerp(mid, t * 2f) : mid.Lerp(bot, (t - 0.5f) * 2f);
+                img.SetPixel(x, y, c);
+            }
+        }
+        _emeraldButtonGradient = ImageTexture.CreateFromImage(img);
+        return _emeraldButtonGradient;
     }
 
     /// <summary>Sleek dark obsidian diagonal gradient placeholder while Steam artwork is fetching or offline.</summary>

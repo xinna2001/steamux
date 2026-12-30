@@ -373,10 +373,12 @@ public static class LauncherTheme
     {
         if (font is not FontFile) return font;
         long tag = TextServerManager.GetPrimaryInterface().NameToTag("wght");
+        float embolden = weight >= 700 ? 0.30f : (weight >= 600 ? 0.18f : 0f);
         return new FontVariation
         {
             BaseFont = font,
             Fallbacks = fallbacks,
+            VariationEmbolden = embolden,
             VariationOpentype = new Godot.Collections.Dictionary { { tag, weight } },
         };
     }

@@ -343,6 +343,7 @@ WATCH_FUNCTIONS = (
     "sts2_appearance_system_is_dark", "sts2_appearance_set_override", "sts2_appearance_override",
     "sts2_mod_import_pick", "sts2_mod_import_poll", "sts2_mod_import_poll_incoming", "sts2_share_file",
     "sts2_cjk_font_path", "sts2_updater_check_start", "sts2_updater_poll_json", "sts2_updater_install_sidestore",
+    "sts2_network_is_cellular",
 )
 
 
