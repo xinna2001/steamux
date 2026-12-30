@@ -47,7 +47,7 @@ SOURCE_SUFFIXES = {
     ".import",
 }
 IGNORED_DIRECTORIES = {"bin", "obj", ".godot"}
-IGNORED_FILES = {"icon.png.import"}
+IGNORED_FILES = {"icon.png.import", "SteaMuxCJK.otf.import"}
 
 
 def is_tracked_project_file(relative: Path) -> bool:

@@ -326,6 +326,8 @@ def add_host_files(text: str) -> str:
         raise ValueError("Unsupported full-game native source phase")
     for source in NATIVE_SOURCES:
         add_native_source(source)
+    for header in sorted((HOST / "native").glob("*.h")):
+        shutil.copyfile(header, EXPORT / "FullGame" / header.name)
     for unit in NATIVE_UNITS:
         # Copied on every run, so an edited source reaches the next build without a new export.
         shutil.copyfile(HOST / "native" / unit, EXPORT / "FullGame" / unit)

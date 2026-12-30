@@ -336,10 +336,17 @@ public static class LauncherTheme
         }
         catch { }
 
-        // 2. Guaranteed Bundled CJK Fallback: SIL-OFL Noto Sans CJK SC subset packed directly in FullGame.pck
+        // 2. Guaranteed Bundled CJK Fallback: SIL-OFL Noto Sans CJK SC subset imported in FullGame.pck
         try
         {
-            if (FileAccess.FileExists("res://fonts/SteaMuxCJK.otf"))
+            var importedCjk = ResourceLoader.Exists("res://fonts/SteaMuxCJK.otf")
+                ? ResourceLoader.Load<FontFile>("res://fonts/SteaMuxCJK.otf")
+                : null;
+            if (importedCjk != null)
+            {
+                fallbacks.Add(importedCjk);
+            }
+            else if (FileAccess.FileExists("res://fonts/SteaMuxCJK.otf"))
             {
                 byte[] otfBytes = FileAccess.GetFileAsBytes("res://fonts/SteaMuxCJK.otf");
                 if (otfBytes is { Length: > 1024 })
