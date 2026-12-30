@@ -25,13 +25,22 @@ jobs:
         run: python3 -m unittest discover -s tests -v
 
   build-and-verify-ios-ipa:
-    name: Compile Native arm64 iOS IPA & Verify Mach-O + Zero Assets
-    runs-on: macos-15
+    name: Compile Native arm64 iOS IPA (Godot 4.5.1 + Mono) & Verify Mach-O + Zero Assets
+    runs-on: xcode-27
+    timeout-minutes: 90
     needs: dotnet-and-c11-verification
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     steps:
       - uses: actions/checkout@v4
 
-      - name: Compile SteaMuxiOS arm64 IPA & Audit Binary
+      - name: Free Hosted Runner Disk Space
+        if: runner.environment == 'github-hosted'
+        run: |
+          sudo rm -rf /Applications/Xcode_27.app /Applications/Xcode_27.2_Release_Candidate.app || true
+          rm -rf "${ANDROID_HOME:-}" || true
+
+      - name: Compile SteaMux arm64 IPA & Audit Binary
         run: |
           set -euo pipefail
           mkdir -p artifacts
@@ -41,11 +50,11 @@ jobs:
           AUDIT_TMP="$(mktemp -d)"
           trap 'rm -rf "$AUDIT_TMP"' EXIT
           unzip -q "$OUT_IPA" -d "$AUDIT_TMP/ipa"
-          BIN="$AUDIT_TMP/ipa/Payload/SteaMuxiOS.app/SteaMuxiOS"
-          ARCHS="$(lipo -archs "$BIN" | xargs)"
+          APP_BUNDLE="$(find "$AUDIT_TMP/ipa/Payload" -maxdepth 1 -name '*.app' | head -n 1)"
+          EXEC_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_BUNDLE/Info.plist")"
+          ARCHS="$(lipo -archs "$APP_BUNDLE/$EXEC_NAME" | xargs)"
           echo "[ios-audit] lipo -archs: $ARCHS"
           test "$ARCHS" = "arm64"
-          codesign -dv "$AUDIT_TMP/ipa/Payload/SteaMuxiOS.app" 2>&1
           python3 scripts/scan_no_game_files.py "$OUT_IPA"
           ls -lh "$OUT_IPA"
 

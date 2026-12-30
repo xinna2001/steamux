@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Compares the app's generated Steam wire code with protobuf-net's reflection serializer, message by message. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/STS2Mobile.SteamWire/STS2Mobile.SteamWire.csproj" />
+  </ItemGroup>
+</Project>

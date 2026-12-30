@@ -1,0 +1,17 @@
+<Project Sdk="Godot.NET.Sdk/4.5.1">
+  <!-- The host code that touches the game's types. It is interpreted and loaded by name only when the game is present, so
+       the launcher starts without the game and works with any game build whose API it matches. -->
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <TargetFramework Condition="'$(GodotTargetPlatform)' == 'ios'">net10.0</TargetFramework>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../STS2Mobile.Platform/STS2Mobile.Platform.csproj" />
+    <!-- Compile only: the stub must never reach a publish folder or a project that references this one. -->
+    <ProjectReference Include="../STS2Mobile.GameStub/STS2Mobile.GameStub.csproj" Private="false" PrivateAssets="all" />
+    <!-- Harmony as edited by tools/HarmonyEdit (scripts/stage-harmony.sh), staged by tools/prepare_full_game_project.py. -->
+    <Reference Include="0Harmony"><HintPath>../STS2Mobile.FullGame/staged/$(TargetFramework)/0Harmony.dll</HintPath></Reference>
+  </ItemGroup>
+</Project>

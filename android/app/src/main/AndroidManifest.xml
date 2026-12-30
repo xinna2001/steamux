@@ -6,6 +6,7 @@
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <queries>
+        <package android:name="com.godot.game" />
         <package android:name="com.valvesoftware.android.steam.community" />
         <intent>
             <action android:name="android.intent.action.VIEW" />
@@ -22,18 +23,23 @@
         android:supportsRtl="true"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
 
-        <!-- Pure Native Spatial Obsidian Hall (<35ms cold boot) -->
+        <provider
+            android:name=".SteaMuxApkFileProvider"
+            android:authorities="com.xinna.steamux.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
         <activity
             android:name=".MainActivity"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
             android:exported="true"
-            android:launchMode="singleTask">
+            android:launchMode="singleTask"
+            android:screenOrientation="portrait">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 
-            <!-- Intercept Nexus Mods nxm:// one-click download links -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -41,7 +47,6 @@
                 <data android:scheme="nxm" />
             </intent-filter>
 
-            <!-- SteaMux custom callback scheme -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -50,7 +55,6 @@
             </intent-filter>
         </activity>
 
-        <!-- Isolated OS Child Process #1: Slay the Spire 2 (Godot 4.5.1 + Mono) -->
         <activity
             android:name=".IsolatedEngineActivities$Sts2EngineActivity"
             android:configChanges="orientation|screenSize|keyboardHidden"
@@ -58,7 +62,6 @@
             android:process=":engine_sts2"
             android:screenOrientation="sensorLandscape" />
 
-        <!-- Isolated OS Child Process #2: Stardew Valley (FNA + SMAPI 4.5.2) -->
         <activity
             android:name=".IsolatedEngineActivities$StardewEngineActivity"
             android:configChanges="orientation|screenSize|keyboardHidden"
@@ -66,7 +69,6 @@
             android:process=":engine_sdv"
             android:screenOrientation="sensorLandscape" />
 
-        <!-- Isolated OS Child Process #3: Card Survival: Fantasy Forest (Unity 2019.4 + BepInEx) -->
         <activity
             android:name=".IsolatedEngineActivities$CardSurvivalEngineActivity"
             android:configChanges="orientation|screenSize|keyboardHidden"
@@ -74,7 +76,6 @@
             android:process=":engine_csff"
             android:screenOrientation="sensorLandscape" />
 
-        <!-- Isolated OS Child Process #4: Don't Starve Together (100% Unstripped PC x64 Box64+Wine+DXVK) -->
         <activity
             android:name=".IsolatedEngineActivities$DstEngineActivity"
             android:configChanges="orientation|screenSize|keyboardHidden"
@@ -82,7 +83,6 @@
             android:process=":engine_dst"
             android:screenOrientation="sensorLandscape" />
 
-        <!-- Dedicated Steam Playtime Heartbeat & Exit Cloud Save Auto-Upload Service -->
         <service
             android:name=".SteamPresenceSyncService"
             android:exported="false"

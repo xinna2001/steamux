@@ -149,11 +149,22 @@ jobs:
           if-no-files-found: error
 
   build-steamux-ios:
-    name: Build SteaMux Native iOS IPA (arm64) & SideStore Sources
-    runs-on: macos-15
+    name: Build SteaMux Native iOS IPA (arm64 Godot 4.5.1 + Mono) & SideStore Sources
+    runs-on: xcode-27
+    timeout-minutes: 90
     needs: unit-and-hygiene-tests
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     steps:
       - uses: actions/checkout@v4
+
+      - name: Free Hosted Runner Disk Space for Mono AOT Build
+        if: runner.environment == 'github-hosted'
+        run: |
+          df -h .
+          sudo rm -rf /Applications/Xcode_27.app /Applications/Xcode_27.2_Release_Candidate.app || true
+          rm -rf "${ANDROID_HOME:-}" || true
+          df -h .
 
       - name: Build arm64 iOS IPA, Verify lipo Arch & Generate SideStore Sources
         env:
@@ -175,15 +186,22 @@ jobs:
           OUT_IPA="artifacts/SteaMux-${DISPLAY_VER}-ios-arm64.ipa"
           bash -x ios/build-ios-ipa.sh "$OUT_IPA"
           cp "$OUT_IPA" "artifacts/com.xinna.steamux.ipa"
-          cp "assets/icon.png" "artifacts/icon.png"
+          if [[ -f "ios/sts2-host/src/STS2Mobile.FullGame/icon.png" ]]; then
+            cp "ios/sts2-host/src/STS2Mobile.FullGame/icon.png" "artifacts/icon.png"
+          else
+            cp "assets/icon.png" "artifacts/icon.png"
+          fi
 
           AUDIT_TMP="$(mktemp -d)"
           trap 'rm -rf "$AUDIT_TMP"' EXIT
           unzip -q "$OUT_IPA" -d "$AUDIT_TMP/ipa"
-          IOS_ARCHS="$(lipo -archs "$AUDIT_TMP/ipa/Payload/SteaMuxiOS.app/SteaMuxiOS" | xargs)"
-          echo "[arch-audit] SteaMuxiOS lipo -archs: ${IOS_ARCHS}"
-          if [[ "$IOS_ARCHS" != "arm64" ]]; then
-            echo "::error::Expected arm64 iOS slice, got '${IOS_ARCHS}'" >&2
+          APP_BUNDLE="$(find "$AUDIT_TMP/ipa/Payload" -maxdepth 1 -name '*.app' | head -n 1)"
+          EXEC_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_BUNDLE/Info.plist")"
+          BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_BUNDLE/Info.plist")"
+          IOS_ARCHS="$(lipo -archs "$APP_BUNDLE/$EXEC_NAME" | xargs)"
+          echo "[arch-audit] ${EXEC_NAME} (${BUNDLE_ID}) lipo -archs: ${IOS_ARCHS}"
+          if [[ "$IOS_ARCHS" != "arm64" || "$BUNDLE_ID" != "com.xinna.steamux" ]]; then
+            echo "::error::Expected arm64 com.xinna.steamux iOS slice, got arch='${IOS_ARCHS}' bundle='${BUNDLE_ID}'" >&2
             exit 1
           fi
 
@@ -206,6 +224,15 @@ jobs:
 
           python3 scripts/scan_no_game_files.py "$OUT_IPA" "artifacts/com.xinna.steamux.ipa"
           ls -lh artifacts/
+
+      - name: Print iOS Host Build Logs on Failure
+        if: failure()
+        run: |
+          df -h .
+          for f in $(ls -t ios/sts2-host/.work/logs/*.log ios/sts2-host/analysis/full-game-ios/export.log 2>/dev/null | head -n 3); do
+            echo "=== $f ==="
+            tail -n 80 "$f" || true
+          done
 
       - name: Upload SteaMux iOS Artifacts
         uses: actions/upload-artifact@v4
@@ -325,13 +352,13 @@ jobs:
           notes_lines = [
               f"## {title}",
               "",
-              "- **Apple iOS / iPadOS (arm64, 免越狱 SideStore / AltStore)**:",
+              "- **Apple iOS / iPadOS (arm64, Godot 4.5.1 + Mono + SteamKit2 + 0Harmony · 免越狱 SideStore / AltStore)**:",
               f"  - 国内极速订阅源: `https://cnb.cool/xinna2001/steamux/-/releases/download/{tag}/altstore-source-cnb.json`",
               f"  - GitHub 订阅源: `https://github.com/xinna2001/steamux/releases/download/{tag}/altstore-source.json`",
-              "- **Android (arm64, 多进程隔离 + 固定签名证书无缝覆盖升级)**:",
+              "- **Android (arm64, 19 屏极简黑曜原生界面 + 固定签名证书无缝覆盖升级)**:",
               f"  - 国内极速直链: `https://cnb.cool/xinna2001/steamux/-/releases/download/{tag}/SteaMux-{ver}-android-arm64.apk`",
               f"  - GitHub 直链: `https://github.com/xinna2001/steamux/releases/download/{tag}/SteaMux-{ver}-android-arm64.apk`",
-              "- **首发四款微定制适配器**: 《杀戮尖塔 2》(2868840) · 《星露谷物语》(413150) · 《卡牌生存：奇幻森林》(2868860) · 《饥荒联机版》(322330, Android 100% 完整电脑版直跑)。",
+              "- **双端统一交互与首发里程碑**: 双模式游戏库（双列海报墙 / 精选横幅+三列方图标）、原位下载进度、固定三行详情（Mod 配置 / 导入与设置 / 一键更新）、默认本机保存与手动备份替换云存档，率先完整打通《杀戮尖塔 2》(2868840)。",
               "- **零商业游戏版权资产声明**: 安装包已通过自动化扫描，不含任何商业游戏本体文件。",
               "",
           ]

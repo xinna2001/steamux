@@ -193,6 +193,18 @@ class SteaMuxCrossPlatformTestSuite(unittest.TestCase):
             for needle in banned_fakes:
                 self.assertNotIn(needle, text, f"Found banned simulated state '{needle}' in {swift_file.name}")
 
+        android_dir = REPO_ROOT / "android" / "app" / "src" / "main" / "java" / "com" / "xinna" / "steamux"
+        banned_android_fakes = [
+            "installedIds.add(2868840)",
+            "ownedIds.add(2868840)",
+            "76561198068241920",
+            "76561198099887766",
+        ]
+        for java_file in android_dir.glob("*.java"):
+            text = java_file.read_text(encoding="utf-8")
+            for needle in banned_android_fakes:
+                self.assertNotIn(needle, text, f"Found banned fake state '{needle}' in {java_file.name}")
+
     def test_06_dotnet_core_touch_kits_and_adapters_suite(self) -> None:
         dotnet = shutil.which("dotnet") or "/home/zhangjiaen.cpfo/miniconda3/envs/mini_tk/bin/dotnet"
         if not pathlib.Path(dotnet).exists() and shutil.which("dotnet") is None:

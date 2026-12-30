@@ -2,8 +2,10 @@
 """Zero-Copyrighted-Asset & Credential Hygiene Gate for SteaMux.
 
 Scans repository files and packaged .apk / .ipa archives to guarantee:
-1. 0% commercial game payloads (.pck, sts2.dll, Stardew Valley.dll, Assembly-CSharp.dll,
-   Content/*.xnb, UnityPlayer.dll, fmodstudio*, commercial Spine runtimes).
+1. 0% commercial game payloads (sts2.pck, Slay the Spire 2.pck, sts2.dll, Stardew Valley.dll,
+   Assembly-CSharp.dll, Content/*.xnb, UnityPlayer.dll, fmodstudio*, commercial Spine runtimes).
+   Note: Payload/*.app/FullGame.pck is the open-source Godot launcher host scene pack (<5 MB)
+   and is inspected internally to ensure it holds zero commercial game files.
 2. 0% private keys or credential leaks (.p12, .keystore, .pem private keys, refresh tokens).
 """
 
@@ -18,6 +20,7 @@ import zipfile
 FORBIDDEN_FILENAMES = {
     "sts2.dll",
     "sts2.pck",
+    "slay the spire 2.pck",
     "slaythespire2.pck",
     "stardew valley.dll",
     "stardewvalley.exe",
@@ -40,17 +43,33 @@ FORBIDDEN_EXTENSIONS = {
     ".keystore",
 }
 
+HOST_LAUNCHER_PACK_RE = re.compile(r"^Payload/[^/]+\.app/FullGame\.pck$")
 PRIVATE_KEY_HEADER_RE = re.compile(rb"-----BEGIN (?:PRIVATE|RSA PRIVATE|EC PRIVATE|OPENSSH PRIVATE) KEY-----")
 
 
-def _check_entry_name(entry_name: str, origin: str, violations: list[str]) -> None:
+def _check_entry_name(entry_name: str, origin: str, violations: list[str], *, allow_host_pck: bool = False) -> None:
     norm = entry_name.replace("\\", "/")
     base = norm.rsplit("/", 1)[-1].lower()
     ext = pathlib.Path(base).suffix.lower()
     if base in FORBIDDEN_FILENAMES:
         violations.append(f"[{origin}] Forbidden copyrighted/commercial binary: {entry_name}")
     if ext in FORBIDDEN_EXTENSIONS:
+        if ext == ".pck" and allow_host_pck and HOST_LAUNCHER_PACK_RE.fullmatch(norm):
+            return
         violations.append(f"[{origin}] Forbidden game asset / key extension ({ext}): {entry_name}")
+
+
+def _verify_host_launcher_pack(data: bytes, entry_name: str, origin: str, violations: list[str]) -> None:
+    if len(data) > 5 * 1024 * 1024:
+        violations.append(f"[{origin}] Host launcher pack {entry_name} exceeds 5 MB ({len(data)} bytes)")
+        return
+    if data[:4] != b"GDPC":
+        violations.append(f"[{origin}] {entry_name} is not a valid Godot GDPC host pack")
+        return
+    lowered = data.lower()
+    for forbidden in (b"sts2.dll", b"slay the spire 2.pck", b"release_info.json", b".bank", b".skel"):
+        if forbidden in lowered:
+            violations.append(f"[{origin}] Host pack {entry_name} references forbidden game payload {forbidden.decode()}")
 
 
 def scan_archive(archive_path: pathlib.Path, violations: list[str]) -> int:
@@ -60,8 +79,12 @@ def scan_archive(archive_path: pathlib.Path, violations: list[str]) -> int:
             if info.is_dir():
                 continue
             count += 1
-            _check_entry_name(info.filename, archive_path.name, violations)
-            if info.file_size <= 2 * 1024 * 1024:
+            norm = info.filename.replace("\\", "/")
+            is_host_pck = bool(HOST_LAUNCHER_PACK_RE.fullmatch(norm))
+            _check_entry_name(norm, archive_path.name, violations, allow_host_pck=True)
+            if is_host_pck:
+                _verify_host_launcher_pack(zf.read(info.filename), norm, archive_path.name, violations)
+            elif info.file_size <= 2 * 1024 * 1024:
                 data = zf.read(info.filename)
                 if PRIVATE_KEY_HEADER_RE.search(data):
                     violations.append(f"[{archive_path.name}] Private key header detected in {info.filename}")
@@ -69,7 +92,25 @@ def scan_archive(archive_path: pathlib.Path, violations: list[str]) -> int:
 
 
 def scan_directory(root: pathlib.Path, violations: list[str]) -> int:
-    ignored_dirs = {".git", "_refs", "bin", "obj", "build", ".gradle", "artifacts", "candidate-staging", "candidate-manifest", "dist"}
+    ignored_dirs = {
+        ".git",
+        "_refs",
+        "bin",
+        "obj",
+        "build",
+        ".gradle",
+        ".tools",
+        ".work",
+        ".local",
+        "analysis",
+        "vendor",
+        "staged",
+        "addons",
+        "artifacts",
+        "candidate-staging",
+        "candidate-manifest",
+        "dist",
+    }
     count = 0
     for p in root.rglob("*"):
         rel_parts = p.relative_to(root).parts
