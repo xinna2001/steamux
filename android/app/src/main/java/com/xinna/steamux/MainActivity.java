@@ -362,8 +362,7 @@ public final class MainActivity extends Activity {
         col.setOrientation(LinearLayout.VERTICAL);
         col.setGravity(Gravity.CENTER);
         int tint = active ? C_CYAN : C_SUB;
-        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(20), dp(20));
         iconLp.gravity = Gravity.CENTER_HORIZONTAL;
         col.addView(SteaMuxIcons.create(this, icon, tint, 20), iconLp);
         TextView tv = label(title, 11f, tint, active);
