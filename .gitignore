@@ -1,0 +1,40 @@
+# Reference repositories (local research only, never committed)
+_refs/
+
+# .NET build outputs
+[Bb]in/
+[Oo]bj/
+TestResults/
+*.user
+*.suo
+
+# Android / Gradle build outputs
+.gradle/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.apk
+*.aab
+*.idsig
+
+# iOS / macOS build outputs
+ios/build/
+*.ipa
+*.app/
+*.dSYM/
+.DS_Store
+
+# Staging, dist & secrets
+artifacts/
+candidate-staging/
+candidate-manifest/
+dist/
+.work/
+*.p12
+*.jks
+*.keystore
+*.pem
+*.key
+__pycache__/
+*.pyc
