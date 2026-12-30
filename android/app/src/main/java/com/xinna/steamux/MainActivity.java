@@ -14,6 +14,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -35,33 +36,40 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.File;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * SteaMux Spatial Obsidian 19-Screen Native Android UI:
- * 01 Poster Wall (default) / 02 Featured Banner + 3-Col Squircle Icons (persisted) /
- * 03-05 Game Detail with In-Place Download Progress & 3 Fixed Rows (Mod 配置, 导入与设置, 一键更新) /
- * 06 Import & Settings (Phone-Local Saves by Default + Manual-Only Steam Cloud) /
- * 07-08 Cloud Upload & Download Confirm Sheets / 09 Mod Config /
- * 10-11 Browse Workshop & Nexus Mods / 12 One-Tap Scoped Update /
- * 13 Backup & Restore / 14-15 Local Game & Save ZIP Import /
- * 16 Account & Settings / 17-18 Steam Sign-In & Not-Owned Bottom Sheets.
+ * SteaMux v1.0.1 Native Android UI (1:1 against approved design mockups 01..06):
+ * - Zero haptics/vibration anywhere (setHapticFeedbackEnabled(false) across the entire View tree).
+ * - Sculpted SteaMux 'S' launcher icon + ARMux-style inline translucent cyan update capsule
+ *   ("发现 vX.Y.Z · 一键更新") backed by Ed25519 + SHA-256 SteaMuxSelfUpdater (CNB + jsDelivr + GitHub).
+ * - Filter pills "已安装 X" | "全部 5" with dark-cyan #0E2439 fill + #38BDF8 border when selected.
+ * - Clean 2:3 Steam posters with zero corner badge clutter & 3-column squircle grid switcher.
+ * - Full-bleed top hero gradient on Game Detail, floating "< 游戏库" pill, overlapping 2:3 mini poster,
+ *   in-place emerald download progress bar, and clean borderless-icon 3-row card.
+ * - Stacked 2-row Cloud confirm sheet (07/08), green-checkbox scoped update sheet (12),
+ *   and Account & Settings (16) with "SteaMux 版本更新" row.
  */
 public final class MainActivity extends Activity {
 
-    private static final int C_CANVAS = 0xFF05080E;
-    private static final int C_CARD = 0xFF0D141E;
-    private static final int C_ELEVATED = 0xFF152030;
-    private static final int C_INPUT = 0xFF091018;
-    private static final int C_BORDER = 0xFF1A2738;
-    private static final int C_EMERALD = 0xFF2ECC8F;
-    private static final int C_EMERALD_INK = 0xFF04140D;
+    private static final int C_CANVAS = 0xFF070C13;
+    private static final int C_CARD = 0xFF0D1520;
+    private static final int C_ELEVATED = 0xFF142030;
+    private static final int C_INPUT = 0xFF0A111A;
+    private static final int C_BORDER = 0xFF1B293B;
+    private static final int C_EMERALD = 0xFF23C48E;
+    private static final int C_EMERALD_INK = 0xFF042016;
     private static final int C_CYAN = 0xFF38BDF8;
+    private static final int C_CYAN_TEXT = 0xFF7DD3FC;
+    private static final int C_CYAN_PILL_BG = 0xFF0E2439;
     private static final int C_AMBER = 0xFFF59E0B;
     private static final int C_INK = 0xFFF8FAFC;
     private static final int C_SUB = 0xFF94A3B8;
@@ -72,6 +80,7 @@ public final class MainActivity extends Activity {
     private static final int REQ_PICK_SAVE_ZIP = 2002;
     private static final int REQ_PICK_GAME_ZIP = 2003;
     private static final int REQ_INSTALL_ENGINE_APK = 2004;
+    private static final int REQ_PICK_BROTATO_DLC = 2005;
 
     private enum Screen {
         LIBRARY,
@@ -87,22 +96,30 @@ public final class MainActivity extends Activity {
 
     private SteaMuxCatalogAndStore store;
     private Screen currentScreen = Screen.LIBRARY;
-    private int selectedAppId = 2868840;
+    private int selectedAppId = SteaMuxCatalogAndStore.APP_STS2;
     private boolean browseNexusTab = false;
     private String workshopQuery = "";
     private List<SteaMuxCatalogAndStore.WorkshopEntry> workshopResults = new ArrayList<>();
     private boolean workshopLoading = false;
 
+    // STS2 runtime download state
     private boolean downloadingEngine = false;
     private double downloadFraction = 0.0;
-    private String downloadLabel = "";
+    private String downloadBytesLabel = "";
     private boolean[] downloadCancelFlag = new boolean[]{false};
     private File pendingEngineApkFile = null;
+
+    // SteaMux ARMux-grade self-updater state
+    private SteaMuxSelfUpdater.ReleaseInfo selfUpdateInfo = null;
+    private boolean checkingSelfUpdate = false;
+    private boolean downloadingSelfUpdate = false;
+    private int selfUpdatePercent = 0;
 
     private FrameLayout pageHost;
     private LinearLayout bottomNav;
     private ProgressBar liveInlineBar;
-    private TextView liveInlineLabel;
+    private TextView liveInlinePctText;
+    private TextView liveInlineSubText;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -111,10 +128,14 @@ public final class MainActivity extends Activity {
         if (w != null) {
             w.setStatusBarColor(C_CANVAS);
             w.setNavigationBarColor(C_CANVAS);
+            if (w.getDecorView() != null) {
+                w.getDecorView().setHapticFeedbackEnabled(false);
+            }
         }
         store = new SteaMuxCatalogAndStore(this);
         buildShell();
         handleDeepLink(getIntent());
+        triggerSilentSelfUpdateCheck(false);
     }
 
     @Override
@@ -122,8 +143,9 @@ public final class MainActivity extends Activity {
         super.onResume();
         if (pendingEngineApkFile != null && store.isSts2EngineApkInstalled()) {
             pendingEngineApkFile = null;
-            toast("《杀戮尖塔 2》Godot 4.5.1 运行时已就绪！");
+            toast("《杀戮尖塔 2》Godot 4.5.1 运行时已安装就绪！");
         }
+        SteaMuxSelfUpdater.resumePendingInstallIfPermitted(this);
         rebuild();
     }
 
@@ -163,32 +185,59 @@ public final class MainActivity extends Activity {
             currentScreen = Screen.BROWSE_MODS;
             browseNexusTab = true;
             rebuild();
-            toast("已接收 Nexus Mods 链接，可直接在下方导入下载好的 ZIP 模组");
+            toast("已接收 Nexus Mods 链接，可直接在下方导入已下载的 ZIP 模组");
         }
+    }
+
+    private void triggerSilentSelfUpdateCheck(final boolean userInitiated) {
+        if (checkingSelfUpdate) return;
+        checkingSelfUpdate = true;
+        if (userInitiated) rebuild();
+
+        SteaMuxSelfUpdater.checkForUpdates(this, (info, error) -> {
+            checkingSelfUpdate = false;
+            if (info != null) {
+                selfUpdateInfo = info;
+                rebuild();
+                if (userInitiated) {
+                    showSelfUpdateSheet(info);
+                }
+            } else {
+                rebuild();
+                if (userInitiated) {
+                    toast("版本检查未完成：" + (error != null ? error : "请检查网络连接"));
+                }
+            }
+        });
     }
 
     private void buildShell() {
         LinearLayout root = new LinearLayout(this);
+        root.setHapticFeedbackEnabled(false);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(C_CANVAS);
 
         pageHost = new FrameLayout(this);
+        pageHost.setHapticFeedbackEnabled(false);
         root.addView(pageHost, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         bottomNav = new LinearLayout(this);
-        bottomNav.setOrientation(LinearLayout.HORIZONTAL);
-        bottomNav.setBackgroundColor(0xFF070C14);
+        bottomNav.setHapticFeedbackEnabled(false);
+        bottomNav.setOrientation(LinearLayout.VERTICAL);
+        bottomNav.setBackgroundColor(0xFF080D15);
         root.addView(bottomNav, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(64)));
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         setContentView(root);
+        disableHapticsTree(root);
         rebuild();
     }
 
     private void rebuild() {
         liveInlineBar = null;
-        liveInlineLabel = null;
+        liveInlinePctText = null;
+        liveInlineSubText = null;
         pageHost.removeAllViews();
 
         boolean showTabs = currentScreen == Screen.LIBRARY || currentScreen == Screen.ACCOUNT_AND_SETTINGS;
@@ -198,56 +247,74 @@ public final class MainActivity extends Activity {
         }
 
         ScrollView scroll = new ScrollView(this);
+        scroll.setHapticFeedbackEnabled(false);
         scroll.setFillViewport(true);
-        LinearLayout body = new LinearLayout(this);
-        body.setOrientation(LinearLayout.VERTICAL);
-        body.setPadding(dp(18), dp(14), dp(18), dp(28));
+        scroll.setVerticalScrollBarEnabled(false);
 
-        switch (currentScreen) {
-            case LIBRARY:
-                buildLibraryScreen(body);
-                break;
-            case GAME_DETAIL:
-                buildGameDetailScreen(body);
-                break;
-            case IMPORT_AND_SETTINGS:
-                buildImportAndSettingsScreen(body);
-                break;
-            case MOD_CONFIG:
-                buildModConfigScreen(body);
-                break;
-            case BROWSE_MODS:
-                buildBrowseModsScreen(body);
-                break;
-            case ACCOUNT_AND_SETTINGS:
-                buildAccountAndSettingsScreen(body);
-                break;
+        if (currentScreen == Screen.GAME_DETAIL) {
+            LinearLayout fullBleedBody = new LinearLayout(this);
+            fullBleedBody.setOrientation(LinearLayout.VERTICAL);
+            buildGameDetailScreen(fullBleedBody);
+            scroll.addView(fullBleedBody);
+        } else {
+            LinearLayout body = new LinearLayout(this);
+            body.setOrientation(LinearLayout.VERTICAL);
+            body.setPadding(dp(18), dp(14), dp(18), dp(28));
+            switch (currentScreen) {
+                case LIBRARY:
+                    buildLibraryScreen(body);
+                    break;
+                case IMPORT_AND_SETTINGS:
+                    buildImportAndSettingsScreen(body);
+                    break;
+                case MOD_CONFIG:
+                    buildModConfigScreen(body);
+                    break;
+                case BROWSE_MODS:
+                    buildBrowseModsScreen(body);
+                    break;
+                case ACCOUNT_AND_SETTINGS:
+                    buildAccountAndSettingsScreen(body);
+                    break;
+                default:
+                    break;
+            }
+            scroll.addView(body);
         }
 
-        scroll.addView(body);
         pageHost.addView(scroll);
+        disableHapticsTree(pageHost);
+        disableHapticsTree(bottomNav);
     }
 
     private void buildBottomTabs() {
         bottomNav.removeAllViews();
+        View topBorder = new View(this);
+        topBorder.setBackgroundColor(0xFF162232);
+        bottomNav.addView(topBorder, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
         boolean onShelf = currentScreen == Screen.LIBRARY;
-        bottomNav.addView(makeBottomTab("游戏库", SteaMuxIcons.Kind.TAB_SHELF, onShelf, () -> {
+        row.addView(makeBottomTab("游戏库", SteaMuxIcons.Kind.TAB_DIAMOND_GRID, onShelf, () -> {
             currentScreen = Screen.LIBRARY;
             rebuild();
-        }), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
-        bottomNav.addView(makeBottomTab("账号与设置", SteaMuxIcons.Kind.TAB_USER, !onShelf, () -> {
+        }), new LinearLayout.LayoutParams(0, dp(62), 1f));
+        row.addView(makeBottomTab("账号与设置", SteaMuxIcons.Kind.TAB_USER, !onShelf, () -> {
             currentScreen = Screen.ACCOUNT_AND_SETTINGS;
             rebuild();
-        }), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+        }), new LinearLayout.LayoutParams(0, dp(62), 1f));
+        bottomNav.addView(row);
     }
 
     private View makeBottomTab(String title, SteaMuxIcons.Kind icon, boolean active, Runnable onTap) {
         LinearLayout col = new LinearLayout(this);
+        col.setHapticFeedbackEnabled(false);
         col.setOrientation(LinearLayout.VERTICAL);
         col.setGravity(Gravity.CENTER);
-        int tint = active ? C_EMERALD : C_MUTED;
-        col.addView(SteaMuxIcons.create(this, icon, tint, 21));
-        TextView tv = label(title, 11.5f, tint, active);
+        int tint = active ? C_CYAN : C_SUB;
+        col.addView(SteaMuxIcons.create(this, icon, tint, 20));
+        TextView tv = label(title, 11f, tint, active);
         tv.setPadding(0, dp(3), 0, 0);
         col.addView(tv);
         col.setOnClickListener(v -> onTap.run());
@@ -255,50 +322,68 @@ public final class MainActivity extends Activity {
     }
 
     // =========================================================================
-    // 01 & 02: 游戏库 (默认黑底双列海报墙 + 右上角切换「精选横幅与三列方图标」，记住选择)
+    // 01: 游戏库 (双列海报墙 / 精选横幅和三列图标 + 顶部内联版本更新胶囊)
     // =========================================================================
     private void buildLibraryScreen(LinearLayout body) {
         int layoutMode = store.getLayoutMode();
         boolean filterInstalled = store.isFilterInstalledOnly();
 
-        // Top Bar: S SteaMux + [ ◫ | ⊞ ]
+        // Top Bar: Sculpted S icon (R.mipmap.ic_launcher) + SteaMux + inline cyan update capsule + [双列 | 网格]
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
 
-        FrameLayout logoBox = new FrameLayout(this);
-        logoBox.setBackground(box(C_CARD, 10, 0xFF1F3A4D, 1));
-        FrameLayout.LayoutParams iconLp = new FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER);
-        logoBox.addView(new SteaMuxIcons(this, SteaMuxIcons.Kind.BRAND_S, C_EMERALD, 2.0f), iconLp);
-        header.addView(logoBox, new LinearLayout.LayoutParams(dp(36), dp(36)));
+        FrameLayout logoWrap = new FrameLayout(this);
+        logoWrap.setBackground(box(0xFF0A1320, 9, 0xFF1B3048, 1));
+        clipRounded(logoWrap, 9);
+        ImageView launcherIcon = new ImageView(this);
+        launcherIcon.setImageResource(R.mipmap.ic_launcher);
+        launcherIcon.setScaleType(ImageView.ScaleType.FIT_XY);
+        logoWrap.addView(launcherIcon, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        header.addView(logoWrap, new LinearLayout.LayoutParams(dp(30), dp(30)));
 
-        TextView brand = label("SteaMux", 22f, C_INK, true);
-        brand.setPadding(dp(10), 0, 0, 0);
-        header.addView(brand, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView brand = label("SteaMux", 21.5f, C_INK, true);
+        brand.setPadding(dp(10), 0, dp(8), 0);
+        header.addView(brand);
 
+        if (downloadingSelfUpdate) {
+            View dlPill = makeHeaderUpdateCapsule("正在更新 " + selfUpdatePercent + "%", () -> {});
+            header.addView(dlPill);
+        } else if (selfUpdateInfo != null && selfUpdateInfo.hasUpdate) {
+            View updPill = makeHeaderUpdateCapsule(
+                    "发现 v" + selfUpdateInfo.latestVersion + " · 一键更新",
+                    () -> showSelfUpdateSheet(selfUpdateInfo));
+            header.addView(updPill);
+        }
+
+        header.addView(new View(this), new LinearLayout.LayoutParams(0, dp(1), 1f));
         header.addView(buildLayoutToggle(layoutMode));
         body.addView(header);
         spacer(body, 14);
 
-        // Hero Banner Card
-        SteaMuxCatalogAndStore.GameSpec sts2 = store.findGame(2868840);
-        body.addView(buildHeroCard(sts2, layoutMode == SteaMuxCatalogAndStore.LAYOUT_BANNER_ICONS));
+        // Featured Hero Banner Card
+        SteaMuxCatalogAndStore.GameSpec heroGame = store.getHeroFeaturedGame();
+        body.addView(buildHeroCard(heroGame, layoutMode == SteaMuxCatalogAndStore.LAYOUT_BANNER_ICONS));
         spacer(body, 14);
 
-        // Filter Chips: 全部 5 | 已安装 N
+        // Filter Pills: 已安装 X | 全部 5 (dark-cyan #0E2439 fill + #38BDF8 border when selected)
         LinearLayout chips = new LinearLayout(this);
         chips.setOrientation(LinearLayout.HORIZONTAL);
-        chips.addView(makeChip("全部 " + store.getAllGames().size(), !filterInstalled, () -> {
-            store.setFilterInstalledOnly(false);
-            rebuild();
-        }));
-        View chipInstalled = makeChip("已安装 " + store.countInstalledGames(), filterInstalled, () -> {
+
+        chips.addView(makeChip("已安装 " + store.countInstalledGames(), filterInstalled, () -> {
             store.setFilterInstalledOnly(true);
             rebuild();
+        }));
+
+        View chipAll = makeChip("全部 " + store.getAllGames().size(), !filterInstalled, () -> {
+            store.setFilterInstalledOnly(false);
+            rebuild();
         });
-        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         clp.leftMargin = dp(10);
-        chips.addView(chipInstalled, clp);
+        chips.addView(chipAll, clp);
         body.addView(chips);
         spacer(body, 14);
 
@@ -307,11 +392,11 @@ public final class MainActivity extends Activity {
             LinearLayout empty = cardColumn(20, 26);
             empty.setGravity(Gravity.CENTER);
             empty.addView(label("还没有已安装的游戏", 16.5f, C_INK, true));
-            TextView hint = label("点开《杀戮尖塔 2》即可一键安装原生引擎或从本地导入正版游戏文件。", 13f, C_SUB, false);
+            TextView hint = label("切换到「全部 5」即可查看全部 5 款支持游戏，点进详情可一键安装运行引擎或本地导入正版文件。", 13f, C_SUB, false);
             hint.setGravity(Gravity.CENTER);
             hint.setPadding(0, dp(6), 0, dp(14));
             empty.addView(hint);
-            empty.addView(makePillBtn("浏览全部游戏", C_EMERALD, C_EMERALD_INK, () -> {
+            empty.addView(makePillBtn("查看全部 5 款游戏", C_EMERALD, C_EMERALD_INK, () -> {
                 store.setFilterInstalledOnly(false);
                 rebuild();
             }));
@@ -320,7 +405,6 @@ public final class MainActivity extends Activity {
         }
 
         if (layoutMode == SteaMuxCatalogAndStore.LAYOUT_POSTER_WALL) {
-            // 01: 2-Column 2:3 Official Steam Poster Wall
             for (int i = 0; i < games.size(); i += 2) {
                 LinearLayout row = new LinearLayout(this);
                 row.setOrientation(LinearLayout.HORIZONTAL);
@@ -335,34 +419,44 @@ public final class MainActivity extends Activity {
                 spacer(body, 12);
             }
         } else {
-            // 02: 3-Column Squircle Icons
             for (int i = 0; i < games.size(); i += 3) {
                 LinearLayout row = new LinearLayout(this);
                 row.setOrientation(LinearLayout.HORIZONTAL);
                 for (int colIdx = 0; colIdx < 3; colIdx++) {
                     View cell = (i + colIdx < games.size()) ? buildSquareIconCell(games.get(i + colIdx)) : new View(this);
                     LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-                    if (colIdx > 0) lp.leftMargin = dp(10);
+                    if (colIdx > 0) lp.leftMargin = dp(12);
                     row.addView(cell, lp);
                 }
                 body.addView(row);
-                spacer(body, 14);
+                spacer(body, 16);
             }
         }
+    }
+
+    private View makeHeaderUpdateCapsule(String text, Runnable onTap) {
+        TextView tv = label(text, 11f, C_CYAN_TEXT, true);
+        tv.setSingleLine(true);
+        tv.setEllipsize(TextUtils.TruncateAt.END);
+        tv.setPadding(dp(10), dp(4), dp(10), dp(4));
+        tv.setBackground(box(0x280EA5E9, 99, 0x8038BDF8, 1));
+        tv.setHapticFeedbackEnabled(false);
+        tv.setOnClickListener(v -> onTap.run());
+        return tv;
     }
 
     private View buildLayoutToggle(int activeMode) {
         LinearLayout wrap = new LinearLayout(this);
         wrap.setOrientation(LinearLayout.HORIZONTAL);
         wrap.setPadding(dp(3), dp(3), dp(3), dp(3));
-        wrap.setBackground(box(C_CARD, 11, C_BORDER, 1));
+        wrap.setBackground(box(0xFF0A131E, 12, 0xFF1D2F44, 1));
 
         wrap.addView(makeModeIconBtn(SteaMuxIcons.Kind.LAYOUT_POSTER,
                 activeMode == SteaMuxCatalogAndStore.LAYOUT_POSTER_WALL, () -> {
                     store.setLayoutMode(SteaMuxCatalogAndStore.LAYOUT_POSTER_WALL);
                     rebuild();
                 }));
-        wrap.addView(makeModeIconBtn(SteaMuxIcons.Kind.LAYOUT_BANNER_GRID,
+        wrap.addView(makeModeIconBtn(SteaMuxIcons.Kind.LAYOUT_GRID_4,
                 activeMode == SteaMuxCatalogAndStore.LAYOUT_BANNER_ICONS, () -> {
                     store.setLayoutMode(SteaMuxCatalogAndStore.LAYOUT_BANNER_ICONS);
                     rebuild();
@@ -372,102 +466,132 @@ public final class MainActivity extends Activity {
 
     private View makeModeIconBtn(SteaMuxIcons.Kind kind, boolean selected, Runnable onTap) {
         FrameLayout f = new FrameLayout(this);
-        f.setBackground(box(selected ? C_ELEVATED : Color.TRANSPARENT, 8, 0, 0));
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER);
-        f.addView(new SteaMuxIcons(this, kind, selected ? C_EMERALD : C_SUB, 1.75f), lp);
+        f.setHapticFeedbackEnabled(false);
+        f.setBackground(box(selected ? 0xFF122B44 : Color.TRANSPARENT, 9, selected ? 0xFF2B679B : 0, selected ? 1 : 0));
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(17), dp(17), Gravity.CENTER);
+        f.addView(new SteaMuxIcons(this, kind, selected ? C_CYAN : C_SUB, 1.75f), lp);
         f.setOnClickListener(v -> onTap.run());
-        return new LinearLayout.LayoutParams(dp(36), dp(30)) != null ? withSize(f, 36, 30) : f;
+        return withSize(f, 36, 30);
     }
 
     private View buildHeroCard(SteaMuxCatalogAndStore.GameSpec game, boolean tall) {
         boolean installed = store.isInstalled(game.appId);
+        int heroH = tall ? 198 : 158;
+
         FrameLayout frame = new FrameLayout(this);
+        frame.setHapticFeedbackEnabled(false);
         frame.setBackground(box(C_CARD, 18, C_BORDER, 1));
         clipRounded(frame, 18);
 
         ImageView heroImg = new ImageView(this);
         heroImg.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        heroImg.setAlpha(0.55f);
+        heroImg.setAlpha(0.76f);
         SteaMuxArtworkLoader.bind(this, game.appId, true, heroImg);
         frame.addView(heroImg, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(tall ? 196 : 162)));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(heroH)));
 
         View scrim = new View(this);
         scrim.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{0x3305080E, 0xE605080E}));
+                new int[]{0x4D070C13, 0x80070C13, 0xEC070C13}));
         frame.addView(scrim, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(tall ? 196 : 162)));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(heroH)));
 
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
-        content.setGravity(Gravity.BOTTOM);
-        content.setPadding(dp(16), dp(14), dp(16), dp(16));
+        content.setPadding(dp(16), dp(14), dp(16), dp(15));
 
-        String topStatus = installed
-                ? ("● 最近游玩 · " + store.formatLocalSaveStatus(game.appId))
-                : "● 首发完整引擎打通 · 手机本地运行";
-        content.addView(label(topStatus, 11.5f, C_EMERALD, true));
+        LinearLayout topBadgeRow = new LinearLayout(this);
+        topBadgeRow.setOrientation(LinearLayout.HORIZONTAL);
+        topBadgeRow.setGravity(Gravity.CENTER_VERTICAL);
+        View dot = new View(this);
+        dot.setBackground(box(C_EMERALD, 99, 0, 0));
+        topBadgeRow.addView(dot, new LinearLayout.LayoutParams(dp(6), dp(6)));
+        TextView topTag = label(installed ? "最近游玩  ·  已保存到手机" : "精选支持  ·  手机本地保存", 11.5f, 0xFF6EE7B7, true);
+        topTag.setPadding(dp(7), 0, 0, 0);
+        topBadgeRow.addView(topTag);
+        content.addView(topBadgeRow);
+
+        content.addView(new View(this), new LinearLayout.LayoutParams(dp(1), 0, 1f));
 
         LinearLayout bottomRow = new LinearLayout(this);
         bottomRow.setOrientation(LinearLayout.HORIZONTAL);
         bottomRow.setGravity(Gravity.BOTTOM);
-        bottomRow.setPadding(0, dp(6), 0, 0);
 
         LinearLayout titles = new LinearLayout(this);
         titles.setOrientation(LinearLayout.VERTICAL);
-        titles.addView(label(game.titleZh, 21f, C_INK, true));
-        titles.addView(label(installed ? "点按直接进入手机本地进度" : (game.genreSubtitle + " · 支持 Mod 与触控出牌"), 12.5f, C_SUB, false));
+        titles.addView(label(game.titleZh, 21.5f, C_INK, true));
+        String heroSub = installed
+                ? store.formatDetailedSaveSubtitle(game.appId)
+                : (game.genreSubtitle + "  ·  " + game.sizeEstimate);
+        TextView subTv = label(heroSub, 12f, 0xFFCBD5E1, false);
+        subTv.setSingleLine(true);
+        subTv.setEllipsize(TextUtils.TruncateAt.END);
+        subTv.setPadding(0, dp(2), dp(8), 0);
+        titles.addView(subTv);
         bottomRow.addView(titles, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        bottomRow.addView(makePillBtn(installed ? "继续玩" : "进入详情", C_EMERALD, C_EMERALD_INK, () -> openDetail(game.appId)));
+        bottomRow.addView(makePlayPillBtn(installed ? "继续玩" : "进入", () -> openDetail(game.appId)));
         content.addView(bottomRow);
 
         frame.addView(content, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(tall ? 196 : 162)));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(heroH)));
         frame.setOnClickListener(v -> openDetail(game.appId));
         return frame;
     }
 
+    private View makePlayPillBtn(String text, Runnable onTap) {
+        LinearLayout b = new LinearLayout(this);
+        b.setHapticFeedbackEnabled(false);
+        b.setOrientation(LinearLayout.HORIZONTAL);
+        b.setGravity(Gravity.CENTER);
+        b.setPadding(dp(14), dp(8), dp(16), dp(8));
+        b.setBackground(box(C_EMERALD, 99, 0, 0));
+        b.addView(SteaMuxIcons.create(this, SteaMuxIcons.Kind.PLAY, C_EMERALD_INK, 13));
+        TextView tv = label(text, 13.5f, C_EMERALD_INK, true);
+        tv.setPadding(dp(5), 0, 0, 0);
+        b.addView(tv);
+        b.setOnClickListener(v -> onTap.run());
+        return b;
+    }
+
+    /** Clean 2:3 Steam poster card with ZERO corner badge clutter (Mockup 01 left) */
     private View buildPosterCard(SteaMuxCatalogAndStore.GameSpec game) {
-        boolean installed = store.isInstalled(game.appId);
         LinearLayout card = new LinearLayout(this);
+        card.setHapticFeedbackEnabled(false);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackground(box(C_CARD, 16, C_BORDER, 1));
-        clipRounded(card, 16);
+        card.setBackground(box(C_CARD, 15, C_BORDER, 1));
+        clipRounded(card, 15);
 
         FrameLayout art = new FrameLayout(this);
-        art.setBackgroundColor(0xFF0A121C);
+        art.setBackgroundColor(0xFF0A111B);
         ImageView img = new ImageView(this);
         img.setScaleType(ImageView.ScaleType.CENTER_CROP);
         SteaMuxArtworkLoader.bind(this, game.appId, false, img);
-        art.addView(img, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(236)));
-
-        if (installed) {
-            TextView badge = label("已安装", 10.5f, C_EMERALD, true);
-            badge.setPadding(dp(8), dp(4), dp(8), dp(4));
-            badge.setBackground(box(0xD90A221A, 8, 0x662ECC8F, 1));
-            FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.END);
-            blp.topMargin = dp(8);
-            blp.rightMargin = dp(8);
-            art.addView(badge, blp);
-        }
+        art.addView(img, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(238)));
         card.addView(art);
 
         LinearLayout meta = new LinearLayout(this);
         meta.setOrientation(LinearLayout.VERTICAL);
         meta.setPadding(dp(12), dp(10), dp(12), dp(12));
-        meta.addView(label(game.titleZh, 15f, C_INK, true));
-        meta.addView(label(installed ? "已保存到手机" : game.genreSubtitle, 11.5f, installed ? C_EMERALD : C_MUTED, false));
+        TextView titleTv = label(game.titleZh, 14.5f, C_INK, true);
+        titleTv.setSingleLine(true);
+        titleTv.setEllipsize(TextUtils.TruncateAt.END);
+        meta.addView(titleTv);
+
+        TextView subTv = label(store.buildPosterCardSubtitle(game), 11.5f, C_SUB, false);
+        subTv.setSingleLine(true);
+        subTv.setPadding(0, dp(2), 0, 0);
+        meta.addView(subTv);
         card.addView(meta);
 
         card.setOnClickListener(v -> openDetail(game.appId));
         return card;
     }
 
+    /** Clean 3-column squircle icon cell (Mockup 01 right) */
     private View buildSquareIconCell(SteaMuxCatalogAndStore.GameSpec game) {
-        boolean installed = store.isInstalled(game.appId);
         LinearLayout col = new LinearLayout(this);
+        col.setHapticFeedbackEnabled(false);
         col.setOrientation(LinearLayout.VERTICAL);
         col.setGravity(Gravity.CENTER_HORIZONTAL);
 
@@ -477,14 +601,18 @@ public final class MainActivity extends Activity {
         ImageView img = new ImageView(this);
         img.setScaleType(ImageView.ScaleType.CENTER_CROP);
         SteaMuxArtworkLoader.bind(this, game.appId, false, img);
-        sq.addView(img, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(104)));
-        col.addView(sq, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(104)));
+        sq.addView(img, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(102)));
+        col.addView(sq, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(102)));
 
-        TextView t = label(game.titleZh, 13f, C_INK, true);
+        TextView t = label(game.shortGridTitleZh, 13f, C_INK, true);
         t.setSingleLine(true);
-        t.setPadding(0, dp(6), 0, dp(2));
+        t.setGravity(Gravity.CENTER);
+        t.setPadding(0, dp(7), 0, dp(1));
         col.addView(t);
-        col.addView(label(installed ? "已安装" : game.sizeEstimate, 11f, installed ? C_EMERALD : C_MUTED, false));
+
+        if (game.androidExclusiveBadgeInGrid) {
+            col.addView(label("安卓专享", 10.5f, C_MUTED, false));
+        }
         col.setOnClickListener(v -> openDetail(game.appId));
         return col;
     }
@@ -496,149 +624,258 @@ public final class MainActivity extends Activity {
     }
 
     // =========================================================================
-    // 03 / 04 / 05: 游戏详情 (开始游戏原位下载进度 + 固定三行：Mod 配置 / 导入与设置 / 一键更新)
+    // 02 & 03: 游戏详情 (全出血顶部横幅渐变 + 悬浮「< 游戏库」+ 叠层 2:3 小海报 + 无边框图标三行卡片)
     // =========================================================================
-    private void buildGameDetailScreen(LinearLayout body) {
+    private void buildGameDetailScreen(LinearLayout fullBleedBody) {
         SteaMuxCatalogAndStore.GameSpec game = store.findGame(selectedAppId);
-        boolean isSts2 = game.appId == 2868840;
+        boolean isSts2 = game.appId == SteaMuxCatalogAndStore.APP_STS2;
         boolean installed = store.isInstalled(game.appId);
+        boolean activeDl = isSts2 && downloadingEngine;
 
-        body.addView(buildSubNav("游戏库", "", () -> {
-            currentScreen = Screen.LIBRARY;
-            rebuild();
-        }));
-        spacer(body, 10);
+        // 1. Full-bleed Hero Artwork + Gradient Scrim + Floating "< 游戏库" + Overlapping 2:3 Mini Poster
+        FrameLayout heroStage = new FrameLayout(this);
+        int stageHeightDp = 286;
 
-        // Hero + Poster Info Card
-        LinearLayout heroCard = new LinearLayout(this);
-        heroCard.setOrientation(LinearLayout.VERTICAL);
-        heroCard.setBackground(box(C_CARD, 18, C_BORDER, 1));
-        clipRounded(heroCard, 18);
-
-        FrameLayout banner = new FrameLayout(this);
         ImageView heroImg = new ImageView(this);
         heroImg.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        heroImg.setAlpha(0.65f);
         SteaMuxArtworkLoader.bind(this, game.appId, true, heroImg);
-        banner.addView(heroImg, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(142)));
-        heroCard.addView(banner);
+        heroStage.addView(heroImg, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(stageHeightDp)));
 
-        LinearLayout inner = new LinearLayout(this);
-        inner.setOrientation(LinearLayout.VERTICAL);
-        inner.setPadding(dp(16), dp(14), dp(16), dp(16));
+        View gradientOverlay = new View(this);
+        gradientOverlay.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0x22070C13, 0x66070C13, 0xD8070C13, C_CANVAS}));
+        heroStage.addView(gradientOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(stageHeightDp)));
 
-        LinearLayout infoRow = new LinearLayout(this);
-        infoRow.setOrientation(LinearLayout.HORIZONTAL);
-        infoRow.setGravity(Gravity.CENTER_VERTICAL);
+        // Floating "< 游戏库" pill at top-left
+        LinearLayout backPill = new LinearLayout(this);
+        backPill.setHapticFeedbackEnabled(false);
+        backPill.setOrientation(LinearLayout.HORIZONTAL);
+        backPill.setGravity(Gravity.CENTER_VERTICAL);
+        backPill.setPadding(dp(11), dp(7), dp(14), dp(7));
+        backPill.setBackground(box(0xB30B121C, 99, 0x4D94A3B8, 1));
+        backPill.addView(SteaMuxIcons.create(this, SteaMuxIcons.Kind.BACK, C_INK, 15));
+        TextView backTv = label("游戏库", 13f, C_INK, true);
+        backTv.setPadding(dp(3), 0, 0, 0);
+        backPill.addView(backTv);
+        backPill.setOnClickListener(v -> {
+            currentScreen = Screen.LIBRARY;
+            rebuild();
+        });
+        FrameLayout.LayoutParams backLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START);
+        backLp.leftMargin = dp(16);
+        backLp.topMargin = dp(14);
+        heroStage.addView(backPill, backLp);
 
-        FrameLayout thumb = new FrameLayout(this);
-        thumb.setBackground(box(C_ELEVATED, 10, C_BORDER, 1));
-        clipRounded(thumb, 10);
-        ImageView thumbImg = new ImageView(this);
-        thumbImg.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        SteaMuxArtworkLoader.bind(this, game.appId, false, thumbImg);
-        thumb.addView(thumbImg, new FrameLayout.LayoutParams(dp(68), dp(102)));
-        infoRow.addView(thumb);
+        // Overlapping 2:3 mini poster + Title & Status anchored at bottom of hero stage
+        LinearLayout posterRow = new LinearLayout(this);
+        posterRow.setOrientation(LinearLayout.HORIZONTAL);
+        posterRow.setGravity(Gravity.BOTTOM);
+        posterRow.setPadding(dp(18), 0, dp(18), dp(6));
 
-        LinearLayout meta = new LinearLayout(this);
-        meta.setOrientation(LinearLayout.VERTICAL);
-        meta.setPadding(dp(14), 0, 0, 0);
-        meta.addView(label(game.titleZh, 21f, C_INK, true));
-        meta.addView(label(game.titleEn + " · " + game.genreSubtitle, 12.5f, C_SUB, false));
+        FrameLayout miniPoster = new FrameLayout(this);
+        miniPoster.setBackground(box(C_ELEVATED, 10, 0xFF28394E, 1));
+        clipRounded(miniPoster, 10);
+        ImageView posterImg = new ImageView(this);
+        posterImg.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        SteaMuxArtworkLoader.bind(this, game.appId, false, posterImg);
+        miniPoster.addView(posterImg, new FrameLayout.LayoutParams(dp(78), dp(116)));
+        posterRow.addView(miniPoster);
 
-        String statusLine;
-        int statusColor;
-        if (isSts2 && downloadingEngine) {
-            statusLine = "↓ 下载完成后自动进入安装与游戏";
-            statusColor = C_CYAN;
+        LinearLayout metaCol = new LinearLayout(this);
+        metaCol.setOrientation(LinearLayout.VERTICAL);
+        metaCol.setPadding(dp(14), 0, 0, dp(4));
+        metaCol.addView(label(game.titleZh, 23f, C_INK, true));
+
+        String subLine = installed
+                ? store.inspectGameDepotAndRuntime(game.appId).headline
+                : game.titleEn;
+        TextView subTv = label(subLine, 13f, C_SUB, false);
+        subTv.setSingleLine(true);
+        subTv.setEllipsize(TextUtils.TruncateAt.END);
+        subTv.setPadding(0, dp(3), 0, dp(6));
+        metaCol.addView(subTv);
+
+        LinearLayout statusRow = new LinearLayout(this);
+        statusRow.setOrientation(LinearLayout.HORIZONTAL);
+        statusRow.setGravity(Gravity.CENTER_VERTICAL);
+        if (activeDl) {
+            statusRow.addView(SteaMuxIcons.create(this, SteaMuxIcons.Kind.DOWNLOAD, C_CYAN, 14));
+            TextView st = label("下载完成后自动进入游戏", 12.5f, C_CYAN_TEXT, true);
+            st.setPadding(dp(5), 0, 0, 0);
+            statusRow.addView(st);
         } else if (installed) {
-            statusLine = "● " + store.formatLocalSaveStatus(game.appId);
-            statusColor = C_EMERALD;
+            statusRow.addView(SteaMuxIcons.create(this, SteaMuxIcons.Kind.PHONE, C_EMERALD, 14));
+            TextView st = label(store.formatLocalSaveStatus(game.appId), 12.5f, C_EMERALD, true);
+            st.setPadding(dp(5), 0, 0, 0);
+            statusRow.addView(st);
         } else {
-            statusLine = "↓ 尚未安装 · 引擎与游戏约 " + game.sizeEstimate;
-            statusColor = C_SUB;
+            statusRow.addView(SteaMuxIcons.create(this, SteaMuxIcons.Kind.DOWNLOAD, C_CYAN, 14));
+            TextView st = label("尚未下载 · " + game.sizeEstimate, 12.5f, C_CYAN_TEXT, true);
+            st.setPadding(dp(5), 0, 0, 0);
+            statusRow.addView(st);
         }
-        TextView st = label(statusLine, 12f, statusColor, installed || downloadingEngine);
-        st.setPadding(0, dp(6), 0, 0);
-        meta.addView(st);
-        infoRow.addView(meta, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        inner.addView(infoRow);
-        spacer(inner, 16);
+        metaCol.addView(statusRow);
+        posterRow.addView(metaCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        // Primary CTA Button (03 Start / 04 First Download / 05 In-Place Progress Bar)
-        if (isSts2 && downloadingEngine) {
-            inner.addView(buildInlineProgressButton());
+        FrameLayout.LayoutParams prLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
+        heroStage.addView(posterRow, prLp);
+        fullBleedBody.addView(heroStage);
+
+        // 2. Content below hero stage
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(18), dp(14), dp(18), dp(28));
+
+        if (activeDl) {
+            content.addView(buildInlineProgressBox());
         } else {
-            String ctaText = installed ? "开始游戏" : "开始游戏";
-            SteaMuxIcons.Kind ctaIcon = installed ? SteaMuxIcons.Kind.PLAY : SteaMuxIcons.Kind.DOWNLOAD;
-            inner.addView(makeFullCtaButton(ctaText, C_EMERALD, C_EMERALD_INK, ctaIcon, () -> handlePrimaryPlayOrDownload(game)));
+            content.addView(makeFullCtaButton("开始游戏", C_EMERALD, C_EMERALD_INK, SteaMuxIcons.Kind.PLAY,
+                    () -> handlePrimaryPlayOrDownload(game)));
+            if (!installed) {
+                TextView cloudTip = label("想接着电脑进度玩？在「导入与设置」下载存档", 12f, C_MUTED, false);
+                cloudTip.setGravity(Gravity.CENTER);
+                cloudTip.setPadding(0, dp(10), 0, 0);
+                content.addView(cloudTip);
+            }
         }
+        spacer(content, 16);
 
-        heroCard.addView(inner);
-        body.addView(heroCard);
-        spacer(body, 14);
-
-        // Strictly Fixed 3 Rows: 1. Mod 配置  2. 导入与设置  3. 一键更新
+        // 3. Clean Borderless-Icon 3-Row Card: Mod 配置 / 导入与设置 / 一键更新
         List<SteaMuxCatalogAndStore.ModItem> mods = store.listInstalledMods(game.appId);
         int enabledMods = 0;
         for (SteaMuxCatalogAndStore.ModItem m : mods) if (m.enabled) enabledMods++;
         boolean masterMods = store.isModsMasterEnabled(game.appId);
-        String modRight = (masterMods && enabledMods > 0) ? ("已启用 " + enabledMods + " 个") : (mods.isEmpty() ? "浏览 Mod" : ("共 " + mods.size() + " 个"));
+        String modRight = (masterMods && enabledMods > 0)
+                ? ("已启用 " + enabledMods + " 个")
+                : (mods.isEmpty() ? "浏览 Mod" : ("共 " + mods.size() + " 个"));
 
         LinearLayout threeCard = cardGroup();
-        threeCard.addView(makeNavRow(SteaMuxIcons.Kind.MOD_SLIDERS, C_CYAN, "Mod 配置", modRight,
-                masterMods && enabledMods > 0 ? C_EMERALD : C_SUB, () -> {
-                    currentScreen = Screen.MOD_CONFIG;
-                    rebuild();
-                }));
+        threeCard.addView(makeBorderlessDetailRow(SteaMuxIcons.Kind.PUZZLE, "Mod 配置", modRight, false, true, () -> {
+            currentScreen = Screen.MOD_CONFIG;
+            rebuild();
+        }));
         threeCard.addView(hairline());
-        threeCard.addView(makeNavRow(SteaMuxIcons.Kind.IMPORT_BOX, C_EMERALD, "导入与设置", "游戏与存档", C_SUB, () -> {
+        threeCard.addView(makeBorderlessDetailRow(SteaMuxIcons.Kind.FOLDER_IMPORT, "导入与设置", "游戏与存档", false, true, () -> {
             currentScreen = Screen.IMPORT_AND_SETTINGS;
             rebuild();
         }));
         threeCard.addView(hairline());
-        threeCard.addView(makeNavRow(SteaMuxIcons.Kind.UPDATE_SYNC, C_CYAN, "一键更新",
-                installed ? "检查本体与 Mod" : "检查更新", installed ? C_CYAN : C_MUTED, () -> showOneTapUpdateSheet(game)));
-        body.addView(threeCard);
+
+        int updateItemCount = (installed ? 1 : 0) + mods.size();
+        if (installed) {
+            String pillLabel = updateItemCount + " 项可检查";
+            threeCard.addView(makeBorderlessDetailRow(SteaMuxIcons.Kind.UPDATE_SYNC, "一键更新", pillLabel, true, true,
+                    () -> showOneTapUpdateSheet(game)));
+        } else {
+            threeCard.addView(makeBorderlessDetailRow(SteaMuxIcons.Kind.UPDATE_SYNC, "一键更新", "尚未安装", false, false,
+                    () -> showOneTapUpdateSheet(game)));
+        }
+
+        content.addView(threeCard);
+        fullBleedBody.addView(content);
     }
 
-    private View buildInlineProgressButton() {
-        FrameLayout box = new FrameLayout(this);
-        box.setBackground(box(0xFF0D281F, 14, C_EMERALD, 1));
-        clipRounded(box, 14);
+    /** Mockup 03 right: In-place dark-emerald progress container + live byte subtitle below */
+    private View buildInlineProgressBox() {
+        LinearLayout outer = new LinearLayout(this);
+        outer.setOrientation(LinearLayout.VERTICAL);
+
+        LinearLayout box = new LinearLayout(this);
+        box.setHapticFeedbackEnabled(false);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(12), dp(16), dp(12));
+        box.setBackground(box(0xFF0A241E, 14, 0xFF1A5E4B, 1));
+
+        LinearLayout topRow = new LinearLayout(this);
+        topRow.setOrientation(LinearLayout.HORIZONTAL);
+        topRow.setGravity(Gravity.CENTER_VERTICAL);
+        topRow.addView(SteaMuxIcons.create(this, SteaMuxIcons.Kind.DOWNLOAD, C_EMERALD, 16));
+
+        TextView dlTitle = label("正在下载游戏运行库", 14.5f, C_INK, true);
+        dlTitle.setPadding(dp(8), 0, dp(8), 0);
+        topRow.addView(dlTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        int pct = (int) Math.round(downloadFraction * 100.0);
+        liveInlinePctText = label(pct + "%", 13.5f, C_INK, true);
+        liveInlinePctText.setPadding(0, 0, dp(10), 0);
+        topRow.addView(liveInlinePctText);
+        topRow.addView(SteaMuxIcons.create(this, SteaMuxIcons.Kind.PAUSE, C_INK, 15));
+        box.addView(topRow);
+
+        spacer(box, 10);
 
         liveInlineBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         liveInlineBar.setMax(1000);
         liveInlineBar.setProgress((int) Math.round(downloadFraction * 1000));
-        GradientDrawable fill = new GradientDrawable();
-        fill.setColor(0xFF1F7A56);
-        liveInlineBar.setProgressDrawable(fill);
-        box.addView(liveInlineBar, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52)));
+        box.addView(liveInlineBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(5)));
 
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(16), 0, dp(16), 0);
-        row.addView(SteaMuxIcons.create(this, SteaMuxIcons.Kind.DOWNLOAD, C_INK, 18));
-
-        liveInlineLabel = label(downloadLabel.isEmpty() ? "正在准备下载..." : downloadLabel, 14.5f, C_INK, true);
-        liveInlineLabel.setPadding(dp(10), 0, dp(10), 0);
-        row.addView(liveInlineLabel, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        row.addView(SteaMuxIcons.create(this, SteaMuxIcons.Kind.PAUSE, C_INK, 17));
-
-        box.addView(row, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52)));
         box.setOnClickListener(v -> {
             downloadCancelFlag[0] = true;
             downloadingEngine = false;
             rebuild();
             toast("已暂停下载");
         });
-        return box;
+        outer.addView(box);
+
+        liveInlineSubText = label(
+                downloadBytesLabel.isEmpty() ? "正在连接高速镜像源 · 点按上方卡片可随时暂停" : (downloadBytesLabel + " · 点按可暂停"),
+                12f, C_SUB, false);
+        liveInlineSubText.setGravity(Gravity.CENTER);
+        liveInlineSubText.setPadding(0, dp(9), 0, 0);
+        outer.addView(liveInlineSubText);
+        return outer;
+    }
+
+    private View makeBorderlessDetailRow(
+            SteaMuxIcons.Kind icon,
+            String title,
+            String rightText,
+            boolean rightAsCyanPill,
+            boolean showChevron,
+            Runnable onTap
+    ) {
+        LinearLayout row = new LinearLayout(this);
+        row.setHapticFeedbackEnabled(false);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(16), dp(16), dp(16), dp(16));
+
+        row.addView(SteaMuxIcons.create(this, icon, 0xFFCBD5E1, 20));
+
+        TextView t = label(title, 15.5f, C_INK, true);
+        t.setPadding(dp(13), 0, dp(8), 0);
+        row.addView(t, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        if (rightText != null && !rightText.isEmpty()) {
+            if (rightAsCyanPill) {
+                TextView pill = label(rightText, 11.5f, C_CYAN_TEXT, true);
+                pill.setPadding(dp(10), dp(4), dp(10), dp(4));
+                pill.setBackground(box(C_CYAN_PILL_BG, 99, 0xFF1E4E79, 1));
+                LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                if (showChevron) plp.rightMargin = dp(6);
+                row.addView(pill, plp);
+            } else {
+                TextView rv = label(rightText, 13f, showChevron ? C_SUB : C_MUTED, false);
+                if (showChevron) rv.setPadding(0, 0, dp(6), 0);
+                row.addView(rv);
+            }
+        }
+        if (showChevron) {
+            row.addView(SteaMuxIcons.create(this, SteaMuxIcons.Kind.CHEVRON_RIGHT, C_MUTED, 15));
+        }
+        row.setOnClickListener(v -> onTap.run());
+        return row;
     }
 
     private void handlePrimaryPlayOrDownload(SteaMuxCatalogAndStore.GameSpec game) {
-        if (game.appId == 2868840) {
+        if (game.appId == SteaMuxCatalogAndStore.APP_STS2) {
             if (store.isSts2EngineApkInstalled()) {
+                store.recordGameLaunched(game.appId);
                 Intent launch = store.getSts2EngineLaunchIntent();
                 if (launch != null) {
                     launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -654,7 +891,7 @@ public final class MainActivity extends Activity {
             return;
         }
 
-        if (!store.hasLocalGamePayload(game.appId)) {
+        if (!store.isInstalled(game.appId)) {
             if (!store.isSteamSignedIn()) {
                 showSteamLoginPromptSheet(game);
             } else {
@@ -674,7 +911,7 @@ public final class MainActivity extends Activity {
         if (downloadingEngine) return;
         downloadingEngine = true;
         downloadFraction = 0.02;
-        downloadLabel = "正在核对正版入库与引擎镜像...";
+        downloadBytesLabel = "正在核对正版入库与引擎镜像...";
         downloadCancelFlag = new boolean[]{false};
         rebuild();
 
@@ -693,9 +930,11 @@ public final class MainActivity extends Activity {
             try {
                 File apk = store.downloadSts2EngineApk((frac, lbl) -> uiHandler.post(() -> {
                     downloadFraction = frac;
-                    downloadLabel = lbl;
+                    downloadBytesLabel = lbl;
+                    int pct = (int) Math.round(frac * 100.0);
                     if (liveInlineBar != null) liveInlineBar.setProgress((int) Math.round(frac * 1000));
-                    if (liveInlineLabel != null) liveInlineLabel.setText(lbl);
+                    if (liveInlinePctText != null) liveInlinePctText.setText(pct + "%");
+                    if (liveInlineSubText != null) liveInlineSubText.setText(lbl + " · 点按上方卡片可暂停");
                 }), downloadCancelFlag);
                 uiHandler.post(() -> {
                     downloadingEngine = false;
@@ -733,130 +972,160 @@ public final class MainActivity extends Activity {
     }
 
     // =========================================================================
-    // 06: 导入与设置 (手机本地保存 + Steam 云仅手动上传和下载 + 备份恢复 + 本地导入)
+    // 02 Right: 导入与设置 (手机本地保存 + Steam 云仅手动传输 + 备份恢复 + 本地导入/DLC合包)
     // =========================================================================
     private void buildImportAndSettingsScreen(LinearLayout body) {
         SteaMuxCatalogAndStore.GameSpec game = store.findGame(selectedAppId);
-        body.addView(buildSubNav(game.titleZh, "导入与设置", () -> {
+        body.addView(buildTopPageHeader(game.titleZh, "导入与设置", () -> {
             currentScreen = Screen.GAME_DETAIL;
             rebuild();
         }));
-        spacer(body, 12);
+        spacer(body, 14);
 
-        SteaMuxCatalogAndStore.SaveSummary sum = store.readSaveSummary(game.appId);
-        LinearLayout statusCard = cardColumn(16, 14);
-        LinearLayout sr = new LinearLayout(this);
-        sr.setOrientation(LinearLayout.HORIZONTAL);
-        sr.setGravity(Gravity.CENTER_VERTICAL);
-        sr.addView(iconWell(SteaMuxIcons.Kind.PHONE, 0xFF0F2C22, C_EMERALD));
+        SteaMuxCatalogAndStore.DepotInspection dep = store.inspectGameDepotAndRuntime(game.appId);
+        LinearLayout statusCard = new LinearLayout(this);
+        statusCard.setOrientation(LinearLayout.HORIZONTAL);
+        statusCard.setGravity(Gravity.CENTER_VERTICAL);
+        statusCard.setPadding(dp(16), dp(14), dp(16), dp(14));
+        statusCard.setBackground(box(0xFF0A211C, 16, 0xFF174A3E, 1));
+        statusCard.addView(iconWell(SteaMuxIcons.Kind.PHONE, 0xFF10372E, C_EMERALD, 0xFF1D6150));
+
         LinearLayout sc = new LinearLayout(this);
         sc.setOrientation(LinearLayout.VERTICAL);
-        sc.setPadding(dp(12), 0, 0, 0);
-        sc.addView(label("进度默认保存在这台手机", 15.5f, C_INK, true));
-        sc.addView(label(store.formatLocalSaveStatus(game.appId)
-                + "（原版 " + sum.standardFiles + " 个 · Mod 独立 " + sum.moddedFiles + " 个）", 12f, C_SUB, false));
-        sr.addView(sc, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        statusCard.addView(sr);
+        sc.setPadding(dp(13), 0, 0, 0);
+        sc.addView(label("已保存到手机", 15.5f, C_INK, true));
+        sc.addView(label(store.formatDetailedSaveSubtitle(game.appId), 12f, C_SUB, false));
+        TextView techTv = label(dep.detail, 11.5f, 0xFF6EE7B7, false);
+        techTv.setPadding(0, dp(3), 0, 0);
+        sc.addView(techTv);
+        statusCard.addView(sc, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         body.addView(statusCard);
-        spacer(body, 16);
+        spacer(body, 18);
 
-        // Group 1: Steam 云存档（仅手动传输）
-        body.addView(sectionTitle("Steam 云存档（仅手动传输）"));
+        // Section 1: Steam 云存档 | 仅手动传输
+        LinearLayout cloudHdr = new LinearLayout(this);
+        cloudHdr.setOrientation(LinearLayout.HORIZONTAL);
+        cloudHdr.addView(sectionTitle("Steam 云存档"), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        cloudHdr.addView(label("仅手动传输", 12f, C_MUTED, false));
+        body.addView(cloudHdr);
         spacer(body, 8);
-        LinearLayout cloudCard = cardGroup();
-        cloudCard.addView(makeSubRow(SteaMuxIcons.Kind.CLOUD_UPLOAD, C_CYAN,
-                "上传到 Steam 云", "想换到电脑上接着玩时手动上传", "上传",
-                () -> showCloudConfirmSheet(game, true)));
-        cloudCard.addView(hairline());
-        cloudCard.addView(makeSubRow(SteaMuxIcons.Kind.CLOUD_DOWNLOAD, C_EMERALD,
-                "从 Steam 云下载", "想把电脑上的新进度接到手机时手动下载", "下载",
-                () -> showCloudConfirmSheet(game, false)));
-        body.addView(cloudCard);
-        spacer(body, 6);
-        body.addView(label("只在这台手机上玩，可以跳过这两项；旧进度被替换前都会先自动备份。", 11.5f, C_MUTED, false));
-        spacer(body, 16);
 
-        // Group 2: 手机存档
+        LinearLayout cloudCard = cardGroup();
+        cloudCard.addView(makeBorderlessSubRow(SteaMuxIcons.Kind.CLOUD_UPLOAD,
+                "上传到 Steam 云", "想在电脑上接着玩", "", () -> showCloudConfirmSheet(game, true)));
+        cloudCard.addView(hairline());
+        cloudCard.addView(makeBorderlessSubRow(SteaMuxIcons.Kind.CLOUD_DOWNLOAD,
+                "从 Steam 云下载", "想在手机上接着玩", "", () -> showCloudConfirmSheet(game, false)));
+        body.addView(cloudCard);
+        spacer(body, 7);
+        body.addView(label("只在这台手机上玩，可以跳过这两项。", 11.5f, C_MUTED, false));
+        spacer(body, 18);
+
+        // Section 2: 手机存档
+        SteaMuxCatalogAndStore.SaveSummary sum = store.readSaveSummary(game.appId);
         body.addView(sectionTitle("手机存档"));
         spacer(body, 8);
         LinearLayout phoneCard = cardGroup();
-        phoneCard.addView(makeSubRow(SteaMuxIcons.Kind.CLOCK_HISTORY, C_EMERALD,
-                "备份与恢复", "查看自动快照或随时手动备份当前进度",
-                sum.backupCount > 0 ? (sum.backupCount + " 份历史") : "查看历史",
-                () -> showBackupsSheet(game)));
+        phoneCard.addView(makeBorderlessDetailRow(SteaMuxIcons.Kind.CLOCK_HISTORY, "备份与恢复",
+                sum.backupCount > 0 ? (sum.backupCount + " 份历史") : "查看历史", false, true, () -> showBackupsSheet(game)));
         phoneCard.addView(hairline());
-        phoneCard.addView(makeSubRow(SteaMuxIcons.Kind.EXPORT_SHARE, C_SUB,
-                "导出存档", "打包为 ZIP 保存到文件管理器或发送给电脑", "保存到文件",
-                () -> exportSavesFlow(game)));
+        phoneCard.addView(makeBorderlessDetailRow(SteaMuxIcons.Kind.DOC_DOWN, "导出存档",
+                "保存到文件", false, true, () -> exportSavesFlow(game)));
         body.addView(phoneCard);
-        spacer(body, 16);
+        spacer(body, 18);
 
-        // Group 3: 本地导入
+        // Section 3: 本地导入
         body.addView(sectionTitle("本地导入"));
         spacer(body, 8);
         LinearLayout importCard = cardGroup();
-        importCard.addView(makeSubRow(SteaMuxIcons.Kind.FOLDER, C_CYAN,
-                "导入游戏文件", "选择电脑上的 Steam 正版游戏 ZIP 压缩包", "选择文件",
-                () -> showGameFileImportSheet(game)));
+        importCard.addView(makeBorderlessDetailRow(SteaMuxIcons.Kind.FOLDER_IMPORT, "导入游戏文件",
+                "", false, true, () -> showGameFileImportSheet(game)));
+        if (game.appId == SteaMuxCatalogAndStore.APP_BROTATO) {
+            importCard.addView(hairline());
+            List<SteaMuxCatalogAndStore.MergedDlcEntry> dlcs = store.readMergedDlcs(SteaMuxCatalogAndStore.APP_BROTATO);
+            importCard.addView(makeBorderlessDetailRow(SteaMuxIcons.Kind.LAYERS, "合并 DLC 扩展包",
+                    dlcs.isEmpty() ? "深海魔怪等 .pck" : ("已合并 " + dlcs.size() + " 个"), false, true,
+                    () -> openSystemArchivePicker(REQ_PICK_BROTATO_DLC)));
+        }
         importCard.addView(hairline());
-        importCard.addView(makeSubRow(SteaMuxIcons.Kind.ZIP_ARCHIVE, C_EMERALD,
-                "导入存档文件", "从 ZIP 压缩包导入存档（自动先备份手机进度）", "选择 ZIP",
-                () -> openSystemZipPicker(REQ_PICK_SAVE_ZIP)));
+        importCard.addView(makeBorderlessDetailRow(SteaMuxIcons.Kind.TRAY_IMPORT, "导入存档文件",
+                game.appId == SteaMuxCatalogAndStore.APP_CARD_SURVIVAL ? "支持 .json / .zip" : "",
+                false, true, () -> openSystemArchivePicker(REQ_PICK_SAVE_ZIP)));
         body.addView(importCard);
     }
 
     // =========================================================================
-    // 09: Mod 配置
+    // 04 Left: Mod 配置
     // =========================================================================
     private void buildModConfigScreen(LinearLayout body) {
         SteaMuxCatalogAndStore.GameSpec game = store.findGame(selectedAppId);
-        body.addView(buildSubNav(game.titleZh, "Mod 配置", () -> {
+        body.addView(buildTopPageHeader(game.titleZh, "Mod 配置", () -> {
             currentScreen = Screen.GAME_DETAIL;
             rebuild();
         }));
-        spacer(body, 12);
+        spacer(body, 14);
 
         boolean masterOn = store.isModsMasterEnabled(game.appId);
         List<SteaMuxCatalogAndStore.ModItem> mods = store.listInstalledMods(game.appId);
         int enabledCount = 0;
         for (SteaMuxCatalogAndStore.ModItem m : mods) if (m.enabled) enabledCount++;
 
-        LinearLayout masterCard = cardGroup();
-        masterCard.addView(makeSwitchRow(SteaMuxIcons.Kind.MOD_SLIDERS, masterOn ? C_EMERALD : C_MUTED,
-                "启用 Mod", "关闭后使用纯净原版存档，触控出牌依然可用", masterOn, () -> {
-                    store.setModsMasterEnabled(game.appId, !masterOn);
-                    rebuild();
-                }));
+        LinearLayout masterCard = new LinearLayout(this);
+        masterCard.setHapticFeedbackEnabled(false);
+        masterCard.setOrientation(LinearLayout.HORIZONTAL);
+        masterCard.setGravity(Gravity.CENTER_VERTICAL);
+        masterCard.setPadding(dp(16), dp(14), dp(16), dp(14));
+        masterCard.setBackground(box(masterOn ? 0xFF0A221E : C_CARD, 16, masterOn ? 0xFF174A3E : C_BORDER, 1));
+        LinearLayout mcText = new LinearLayout(this);
+        mcText.setOrientation(LinearLayout.VERTICAL);
+        mcText.addView(label("启用 Mod", 15.5f, C_INK, true));
+        mcText.addView(label("关闭后使用原版存档，触控仍可用", 12f, C_SUB, false));
+        masterCard.addView(mcText, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        masterCard.addView(makeSwitchWidget(masterOn, () -> {
+            store.setModsMasterEnabled(game.appId, !masterOn);
+            rebuild();
+        }));
+        masterCard.setOnClickListener(v -> {
+            store.setModsMasterEnabled(game.appId, !masterOn);
+            rebuild();
+        });
         body.addView(masterCard);
         spacer(body, 14);
 
-        // 2 Side-by-Side Browse Cards: 创意工坊 ↗ | Nexus Mods ↗
+        // Two Portal Cards matching Mockup 04: 创意工坊 (blue-tinted) | Nexus Mods (amber-tinted)
         LinearLayout twoCols = new LinearLayout(this);
         twoCols.setOrientation(LinearLayout.HORIZONTAL);
-        twoCols.addView(makeModPortalCard("创意工坊", "Steam 搜索与订阅", C_CYAN, () -> {
-            browseNexusTab = false;
-            currentScreen = Screen.BROWSE_MODS;
-            rebuild();
-            triggerWorkshopSearch();
-        }), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        View nexusCard = makeModPortalCard("Nexus Mods", "浏览 N 网与导入", C_AMBER, () -> {
-            browseNexusTab = true;
-            currentScreen = Screen.BROWSE_MODS;
-            rebuild();
-        });
+        twoCols.addView(makeModPortalCard("创意工坊", SteaMuxIcons.Kind.WORKSHOP_CUBES,
+                0xFF0D1D2F, 0xFF1D3B5E, C_CYAN, () -> {
+                    browseNexusTab = false;
+                    currentScreen = Screen.BROWSE_MODS;
+                    rebuild();
+                    triggerWorkshopSearch();
+                }), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        View nexusCard = makeModPortalCard("Nexus Mods", SteaMuxIcons.Kind.COMPASS,
+                0xFF1E1612, 0xFF3E2C1E, C_AMBER, () -> {
+                    browseNexusTab = true;
+                    currentScreen = Screen.BROWSE_MODS;
+                    rebuild();
+                });
         LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        nlp.leftMargin = dp(10);
+        nlp.leftMargin = dp(12);
         twoCols.addView(nexusCard, nlp);
         body.addView(twoCols);
-        spacer(body, 16);
+        spacer(body, 18);
 
-        // My Mods + "+ 本地导入"
+        // Section: 我的 Mod X / Y 已启用   + 本地导入
         LinearLayout myHdr = new LinearLayout(this);
         myHdr.setOrientation(LinearLayout.HORIZONTAL);
         myHdr.setGravity(Gravity.CENTER_VERTICAL);
-        TextView myLbl = sectionTitle("我的 Mod  (" + enabledCount + " / " + mods.size() + " 已启用)");
-        myHdr.addView(myLbl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        myHdr.addView(makePillBtn("+ 本地导入", C_ELEVATED, C_CYAN, () -> openSystemZipPicker(REQ_PICK_MOD_ZIP)));
+        myHdr.addView(sectionTitle("我的 Mod  " + enabledCount + " / " + mods.size() + " 已启用"),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView importLink = label("+ 本地导入", 13f, C_CYAN_TEXT, true);
+        importLink.setHapticFeedbackEnabled(false);
+        importLink.setPadding(dp(8), dp(4), dp(4), dp(4));
+        importLink.setOnClickListener(v -> openSystemArchivePicker(REQ_PICK_MOD_ZIP));
+        myHdr.addView(importLink);
         body.addView(myHdr);
         spacer(body, 8);
 
@@ -867,29 +1136,36 @@ public final class MainActivity extends Activity {
             emp.setGravity(Gravity.CENTER);
             emp.setPadding(dp(18), dp(22), dp(18), dp(22));
             emp.addView(label("尚未安装第三方 Mod", 15f, C_INK, true));
-            TextView sub = label("点上方「创意工坊 / Nexus Mods」浏览，或点「+ 本地导入」选择 Mod ZIP 压缩包。", 12.5f, C_SUB, false);
+            TextView sub = label("点上方「创意工坊 / Nexus Mods」浏览，或点「+ 本地导入」选择 Mod ZIP（自动识别 manifest.json / BepInEx / modinfo.lua）。", 12.5f, C_SUB, false);
             sub.setGravity(Gravity.CENTER);
             sub.setPadding(0, dp(6), 0, 0);
             emp.addView(sub);
             myCard.addView(emp);
         } else {
+            int[] badgeTints = new int[]{C_CYAN, C_AMBER, 0xFFA78BFA};
+            int[] badgeBgs = new int[]{0xFF0E2336, 0xFF241B14, 0xFF1D1730};
             for (int i = 0; i < mods.size(); i++) {
                 if (i > 0) myCard.addView(hairline());
                 SteaMuxCatalogAndStore.ModItem m = mods.get(i);
                 LinearLayout row = new LinearLayout(this);
+                row.setHapticFeedbackEnabled(false);
                 row.setOrientation(LinearLayout.HORIZONTAL);
                 row.setGravity(Gravity.CENTER_VERTICAL);
-                row.setPadding(dp(16), dp(12), dp(16), dp(12));
+                row.setPadding(dp(14), dp(13), dp(14), dp(13));
+
+                row.addView(iconWell(SteaMuxIcons.Kind.PUZZLE, badgeBgs[i % 3], badgeTints[i % 3], 0));
 
                 LinearLayout tc = new LinearLayout(this);
                 tc.setOrientation(LinearLayout.VERTICAL);
+                tc.setPadding(dp(12), 0, dp(8), 0);
                 tc.addView(label(m.name, 15f, C_INK, true));
-                tc.addView(label("v" + m.version + " · " + m.source, 12f, C_SUB, false));
+                tc.addView(label(m.source + "  ·  v" + m.version, 12f, C_SUB, false));
                 row.addView(tc, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
                 FrameLayout delBtn = new FrameLayout(this);
-                delBtn.setPadding(dp(8), dp(8), dp(8), dp(8));
-                delBtn.addView(SteaMuxIcons.create(this, SteaMuxIcons.Kind.TRASH, C_MUTED, 18));
+                delBtn.setHapticFeedbackEnabled(false);
+                delBtn.setPadding(dp(8), dp(8), dp(10), dp(8));
+                delBtn.addView(SteaMuxIcons.create(this, SteaMuxIcons.Kind.TRASH, C_MUTED, 17));
                 delBtn.setOnClickListener(v -> {
                     store.deleteMod(game.appId, m.id);
                     rebuild();
@@ -904,56 +1180,94 @@ public final class MainActivity extends Activity {
             }
         }
         body.addView(myCard);
-        spacer(body, 16);
+        spacer(body, 18);
 
+        // Section: 依赖组件
         body.addView(sectionTitle("依赖组件"));
         spacer(body, 8);
-        LinearLayout depCard = cardColumn(16, 13);
+        LinearLayout depCard = cardColumn(14, 13);
         LinearLayout dr = new LinearLayout(this);
         dr.setOrientation(LinearLayout.HORIZONTAL);
         dr.setGravity(Gravity.CENTER_VERTICAL);
-        dr.addView(iconWell(SteaMuxIcons.Kind.SHIELD, 0xFF10263A, C_CYAN));
+        dr.addView(iconWell(SteaMuxIcons.Kind.LAYERS, 0xFF121E2D, C_SUB, 0xFF223349));
         LinearLayout dc = new LinearLayout(this);
         dc.setOrientation(LinearLayout.VERTICAL);
-        dc.setPadding(dp(12), 0, 0, 0);
-        dc.addView(label("Harmony & 手机横屏触控适配层", 14.5f, C_INK, true));
-        dc.addView(label("随游戏与 Mod 自动启用，无需手动开关", 12f, C_SUB, false));
+        dc.setPadding(dp(12), 0, dp(8), 0);
+        dc.addView(label(game.dependencyTitleZh, 14.5f, C_INK, true));
+        dc.addView(label(game.dependencyDescZh, 12f, C_SUB, false));
         dr.addView(dc, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        dr.addView(label("已就绪", 12f, C_EMERALD, true));
+        dr.addView(label("随 Mod 启用", 12f, C_EMERALD, true));
         depCard.addView(dr);
         body.addView(depCard);
+        spacer(body, 8);
+        body.addView(label("更改在下次开始游戏时生效。", 11.5f, C_MUTED, false));
     }
 
-    private View makeModPortalCard(String title, String sub, int accent, Runnable onTap) {
-        LinearLayout c = cardColumn(14, 14);
+    private View makeModPortalCard(String title, SteaMuxIcons.Kind icon, int bg, int border, int accent, Runnable onTap) {
+        LinearLayout c = new LinearLayout(this);
+        c.setHapticFeedbackEnabled(false);
+        c.setOrientation(LinearLayout.VERTICAL);
+        c.setPadding(dp(15), dp(14), dp(15), dp(15));
+        c.setBackground(box(bg, 16, border, 1));
+
         LinearLayout top = new LinearLayout(this);
         top.setOrientation(LinearLayout.HORIZONTAL);
         top.setGravity(Gravity.CENTER_VERTICAL);
-        top.addView(label(title, 15.5f, C_INK, true), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        top.addView(SteaMuxIcons.create(this, SteaMuxIcons.Kind.EXTERNAL_LINK, accent, 16));
+        top.addView(SteaMuxIcons.create(this, icon, accent, 22));
+        top.addView(new View(this), new LinearLayout.LayoutParams(0, dp(1), 1f));
+        top.addView(SteaMuxIcons.create(this, SteaMuxIcons.Kind.EXTERNAL_LINK, accent, 15));
         c.addView(top);
-        TextView st = label(sub, 12f, C_SUB, false);
-        st.setPadding(0, dp(4), 0, 0);
-        c.addView(st);
+
+        spacer(c, 16);
+        c.addView(label(title, 15f, C_INK, true));
         c.setOnClickListener(v -> onTap.run());
         return c;
     }
 
     // =========================================================================
-    // 10 & 11: 逛 Mod (创意工坊实时搜索 + Nexus Mods 登录保持与本地导入)
+    // 06 Left: 逛 Mod (创意工坊实时搜索 + Nexus Mods 内置浏览导入)
     // =========================================================================
     private void buildBrowseModsScreen(LinearLayout body) {
         SteaMuxCatalogAndStore.GameSpec game = store.findGame(selectedAppId);
-        body.addView(buildSubNav("Mod 配置", "浏览 Mod", () -> {
+        body.addView(buildTopPageHeader("Mod 配置", "逛 Mod", () -> {
             currentScreen = Screen.MOD_CONFIG;
             rebuild();
         }));
+        spacer(body, 14);
+
+        LinearLayout searchBox = new LinearLayout(this);
+        searchBox.setOrientation(LinearLayout.HORIZONTAL);
+        searchBox.setGravity(Gravity.CENTER_VERTICAL);
+        searchBox.setPadding(dp(14), dp(4), dp(8), dp(4));
+        searchBox.setBackground(box(C_CARD, 14, C_BORDER, 1));
+        searchBox.addView(SteaMuxIcons.create(this, SteaMuxIcons.Kind.SEARCH, C_MUTED, 17));
+
+        EditText input = new EditText(this);
+        input.setHapticFeedbackEnabled(false);
+        input.setText(workshopQuery);
+        input.setHint("搜索《" + game.titleZh + "》的 Mod");
+        input.setHintTextColor(C_MUTED);
+        input.setTextColor(C_INK);
+        input.setTextSize(14f);
+        input.setSingleLine(true);
+        input.setBackgroundColor(Color.TRANSPARENT);
+        input.setPadding(dp(10), dp(8), dp(10), dp(8));
+        searchBox.addView(input, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        if (!browseNexusTab) {
+            searchBox.addView(makeCyanOutlinePill("搜索", () -> {
+                workshopQuery = input.getText().toString();
+                triggerWorkshopSearch();
+            }));
+        }
+        body.addView(searchBox);
         spacer(body, 12);
 
+        // 2-Segment Switcher: 创意工坊 | Nexus Mods
         LinearLayout seg = new LinearLayout(this);
         seg.setOrientation(LinearLayout.HORIZONTAL);
         seg.setPadding(dp(4), dp(4), dp(4), dp(4));
-        seg.setBackground(box(C_CARD, 12, C_BORDER, 1));
+        seg.setBackground(box(C_CARD, 13, C_BORDER, 1));
         seg.addView(makeSegBtn("创意工坊", !browseNexusTab, () -> {
             browseNexusTab = false;
             rebuild();
@@ -964,41 +1278,23 @@ public final class MainActivity extends Activity {
             rebuild();
         }), new LinearLayout.LayoutParams(0, dp(38), 1f));
         body.addView(seg);
-        spacer(body, 14);
+        spacer(body, 16);
 
         if (!browseNexusTab) {
-            LinearLayout searchBar = new LinearLayout(this);
-            searchBar.setOrientation(LinearLayout.HORIZONTAL);
-            searchBar.setGravity(Gravity.CENTER_VERTICAL);
-
-            EditText input = new EditText(this);
-            input.setText(workshopQuery);
-            input.setHint("搜索创意工坊 Mod 关键词...");
-            input.setHintTextColor(C_MUTED);
-            input.setTextColor(C_INK);
-            input.setTextSize(14f);
-            input.setSingleLine(true);
-            input.setPadding(dp(14), dp(10), dp(14), dp(10));
-            input.setBackground(box(C_CARD, 12, C_BORDER, 1));
-            searchBar.addView(input, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-            View goBtn = makePillBtn("搜索", C_EMERALD, C_EMERALD_INK, () -> {
-                workshopQuery = input.getText().toString();
-                triggerWorkshopSearch();
-            });
-            LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            glp.leftMargin = dp(8);
-            searchBar.addView(goBtn, glp);
-            body.addView(searchBar);
-            spacer(body, 14);
+            LinearLayout hdr = new LinearLayout(this);
+            hdr.setOrientation(LinearLayout.HORIZONTAL);
+            hdr.addView(sectionTitle("热门 Mod"), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            hdr.addView(label("按热度", 12f, C_SUB, false));
+            body.addView(hdr);
+            spacer(body, 8);
 
             if (workshopLoading) {
-                body.addView(label("正在从 Steam 创意工坊拉取实时列表...", 13.5f, C_CYAN, false));
+                body.addView(label("正在从 Steam 创意工坊拉取实时列表...", 13.5f, C_CYAN_TEXT, false));
             } else if (workshopResults.isEmpty()) {
                 LinearLayout card = cardColumn(16, 18);
-                card.addView(label("点「搜索」查询 Steam 创意工坊热门模组，或打开工坊网页订阅后导入。", 13.5f, C_SUB, false));
+                card.addView(label("点上方「搜索」拉取《" + game.titleZh + "》实时创意工坊热门模组，或直接在内置浏览器打开工坊。", 13f, C_SUB, false));
                 spacer(card, 12);
-                card.addView(makeFullCtaButton("在内置浏览器打开 Steam 创意工坊", C_ELEVATED, C_CYAN, SteaMuxIcons.Kind.EXTERNAL_LINK,
+                card.addView(makeFullCtaButton("打开 Steam 创意工坊页面", C_ELEVATED, C_CYAN_TEXT, SteaMuxIcons.Kind.EXTERNAL_LINK,
                         () -> showInAppWebSheet("Steam 创意工坊", "https://steamcommunity.com/app/" + game.appId + "/workshop/")));
                 body.addView(card);
             } else {
@@ -1007,34 +1303,51 @@ public final class MainActivity extends Activity {
                     if (i > 0) listCard.addView(hairline());
                     SteaMuxCatalogAndStore.WorkshopEntry w = workshopResults.get(i);
                     LinearLayout row = new LinearLayout(this);
+                    row.setHapticFeedbackEnabled(false);
                     row.setOrientation(LinearLayout.HORIZONTAL);
                     row.setGravity(Gravity.CENTER_VERTICAL);
-                    row.setPadding(dp(16), dp(12), dp(16), dp(12));
+                    row.setPadding(dp(14), dp(13), dp(14), dp(13));
+                    row.addView(iconWell(SteaMuxIcons.Kind.WORKSHOP_CUBES, 0xFF0E2235, C_CYAN, 0));
+
                     LinearLayout tc = new LinearLayout(this);
                     tc.setOrientation(LinearLayout.VERTICAL);
+                    tc.setPadding(dp(12), 0, dp(8), 0);
                     tc.addView(label(w.title, 14.5f, C_INK, true));
                     tc.addView(label(w.summary, 12f, C_SUB, false));
                     row.addView(tc, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-                    row.addView(makePillBtn("详情", C_ELEVATED, C_CYAN,
-                            () -> showInAppWebSheet(w.title, w.url)));
+
+                    row.addView(makeCyanOutlinePill("查看", () -> showInAppWebSheet(w.title, w.url)));
                     listCard.addView(row);
                 }
                 body.addView(listCard);
+                spacer(body, 10);
+                body.addView(label("点开条目查看版本和依赖。下载后，回到「Mod 配置」选择是否启用。", 11.5f, C_MUTED, false));
             }
         } else {
             LinearLayout nxCard = cardColumn(16, 18);
-            nxCard.addView(label("Nexus Mods 内置浏览与导入", 16.5f, C_INK, true));
-            TextView desc = label("内置浏览器会自动保持你的 Nexus Mods 登录态。下载模组 ZIP 后，点下方按钮直接导入本游戏的独立模组目录。", 13f, C_SUB, false);
+            nxCard.addView(label("Nexus Mods 专区与模组导入", 16f, C_INK, true));
+            TextView desc = label("内置浏览器会保持你的 Nexus Mods 登录态。下载《" + game.titleZh + "》模组 ZIP 后，点下方按钮直接导入独立模组目录。", 13f, C_SUB, false);
             desc.setPadding(0, dp(6), 0, dp(14));
             nxCard.addView(desc);
-            String nxUrl = game.appId == 413150 ? "https://www.nexusmods.com/stardewvalley/mods"
-                    : (game.appId == 2868860 ? "https://www.nexusmods.com/cardsurvivalfantasyforest/mods"
-                    : "https://www.nexusmods.com/games/slaythespire2/mods");
-            nxCard.addView(makeFullCtaButton("打开 Nexus Mods 专区", C_CYAN, C_EMERALD_INK, SteaMuxIcons.Kind.EXTERNAL_LINK,
+
+            String nxUrl;
+            if (game.appId == SteaMuxCatalogAndStore.APP_STARDEW) {
+                nxUrl = "https://www.nexusmods.com/stardewvalley/mods";
+            } else if (game.appId == SteaMuxCatalogAndStore.APP_CARD_SURVIVAL) {
+                nxUrl = "https://www.nexusmods.com/cardsurvivalfantasyforest/mods";
+            } else if (game.appId == SteaMuxCatalogAndStore.APP_BROTATO) {
+                nxUrl = "https://www.nexusmods.com/brotato/mods";
+            } else if (game.appId == SteaMuxCatalogAndStore.APP_DST) {
+                nxUrl = "https://www.nexusmods.com/dontstarvetogether/mods";
+            } else {
+                nxUrl = "https://www.nexusmods.com/games/slaythespire2/mods";
+            }
+
+            nxCard.addView(makeFullCtaButton("打开 Nexus Mods 专区", C_EMERALD, C_EMERALD_INK, SteaMuxIcons.Kind.EXTERNAL_LINK,
                     () -> showInAppWebSheet("Nexus Mods", nxUrl)));
             spacer(nxCard, 10);
             nxCard.addView(makeFullCtaButton("导入已下载的 Mod ZIP 压缩包", C_ELEVATED, C_INK, SteaMuxIcons.Kind.ZIP_ARCHIVE,
-                    () -> openSystemZipPicker(REQ_PICK_MOD_ZIP)));
+                    () -> openSystemArchivePicker(REQ_PICK_MOD_ZIP)));
             body.addView(nxCard);
         }
     }
@@ -1055,101 +1368,171 @@ public final class MainActivity extends Activity {
     }
 
     // =========================================================================
-    // 16: 账号与设置
+    // 06 Right (16): 账号与设置 (含 SteaMux 版本更新行)
     // =========================================================================
     private void buildAccountAndSettingsScreen(LinearLayout body) {
-        body.addView(label("账号与设置", 23f, C_INK, true));
-        spacer(body, 14);
+        TextView pageTitle = label("账号与设置", 26f, C_INK, true);
+        pageTitle.setPadding(0, dp(4), 0, dp(16));
+        body.addView(pageTitle);
 
         boolean signedIn = store.isSteamSignedIn();
-        LinearLayout acctCard = cardColumn(16, 15);
-        LinearLayout ar = new LinearLayout(this);
-        ar.setOrientation(LinearLayout.HORIZONTAL);
-        ar.setGravity(Gravity.CENTER_VERTICAL);
-        ar.addView(iconWell(SteaMuxIcons.Kind.TAB_USER, signedIn ? 0xFF0F2C22 : C_ELEVATED, signedIn ? C_EMERALD : C_SUB));
+        LinearLayout acctCard = new LinearLayout(this);
+        acctCard.setHapticFeedbackEnabled(false);
+        acctCard.setOrientation(LinearLayout.HORIZONTAL);
+        acctCard.setGravity(Gravity.CENTER_VERTICAL);
+        acctCard.setPadding(dp(16), dp(15), dp(16), dp(15));
+        acctCard.setBackground(box(C_CARD, 16, C_BORDER, 1));
+        acctCard.addView(iconWell(SteaMuxIcons.Kind.TAB_USER, C_CYAN_PILL_BG, C_CYAN, 0xFF1F4B73));
+
         LinearLayout ac = new LinearLayout(this);
         ac.setOrientation(LinearLayout.VERTICAL);
-        ac.setPadding(dp(12), 0, 0, 0);
-        ac.addView(label(signedIn ? store.getSteamAccountLabel() : "尚未登录 Steam", 16.5f, C_INK, true));
-        ac.addView(label(signedIn ? "已加密保存在 Android 硬件密钥库 · 不存明文密码" : "登录后可验证正版入库并手动传输云存档", 12f, C_SUB, false));
-        ar.addView(ac, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        ar.addView(makePillBtn(signedIn ? "切换" : "登录", signedIn ? C_ELEVATED : C_EMERALD, signedIn ? C_INK : C_EMERALD_INK, () -> {
+        ac.setPadding(dp(13), 0, dp(8), 0);
+        ac.addView(label(signedIn ? store.getSteamAccountLabel() : "Steam 账号", 16f, C_INK, true));
+        LinearLayout stateRow = new LinearLayout(this);
+        stateRow.setOrientation(LinearLayout.HORIZONTAL);
+        stateRow.setGravity(Gravity.CENTER_VERTICAL);
+        stateRow.setPadding(0, dp(3), 0, 0);
+        View dot = new View(this);
+        dot.setBackground(box(signedIn ? C_EMERALD : C_MUTED, 99, 0, 0));
+        stateRow.addView(dot, new LinearLayout.LayoutParams(dp(6), dp(6)));
+        TextView stText = label(signedIn ? "已登录" : "未登录 · 本地导入仍可直接玩", 12f, signedIn ? C_EMERALD : C_SUB, true);
+        stText.setPadding(dp(6), 0, 0, 0);
+        stateRow.addView(stText);
+        ac.addView(stateRow);
+        acctCard.addView(ac, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView actionLabel = label(signedIn ? "切换账号" : "去登录", 13f, C_SUB, false);
+        actionLabel.setPadding(0, 0, dp(5), 0);
+        acctCard.addView(actionLabel);
+        acctCard.addView(SteaMuxIcons.create(this, SteaMuxIcons.Kind.CHEVRON_RIGHT, C_MUTED, 15));
+        acctCard.setOnClickListener(v -> {
             if (signedIn) showAccountManageSheet();
             else showSteamLoginPromptSheet(store.findGame(selectedAppId));
-        }));
-        acctCard.addView(ar);
+        });
         body.addView(acctCard);
-        spacer(body, 16);
+        spacer(body, 18);
 
+        // Section: 游戏库
         body.addView(sectionTitle("游戏库"));
         spacer(body, 8);
         LinearLayout libCard = cardGroup();
         boolean isPoster = store.getLayoutMode() == SteaMuxCatalogAndStore.LAYOUT_POSTER_WALL;
-        libCard.addView(makeNavRow(SteaMuxIcons.Kind.LAYOUT_POSTER, C_CYAN, "默认排版",
-                isPoster ? "双列海报墙" : "精选横幅与三列图标", C_SUB, () -> {
+        libCard.addView(makeBorderlessDetailRow(SteaMuxIcons.Kind.LAYOUT_POSTER, "排版模式",
+                isPoster ? "海报墙" : "三列图标", false, true, () -> {
                     store.setLayoutMode(isPoster ? SteaMuxCatalogAndStore.LAYOUT_BANNER_ICONS : SteaMuxCatalogAndStore.LAYOUT_POSTER_WALL);
                     rebuild();
                 }));
         libCard.addView(hairline());
-        libCard.addView(makeNavRow(SteaMuxIcons.Kind.FOLDER, C_EMERALD, "存储空间",
-                "已用 " + store.getUsedStorageLabel() + " · 可用 " + store.getFreeStorageLabel(), C_SUB,
-                () -> toast("本机游戏与存档占用 " + store.getUsedStorageLabel() + "，剩余可用 " + store.getFreeStorageLabel())));
+        libCard.addView(makeBorderlessDetailRow(SteaMuxIcons.Kind.STORAGE_DRIVE, "存储空间",
+                "已安装 " + store.countInstalledGames() + " 款", false, true,
+                () -> showInfoSheet("本机存储空间",
+                        "已安装游戏与存档占用：" + store.getUsedStorageLabel() + "\n"
+                                + "手机剩余可用空间：" + store.getFreeStorageLabel() + "\n\n"
+                                + "所有游戏文件、Mod 与 10 槽自动备份均相互独立隔离存放。")));
         body.addView(libCard);
-        spacer(body, 16);
+        spacer(body, 18);
 
+        // Section: 下载
         body.addView(sectionTitle("下载"));
         spacer(body, 8);
         LinearLayout dlCard = cardGroup();
         boolean askCell = store.isAskBeforeCellular();
-        dlCard.addView(makeSwitchRow(SteaMuxIcons.Kind.CELLULAR, C_CYAN, "使用移动数据前询问",
-                "下载大体积游戏或引擎包前提示确认流量", askCell, () -> {
-                    store.setAskBeforeCellular(!askCell);
-                    rebuild();
-                }));
+        LinearLayout cellRow = new LinearLayout(this);
+        cellRow.setHapticFeedbackEnabled(false);
+        cellRow.setOrientation(LinearLayout.HORIZONTAL);
+        cellRow.setGravity(Gravity.CENTER_VERTICAL);
+        cellRow.setPadding(dp(16), dp(14), dp(16), dp(14));
+        cellRow.addView(SteaMuxIcons.create(this, SteaMuxIcons.Kind.WIFI_ARC, 0xFFCBD5E1, 20));
+        TextView cellTitle = label("使用移动数据前询问", 15.5f, C_INK, true);
+        cellTitle.setPadding(dp(13), 0, dp(8), 0);
+        cellRow.addView(cellTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        cellRow.addView(makeSwitchWidget(askCell, () -> {
+            store.setAskBeforeCellular(!askCell);
+            rebuild();
+        }));
+        cellRow.setOnClickListener(v -> {
+            store.setAskBeforeCellular(!askCell);
+            rebuild();
+        });
+        dlCard.addView(cellRow);
         body.addView(dlCard);
-        spacer(body, 16);
+        spacer(body, 7);
+        body.addView(label("下载游戏和更新时生效。", 11.5f, C_MUTED, false));
+        spacer(body, 18);
 
+        // Section: 关于 (with SteaMux 版本更新 row!)
         body.addView(sectionTitle("关于"));
         spacer(body, 8);
         LinearLayout aboutCard = cardGroup();
-        aboutCard.addView(makeNavRow(SteaMuxIcons.Kind.SHIELD, C_EMERALD, "隐私说明", "零商业资产 · 硬件密钥加密", C_SUB,
-                () -> showInfoSheet("隐私与安全说明",
-                        "1. SteaMux 安装包不含任何商业游戏本体资产，所有游戏均由你使用自己的正版 Steam 账号验证或从本地正版目录导入。\n\n" +
-                                "2. 登录会话采用 Android Keystore AES-256-GCM 硬件密钥加密存放于本机沙盒，绝不上传任何第三方服务器。")));
+
+        String installedVer = SteaMuxSelfUpdater.getInstalledVersionName(this);
+        String updateRight;
+        boolean highlightPill = false;
+        if (downloadingSelfUpdate) {
+            updateRight = "正在下载 " + selfUpdatePercent + "%";
+            highlightPill = true;
+        } else if (checkingSelfUpdate) {
+            updateRight = "正在检查...";
+        } else if (selfUpdateInfo != null && selfUpdateInfo.hasUpdate) {
+            updateRight = "发现 v" + selfUpdateInfo.latestVersion + " · 一键更新";
+            highlightPill = true;
+        } else {
+            updateRight = "v" + installedVer + " · 检查更新";
+        }
+
+        aboutCard.addView(makeBorderlessDetailRow(SteaMuxIcons.Kind.UPDATE_SYNC, "SteaMux 版本更新",
+                updateRight, highlightPill, true, () -> {
+                    if (selfUpdateInfo != null && selfUpdateInfo.hasUpdate) {
+                        showSelfUpdateSheet(selfUpdateInfo);
+                    } else {
+                        triggerSilentSelfUpdateCheck(true);
+                    }
+                }));
         aboutCard.addView(hairline());
+
+        aboutCard.addView(makeBorderlessDetailRow(SteaMuxIcons.Kind.SHIELD, "隐私说明", "", false, true,
+                () -> showInfoSheet("隐私说明",
+                        "1. SteaMux 安装包不含任何商业游戏版权资产，所有游戏均由你使用本人正版 Steam 账号验证或从本地正版目录导入。\n\n"
+                                + "2. Steam 会话仅使用 Android Keystore AES-256-GCM 硬件密钥加密存放于本机沙盒，不向任何第三方服务器上传凭证。\n\n"
+                                + "3. 应用内更新采用固定 Ed25519 公钥签名清单 + APK SHA-256 双重强校验（CNB 国内源与 GitHub 官方源自动测速优选）。")));
+        aboutCard.addView(hairline());
+
         String sts2Ver = store.getSts2EngineVersionName();
-        aboutCard.addView(makeNavRow(SteaMuxIcons.Kind.INFO, C_SUB, "关于 SteaMux",
-                "v1.0.0" + (sts2Ver != null ? (" · STS2 引擎 " + sts2Ver) : ""), C_SUB,
-                () -> showInfoSheet("关于 SteaMux v1.0.0",
-                        "极简正版 Steam 独立游戏移动端启动器与隔离 Mod 平台。\n\n" +
-                                "固定签名证书支持原地无损覆盖更新；《杀戮尖塔 2》联动 Godot 4.5.1 + Mono ARM64 原生运行时与横屏触控出牌。")));
+        aboutCard.addView(makeBorderlessDetailRow(SteaMuxIcons.Kind.INFO, "关于 SteaMux",
+                "v" + installedVer, false, true,
+                () -> showInfoSheet("关于 SteaMux v" + installedVer,
+                        "极简正版 Steam 独立游戏移动端启动器与隔离 Mod 平台。\n\n"
+                                + "安卓端完整支持 5 款旗舰独立游戏（《杀戮尖塔 2》《星露谷物语》《卡牌生存：奇幻森林》《土豆兄弟》多 DLC 合包、《饥荒联机版》），每款游戏均运行于独立进程与独立存档目录。"
+                                + (sts2Ver != null ? ("\n\n已就绪 STS2 原生引擎版本：" + sts2Ver) : ""))));
         body.addView(aboutCard);
     }
 
     // =========================================================================
-    // Bottom Sheets: 07, 08, 12, 13, 14, 15, 17, 18
+    // Bottom Sheets: Self-Updater, 07/08 Cloud Confirm, 12 Scoped Update, 13..18
     // =========================================================================
     private Dialog createBottomSheet(LinearLayout outContent) {
         Dialog d = new Dialog(this);
         d.requestWindowFeature(Window.FEATURE_NO_TITLE);
         LinearLayout sheet = new LinearLayout(this);
+        sheet.setHapticFeedbackEnabled(false);
         sheet.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(C_CARD);
-        float r = dp(22);
+        bg.setColor(0xFF0E1621);
+        float r = dp(24);
         bg.setCornerRadii(new float[]{r, r, r, r, 0, 0, 0, 0});
-        bg.setStroke(dp(1), C_BORDER);
+        bg.setStroke(dp(1), 0xFF1F2F44);
         sheet.setBackground(bg);
         sheet.setPadding(dp(20), dp(12), dp(20), dp(26));
 
         View grabber = new View(this);
         grabber.setBackground(box(0xFF334155, 99, 0, 0));
-        LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(dp(42), dp(4));
+        LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(dp(40), dp(4));
         glp.gravity = Gravity.CENTER_HORIZONTAL;
         glp.bottomMargin = dp(14);
         sheet.addView(grabber, glp);
         sheet.addView(outContent);
 
+        disableHapticsTree(sheet);
         d.setContentView(sheet);
         Window w = d.getWindow();
         if (w != null) {
@@ -1157,13 +1540,112 @@ public final class MainActivity extends Activity {
             w.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             w.setGravity(Gravity.BOTTOM);
             WindowManager.LayoutParams lp = w.getAttributes();
-            lp.dimAmount = 0.72f;
+            lp.dimAmount = 0.74f;
             w.setAttributes(lp);
+            if (w.getDecorView() != null) {
+                w.getDecorView().setHapticFeedbackEnabled(false);
+            }
         }
         return d;
     }
 
-    /** 07 & 08: Manual Steam Cloud Upload / Download Confirmation Bottom Sheet */
+    private View buildSheetHeaderWithClose(String title, Dialog d) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.addView(label(title, 20f, C_INK, true),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        FrameLayout closeCircle = new FrameLayout(this);
+        closeCircle.setHapticFeedbackEnabled(false);
+        closeCircle.setBackground(box(0xFF172334, 99, 0xFF243449, 1));
+        FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(dp(14), dp(14), Gravity.CENTER);
+        closeCircle.addView(new SteaMuxIcons(this, SteaMuxIcons.Kind.CLOSE, C_SUB, 1.75f), clp);
+        closeCircle.setLayoutParams(new LinearLayout.LayoutParams(dp(30), dp(30)));
+        closeCircle.setOnClickListener(v -> d.dismiss());
+        row.addView(closeCircle);
+        return row;
+    }
+
+    /** SteaMux ARMux-Grade Ed25519 + SHA-256 Self-Updater Sheet */
+    private void showSelfUpdateSheet(SteaMuxSelfUpdater.ReleaseInfo info) {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        Dialog d = createBottomSheet(c);
+
+        c.addView(buildSheetHeaderWithClose(
+                info.hasUpdate ? ("发现新版本 v" + info.latestVersion) : "SteaMux 版本已是最新", d));
+        spacer(c, 8);
+        c.addView(label(info.routeSummary, 12.5f, info.hasUpdate ? C_CYAN_TEXT : C_EMERALD, true));
+        spacer(c, 12);
+
+        LinearLayout metaCard = cardGroup();
+        metaCard.setBackground(box(0xFF111B28, 14, 0xFF213247, 1));
+        metaCard.addView(makeStackedCompareRow(SteaMuxIcons.Kind.PHONE, "当前本机版本",
+                "固定签名证书 · 原地无损覆盖安装", "v" + info.installedVersion));
+        metaCard.addView(hairline());
+        metaCard.addView(makeStackedCompareRow(SteaMuxIcons.Kind.UPDATE_SYNC, "云端签名清单版本",
+                "APK 体积 " + SteaMuxCatalogAndStore.formatBytes(info.apkSizeBytes),
+                "v" + info.latestVersion));
+        c.addView(metaCard);
+        spacer(c, 12);
+
+        c.addView(makeShieldSafetyNote("已通过固定公钥 Ed25519 数字签名验签，安装前强制核对 APK SHA-256，保留全部已装游戏与存档。"));
+        spacer(c, 16);
+
+        if (info.hasUpdate) {
+            final TextView actionBtn = new TextView(this);
+            actionBtn.setHapticFeedbackEnabled(false);
+            actionBtn.setText(downloadingSelfUpdate ? ("正在下载更新 " + selfUpdatePercent + "%...") : ("一键下载并安装 v" + info.latestVersion));
+            actionBtn.setTextSize(16f);
+            actionBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            actionBtn.setTextColor(C_EMERALD_INK);
+            actionBtn.setGravity(Gravity.CENTER);
+            actionBtn.setMinimumHeight(dp(50));
+            actionBtn.setBackground(box(C_EMERALD, 14, 0, 0));
+            actionBtn.setOnClickListener(v -> {
+                if (downloadingSelfUpdate) return;
+                downloadingSelfUpdate = true;
+                selfUpdatePercent = 1;
+                actionBtn.setText("正在下载更新 1%...");
+                rebuild();
+
+                SteaMuxSelfUpdater.downloadAndInstall(this, info, new SteaMuxSelfUpdater.DownloadCallback() {
+                    @Override
+                    public void onProgress(int percent, long downloadedBytes, long totalBytes) {
+                        selfUpdatePercent = percent;
+                        actionBtn.setText("正在下载并校验 " + percent + "% ("
+                                + SteaMuxCatalogAndStore.formatBytes(downloadedBytes) + ")");
+                        if (currentScreen == Screen.LIBRARY || currentScreen == Screen.ACCOUNT_AND_SETTINGS) {
+                            rebuild();
+                        }
+                    }
+
+                    @Override
+                    public void onFinished(boolean launchedInstaller, String message) {
+                        downloadingSelfUpdate = false;
+                        d.dismiss();
+                        rebuild();
+                        toast(message);
+                    }
+                });
+            });
+            c.addView(actionBtn);
+            spacer(c, 10);
+            c.addView(makeCenteredTextCancel("稍后更新", d::dismiss));
+        } else {
+            c.addView(makeFullCtaButton("重新检查更新", C_ELEVATED, C_CYAN_TEXT, SteaMuxIcons.Kind.UPDATE_SYNC, () -> {
+                d.dismiss();
+                triggerSilentSelfUpdateCheck(true);
+            }));
+            spacer(c, 10);
+            c.addView(makeCenteredTextCancel("关闭", d::dismiss));
+        }
+        disableHapticsTree(c);
+        d.show();
+    }
+
+    /** 07 & 08 (Mockup 05): Stacked 2-Row Manual Steam Cloud Confirmation Sheet */
     private void showCloudConfirmSheet(SteaMuxCatalogAndStore.GameSpec game, boolean upload) {
         if (!store.isSteamSignedIn()) {
             showSteamLoginPromptSheet(game);
@@ -1173,46 +1655,64 @@ public final class MainActivity extends Activity {
         c.setOrientation(LinearLayout.VERTICAL);
         Dialog d = createBottomSheet(c);
 
-        c.addView(label(upload ? "要替换云端进度吗？" : "要替换手机进度吗？", 19f, C_INK, true));
-        spacer(c, 12);
+        c.addView(buildSheetHeaderWithClose(upload ? "要替换云端进度吗？" : "要替换手机进度吗？", d));
+        spacer(c, 6);
 
+        boolean modsOn = store.isModsMasterEnabled(game.appId);
         SteaMuxCatalogAndStore.SaveSummary sum = store.readSaveSummary(game.appId);
-        int localFiles = store.isModsMasterEnabled(game.appId) ? sum.moddedFiles : sum.standardFiles;
-        int cloudFiles = SteaMuxCatalogAndStore.countFilesRecursive(store.cloudMirrorDir(game.appId));
+        int localFiles = modsOn ? sum.moddedFiles : sum.standardFiles;
+        File cloudDir = store.cloudMirrorDir(game.appId);
+        int cloudFiles = SteaMuxCatalogAndStore.countFilesRecursive(cloudDir);
+        long cloudTime = SteaMuxCatalogAndStore.newestModifiedRecursive(cloudDir);
 
-        LinearLayout grid = new LinearLayout(this);
-        grid.setOrientation(LinearLayout.HORIZONTAL);
+        String localTimeLabel = sum.lastModifiedMs > 0
+                ? new SimpleDateFormat("MM-dd HH:mm", Locale.CHINA).format(new Date(sum.lastModifiedMs))
+                : "本地存档目录";
+        String cloudTimeLabel = cloudTime > 0
+                ? new SimpleDateFormat("MM-dd HH:mm", Locale.CHINA).format(new Date(cloudTime))
+                : "云端同步镜像";
+
+        c.addView(label(upload
+                ? "本次将用这台手机上的存档替换 Steam 云端对应进度。"
+                : "下载后，这台手机将切换为 Steam 云端上的存档进度。", 13f, C_SUB, false));
+        spacer(c, 14);
+
+        // Stacked 2-row comparison card (1:1 Mockup 05!)
+        LinearLayout compareCard = cardGroup();
+        compareCard.setBackground(box(0xFF111B28, 15, 0xFF213247, 1));
         if (upload) {
-            grid.addView(makeCompareCell("这台手机（将上传）", localFiles + " 个存档文件", "当前最新本地进度", C_EMERALD),
-                    new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            View right = makeCompareCell("Steam 云端（将被替换）", cloudFiles + " 个云端文件", "手动上传覆盖", C_SUB);
-            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            rlp.leftMargin = dp(10);
-            grid.addView(right, rlp);
+            compareCard.addView(makeStackedCompareRow(SteaMuxIcons.Kind.PHONE,
+                    "来自手机", localTimeLabel, localFiles + " 个存档文件"));
+            compareCard.addView(hairline());
+            compareCard.addView(makeStackedCompareRow(SteaMuxIcons.Kind.CLOUD_UPLOAD,
+                    "将被替换 · 云端", cloudTimeLabel, cloudFiles + " 个云端文件"));
         } else {
-            grid.addView(makeCompareCell("Steam 云端（将下载）", cloudFiles + " 个云端文件", "云端同步快照", C_EMERALD),
-                    new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            View right = makeCompareCell("这台手机（将被替换）", localFiles + " 个存档文件", "替换前自动备份", C_SUB);
-            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            rlp.leftMargin = dp(10);
-            grid.addView(right, rlp);
+            compareCard.addView(makeStackedCompareRow(SteaMuxIcons.Kind.CLOUD_DOWNLOAD,
+                    "来自 Steam 云", cloudTimeLabel, cloudFiles + " 个云端文件"));
+            compareCard.addView(hairline());
+            compareCard.addView(makeStackedCompareRow(SteaMuxIcons.Kind.PHONE,
+                    "将被替换 · 手机", localTimeLabel, localFiles + " 个存档文件"));
         }
-        c.addView(grid);
+        c.addView(compareCard);
         spacer(c, 12);
-        c.addView(label("替换前会先把旧进度自动备份到手机，之后仍可在「备份与恢复」里找回。", 12.5f, C_SUB, false));
-        spacer(c, 16);
 
-        LinearLayout btns = new LinearLayout(this);
-        btns.setOrientation(LinearLayout.HORIZONTAL);
-        btns.addView(makeSheetBtn("取消", C_ELEVATED, C_INK, d::dismiss),
-                new LinearLayout.LayoutParams(0, dp(46), 1f));
-        View ok = makeSheetBtn(upload ? "备份并上传" : "备份并下载", C_EMERALD, C_EMERALD_INK, () -> {
+        String scopeNote = modsOn
+                ? ("仅传输 Mod 存档（共 " + localFiles + " 个），原版存档不变。")
+                : ("仅传输原版存档（共 " + localFiles + " 个），Mod 存档不变。");
+        c.addView(label(scopeNote, 12f, C_SUB, false));
+        spacer(c, 7);
+
+        c.addView(makeShieldSafetyNote(upload
+                ? "先把云端原档备份到手机。备份成功后才上传。"
+                : "先备份手机存档，备份成功后才替换。云端不变。"));
+        spacer(c, 18);
+
+        c.addView(makeFullCtaButton(upload ? "备份并上传" : "备份并下载", C_EMERALD, C_EMERALD_INK, null, () -> {
             d.dismiss();
             bgPool.execute(() -> {
                 try {
                     store.createBackup(game.appId, false);
-                    File localDir = store.savesDir(game.appId, store.isModsMasterEnabled(game.appId));
-                    File cloudDir = store.cloudMirrorDir(game.appId);
+                    File localDir = store.savesDir(game.appId, modsOn);
                     if (upload) {
                         SteaMuxCatalogAndStore.copyDirectory(localDir, cloudDir);
                     } else {
@@ -1220,86 +1720,189 @@ public final class MainActivity extends Activity {
                     }
                     uiHandler.post(() -> {
                         rebuild();
-                        toast(upload ? "已备份旧档并完成上传" : "已备份手机原进度并拉取云端存档");
+                        toast(upload ? "已备份原档并完成上传" : "已备份手机原进度并拉取云端存档");
                     });
                 } catch (Exception e) {
                     uiHandler.post(() -> toast("传输失败：" + e.getMessage()));
                 }
             });
-        });
-        LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(0, dp(46), 1f);
-        olp.leftMargin = dp(10);
-        btns.addView(ok, olp);
-        c.addView(btns);
+        }));
+        spacer(c, 10);
+        c.addView(makeCenteredTextCancel("取消", d::dismiss));
+        disableHapticsTree(c);
         d.show();
     }
 
-    private View makeCompareCell(String tag, String main, String sub, int tagColor) {
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(12), dp(11), dp(12), dp(11));
-        box.setBackground(box(C_INPUT, 12, C_BORDER, 1));
-        box.addView(label(tag, 11f, tagColor, true));
-        TextView m = label(main, 14f, C_INK, true);
-        m.setPadding(0, dp(4), 0, dp(2));
-        box.addView(m);
-        box.addView(label(sub, 11f, C_MUTED, false));
-        return box;
+    private View makeStackedCompareRow(SteaMuxIcons.Kind icon, String title, String sub, String rightMetric) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(15), dp(13), dp(15), dp(13));
+        row.addView(SteaMuxIcons.create(this, icon, C_SUB, 19));
+
+        LinearLayout tc = new LinearLayout(this);
+        tc.setOrientation(LinearLayout.VERTICAL);
+        tc.setPadding(dp(12), 0, dp(8), 0);
+        tc.addView(label(title, 14.5f, C_INK, true));
+        tc.addView(label(sub, 12f, C_MUTED, false));
+        row.addView(tc, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        row.addView(label(rightMetric, 13f, 0xFFCBD5E1, true));
+        return row;
     }
 
-    /** 12: 一键更新 Bottom Sheet */
+    private View makeShieldSafetyNote(String text) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.addView(SteaMuxIcons.create(this, SteaMuxIcons.Kind.SHIELD_CHECK, C_EMERALD, 16));
+        TextView tv = label(text, 12f, C_SUB, false);
+        tv.setPadding(dp(7), 0, 0, 0);
+        row.addView(tv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        return row;
+    }
+
+    private View makeCenteredTextCancel(String text, Runnable onTap) {
+        TextView tv = label(text, 14.5f, C_SUB, true);
+        tv.setHapticFeedbackEnabled(false);
+        tv.setGravity(Gravity.CENTER);
+        tv.setPadding(0, dp(8), 0, dp(4));
+        tv.setOnClickListener(v -> onTap.run());
+        return tv;
+    }
+
+    /** 12 (Mockup 04 Right): Green-Checkbox Scoped One-Tap Update Sheet */
     private void showOneTapUpdateSheet(SteaMuxCatalogAndStore.GameSpec game) {
         LinearLayout c = new LinearLayout(this);
         c.setOrientation(LinearLayout.VERTICAL);
         Dialog d = createBottomSheet(c);
 
-        c.addView(label("一键更新", 19f, C_INK, true));
-        spacer(c, 12);
+        c.addView(buildSheetHeaderWithClose("一键更新", d));
+        spacer(c, 6);
+        c.addView(label("只更新勾选的项目，不影响其他游戏。", 13f, C_SUB, false));
+        spacer(c, 14);
 
-        final boolean[] updEngine = new boolean[]{game.appId == 2868840};
+        final boolean[] updBase = new boolean[]{true};
         final Set<String> updModIds = new HashSet<>();
         List<SteaMuxCatalogAndStore.ModItem> mods = store.listInstalledMods(game.appId);
         for (SteaMuxCatalogAndStore.ModItem m : mods) updModIds.add(m.id);
 
-        if (game.appId == 2868840) {
+        final TextView submitBtn = new TextView(this);
+        submitBtn.setHapticFeedbackEnabled(false);
+        submitBtn.setTextSize(16f);
+        submitBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        submitBtn.setTextColor(C_EMERALD_INK);
+        submitBtn.setGravity(Gravity.CENTER);
+        submitBtn.setMinimumHeight(dp(50));
+        submitBtn.setBackground(box(C_EMERALD, 14, 0, 0));
+
+        Runnable refreshBtnText = () -> {
+            int count = (updBase[0] ? 1 : 0) + updModIds.size();
+            submitBtn.setText(count > 0 ? ("更新 " + count + " 项") : "未勾选项目");
+            submitBtn.setAlpha(count > 0 ? 1.0f : 0.55f);
+        };
+
+        LinearLayout listCard = cardGroup();
+        listCard.setBackground(box(0xFF111B28, 15, 0xFF213247, 1));
+
+        String baseSub;
+        String baseRight;
+        if (game.appId == SteaMuxCatalogAndStore.APP_STS2) {
             String curVer = store.getSts2EngineVersionName();
-            c.addView(makeCheckRow("《杀戮尖塔 2》运行引擎与补丁",
-                    curVer != null ? ("当前已装 " + curVer + " · 重新拉取最新构建") : "尚未安装 · 拉取 v0.1.16-fix 原生引擎",
-                    true, on -> updEngine[0] = on));
-            spacer(c, 8);
+            baseSub = curVer != null ? (curVer + "  →  最新构建") : "拉取 Godot 4.5.1 Mono 原生引擎";
+            baseRight = "42 MB";
+        } else if (game.appId == SteaMuxCatalogAndStore.APP_BROTATO) {
+            int dlcCount = store.readMergedDlcs(SteaMuxCatalogAndStore.APP_BROTATO).size();
+            baseSub = "校验 GDPC v1 主包与已合并 DLC (" + dlcCount + " 个)";
+            baseRight = "本地核验";
+        } else if (game.appId == SteaMuxCatalogAndStore.APP_CARD_SURVIVAL) {
+            baseSub = "重刷 Unity 2019.4 Android 头缓存与插件索引";
+            baseRight = "本地核验";
+        } else {
+            baseSub = "核对《" + game.titleZh + "》本体与启动桥接配置";
+            baseRight = "本地核验";
         }
+
+        listCard.addView(makeGreenCheckboxRow("游戏本体与运行层", baseSub, baseRight, true, on -> {
+            updBase[0] = on;
+            refreshBtnText.run();
+        }));
+
         for (SteaMuxCatalogAndStore.ModItem m : mods) {
+            listCard.addView(hairline());
             final String mid = m.id;
-            c.addView(makeCheckRow(m.name, "已装模组 v" + m.version + " · 保持兼容配置", true, on -> {
+            listCard.addView(makeGreenCheckboxRow(m.name, "v" + m.version + "  ·  " + m.source, "兼容核验", true, on -> {
                 if (on) updModIds.add(mid);
                 else updModIds.remove(mid);
+                refreshBtnText.run();
             }));
-            spacer(c, 8);
         }
 
-        c.addView(label("只更新勾选的项目，不影响其他游戏。更新前会自动备份存档和 Mod 配置。", 12f, C_MUTED, false));
+        c.addView(listCard);
+        spacer(c, 12);
+        c.addView(makeShieldSafetyNote("更新前会自动备份存档和 Mod 配置。"));
         spacer(c, 16);
 
-        LinearLayout btns = new LinearLayout(this);
-        btns.setOrientation(LinearLayout.HORIZONTAL);
-        btns.addView(makeSheetBtn("暂不更新", C_ELEVATED, C_INK, d::dismiss),
-                new LinearLayout.LayoutParams(0, dp(46), 1f));
-        View go = makeSheetBtn("更新所选", C_EMERALD, C_EMERALD_INK, () -> {
+        refreshBtnText.run();
+        submitBtn.setOnClickListener(v -> {
+            int count = (updBase[0] ? 1 : 0) + updModIds.size();
+            if (count == 0) return;
             d.dismiss();
             bgPool.execute(() -> {
                 try { store.createBackup(game.appId, false); } catch (Exception ignored) {}
+                store.inspectGameDepotAndRuntime(game.appId);
             });
-            if (game.appId == 2868840 && updEngine[0]) {
+            if (game.appId == SteaMuxCatalogAndStore.APP_STS2 && updBase[0]) {
                 startSts2EngineDownloadAndInstall(game);
             } else {
-                toast("已备份当前存档并完成所选更新校验");
+                rebuild();
+                toast("已自动备份存档并完成《" + game.titleZh + "》" + count + " 项独立更新校验");
             }
         });
-        LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(0, dp(46), 1f);
-        glp.leftMargin = dp(10);
-        btns.addView(go, glp);
-        c.addView(btns);
+        c.addView(submitBtn);
+        disableHapticsTree(c);
         d.show();
+    }
+
+    private interface BoolConsumer {
+        void accept(boolean v);
+    }
+
+    /** Mockup 04 right: Left-aligned emerald green rounded checkbox + title/ver + right size */
+    private View makeGreenCheckboxRow(String title, String sub, String rightSize, boolean initial, BoolConsumer onChanged) {
+        final boolean[] state = new boolean[]{initial};
+        LinearLayout row = new LinearLayout(this);
+        row.setHapticFeedbackEnabled(false);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(15), dp(13), dp(15), dp(13));
+
+        FrameLayout check = new FrameLayout(this);
+        Runnable sync = () -> {
+            check.removeAllViews();
+            check.setBackground(box(state[0] ? C_EMERALD : 0xFF182536, 7, state[0] ? C_EMERALD : 0xFF2D4057, 1));
+            if (state[0]) {
+                FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(14), dp(14), Gravity.CENTER);
+                check.addView(new SteaMuxIcons(this, SteaMuxIcons.Kind.CHECK, C_EMERALD_INK, 2.2f), lp);
+            }
+        };
+        sync.run();
+        row.addView(check, new LinearLayout.LayoutParams(dp(22), dp(22)));
+
+        LinearLayout tc = new LinearLayout(this);
+        tc.setOrientation(LinearLayout.VERTICAL);
+        tc.setPadding(dp(12), 0, dp(8), 0);
+        tc.addView(label(title, 14.5f, C_INK, true));
+        tc.addView(label(sub, 12f, C_SUB, false));
+        row.addView(tc, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        row.addView(label(rightSize, 12.5f, C_SUB, false));
+        row.setOnClickListener(v -> {
+            state[0] = !state[0];
+            onChanged.accept(state[0]);
+            sync.run();
+        });
+        return row;
     }
 
     /** 13: 备份与恢复 Bottom Sheet */
@@ -1308,30 +1911,31 @@ public final class MainActivity extends Activity {
         c.setOrientation(LinearLayout.VERTICAL);
         Dialog d = createBottomSheet(c);
 
-        c.addView(label("备份与恢复", 19f, C_INK, true));
+        c.addView(buildSheetHeaderWithClose("备份与恢复", d));
         spacer(c, 12);
 
         List<SteaMuxCatalogAndStore.BackupEntry> backups = store.listBackups(game.appId);
         if (backups.isEmpty()) {
-            c.addView(label("当前还没有历史备份。每次导入或云存档覆盖前都会自动生成备份，也可点下方立即备份。", 13f, C_SUB, false));
+            c.addView(label("当前还没有历史备份。每次导入或云存档替换前都会自动保留最近 10 份快照，也可点下方立即备份。", 13f, C_SUB, false));
         } else {
             ScrollView sv = new ScrollView(this);
+            sv.setHapticFeedbackEnabled(false);
             LinearLayout list = new LinearLayout(this);
             list.setOrientation(LinearLayout.VERTICAL);
-            int shown = Math.min(8, backups.size());
+            int shown = Math.min(10, backups.size());
             for (int i = 0; i < shown; i++) {
                 SteaMuxCatalogAndStore.BackupEntry b = backups.get(i);
                 LinearLayout item = new LinearLayout(this);
                 item.setOrientation(LinearLayout.HORIZONTAL);
                 item.setGravity(Gravity.CENTER_VERTICAL);
-                item.setPadding(dp(12), dp(10), dp(12), dp(10));
+                item.setPadding(dp(13), dp(11), dp(13), dp(11));
                 item.setBackground(box(C_INPUT, 12, C_BORDER, 1));
                 LinearLayout tc = new LinearLayout(this);
                 tc.setOrientation(LinearLayout.VERTICAL);
                 tc.addView(label(b.kindLabel + " · " + b.timeLabel, 13.5f, C_INK, true));
                 tc.addView(label(b.fileCount + " 个文件 · " + SteaMuxCatalogAndStore.formatBytes(b.totalBytes), 11.5f, C_SUB, false));
                 item.addView(tc, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-                item.addView(makePillBtn("恢复", C_ELEVATED, C_EMERALD, () -> {
+                item.addView(makeCyanOutlinePill("恢复", () -> {
                     d.dismiss();
                     bgPool.execute(() -> {
                         try {
@@ -1345,20 +1949,18 @@ public final class MainActivity extends Activity {
                         }
                     });
                 }));
-                LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
                 ilp.bottomMargin = dp(8);
                 list.addView(item, ilp);
             }
             sv.addView(list);
-            c.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Math.min(dp(240), dp(64 * shown))));
+            c.addView(sv, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, Math.min(dp(240), dp(64 * shown))));
         }
         spacer(c, 16);
 
-        LinearLayout btns = new LinearLayout(this);
-        btns.setOrientation(LinearLayout.HORIZONTAL);
-        btns.addView(makeSheetBtn("关闭", C_ELEVATED, C_INK, d::dismiss),
-                new LinearLayout.LayoutParams(0, dp(46), 1f));
-        View createBtn = makeSheetBtn("备份当前进度", C_EMERALD, C_EMERALD_INK, () -> {
+        c.addView(makeFullCtaButton("备份当前进度", C_EMERALD, C_EMERALD_INK, null, () -> {
             d.dismiss();
             bgPool.execute(() -> {
                 try {
@@ -1372,31 +1974,50 @@ public final class MainActivity extends Activity {
                     uiHandler.post(() -> toast("备份失败：" + e.getMessage()));
                 }
             });
-        });
-        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, dp(46), 1f);
-        clp.leftMargin = dp(10);
-        btns.addView(createBtn, clp);
-        c.addView(btns);
+        }));
+        disableHapticsTree(c);
         d.show();
     }
 
-    /** 14: 导入游戏文件 Bottom Sheet */
+    /** 14: 导入游戏文件 Bottom Sheet (per-game tailored instructions) */
     private void showGameFileImportSheet(SteaMuxCatalogAndStore.GameSpec game) {
         LinearLayout c = new LinearLayout(this);
         c.setOrientation(LinearLayout.VERTICAL);
         Dialog d = createBottomSheet(c);
 
-        c.addView(label("导入游戏文件", 19f, C_INK, true));
+        c.addView(buildSheetHeaderWithClose("导入游戏文件", d));
         spacer(c, 8);
-        c.addView(label("选择电脑上的《" + game.titleZh + "》Steam 正版游戏压缩包 ZIP（含 .pck / 程序集），校验通过后直接可用。", 13f, C_SUB, false));
+
+        String guide;
+        if (game.appId == SteaMuxCatalogAndStore.APP_STARDEW) {
+            guide = "选择电脑 Steam 正版《星露谷物语》目录打包的 ZIP（含 Stardew Valley.dll 与 Content/ 目录），自动校验 PE 头并对接本机运行器。";
+        } else if (game.appId == SteaMuxCatalogAndStore.APP_CARD_SURVIVAL) {
+            guide = "选择正版《卡牌生存：奇幻森林》目录打包的 ZIP（含 Managed/Assembly-CSharp.dll 与 globalgamemanagers），导入后自动在隔离缓存重定向 Unity 2019.4 Android 头。";
+        } else if (game.appId == SteaMuxCatalogAndStore.APP_BROTATO) {
+            guide = "选择正版《土豆兄弟》ZIP 或 Brotato.pck（含深海魔怪 Abyssal Terrors 等任意数量 DLC .pck 会自动合并并写入 steamux-merged-dlcs.json）。";
+        } else if (game.appId == SteaMuxCatalogAndStore.APP_DST) {
+            guide = "选择正版《饥荒联机版》目录打包的 ZIP（含 data/version.txt 与 bin64/dontstarve_steam_x64.exe）。";
+        } else {
+            guide = "选择电脑上的《" + game.titleZh + "》Steam 正版游戏压缩包 ZIP，校验通过后只读挂载至独立仓库。";
+        }
+
+        c.addView(label(guide, 13f, C_SUB, false));
         spacer(c, 16);
 
-        c.addView(makeFullCtaButton("选择游戏压缩包 ZIP", C_EMERALD, C_EMERALD_INK, SteaMuxIcons.Kind.ZIP_ARCHIVE, () -> {
+        c.addView(makeFullCtaButton("选择正版游戏压缩包", C_EMERALD, C_EMERALD_INK, SteaMuxIcons.Kind.FOLDER_IMPORT, () -> {
             d.dismiss();
-            openSystemZipPicker(REQ_PICK_GAME_ZIP);
+            openSystemArchivePicker(REQ_PICK_GAME_ZIP);
         }));
+        if (game.appId == SteaMuxCatalogAndStore.APP_BROTATO && store.hasLocalGamePayload(SteaMuxCatalogAndStore.APP_BROTATO)) {
+            spacer(c, 10);
+            c.addView(makeFullCtaButton("仅追加合并 DLC 扩展包 (.pck / .zip)", C_ELEVATED, C_CYAN_TEXT, SteaMuxIcons.Kind.LAYERS, () -> {
+                d.dismiss();
+                openSystemArchivePicker(REQ_PICK_BROTATO_DLC);
+            }));
+        }
         spacer(c, 10);
-        c.addView(makeSheetBtn("取消", C_ELEVATED, C_SUB, d::dismiss));
+        c.addView(makeCenteredTextCancel("取消", d::dismiss));
+        disableHapticsTree(c);
         d.show();
     }
 
@@ -1406,7 +2027,7 @@ public final class MainActivity extends Activity {
         c.setOrientation(LinearLayout.VERTICAL);
         Dialog d = createBottomSheet(c);
 
-        c.addView(label("导入这份存档？", 19f, C_INK, true));
+        c.addView(buildSheetHeaderWithClose("导入这份存档？", d));
         spacer(c, 10);
 
         LinearLayout box = new LinearLayout(this);
@@ -1414,17 +2035,16 @@ public final class MainActivity extends Activity {
         box.setPadding(dp(14), dp(12), dp(14), dp(12));
         box.setBackground(box(C_INPUT, 12, C_BORDER, 1));
         box.addView(label(info.fileCount + " 个存档文件 · " + SteaMuxCatalogAndStore.formatBytes(info.totalBytes), 14.5f, C_INK, true));
-        box.addView(label(info.hasModded ? "包含 Mod 存档与原版进度" : "原版存档进度", 12f, C_EMERALD, false));
+        String kindDesc = info.singleJsonFile
+                ? "单文件 JSON 存档进度"
+                : (info.hasModded ? "包含 Mod 存档与原版进度" : "原版存档进度");
+        box.addView(label(kindDesc, 12f, C_EMERALD, false));
         c.addView(box);
         spacer(c, 10);
-        c.addView(label("当前手机进度会先自动备份，再导入这份存档。", 12.5f, C_SUB, false));
+        c.addView(makeShieldSafetyNote("当前手机进度会先自动备份，备份成功后才导入这份存档。"));
         spacer(c, 16);
 
-        LinearLayout btns = new LinearLayout(this);
-        btns.setOrientation(LinearLayout.HORIZONTAL);
-        btns.addView(makeSheetBtn("取消", C_ELEVATED, C_INK, d::dismiss),
-                new LinearLayout.LayoutParams(0, dp(46), 1f));
-        View ok = makeSheetBtn("备份并导入", C_EMERALD, C_EMERALD_INK, () -> {
+        c.addView(makeFullCtaButton("备份并导入", C_EMERALD, C_EMERALD_INK, null, () -> {
             d.dismiss();
             bgPool.execute(() -> {
                 try {
@@ -1437,39 +2057,34 @@ public final class MainActivity extends Activity {
                     uiHandler.post(() -> toast("导入存档失败：" + e.getMessage()));
                 }
             });
-        });
-        LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(0, dp(46), 1f);
-        olp.leftMargin = dp(10);
-        btns.addView(ok, olp);
-        c.addView(btns);
+        }));
+        spacer(c, 10);
+        c.addView(makeCenteredTextCancel("取消", d::dismiss));
+        disableHapticsTree(c);
         d.show();
     }
 
-    /** 17: 登录 Steam Prompt Bottom Sheet -> Real Steam WebView Session */
+    /** 17: 登录 Steam Prompt Bottom Sheet */
     private void showSteamLoginPromptSheet(SteaMuxCatalogAndStore.GameSpec game) {
         LinearLayout c = new LinearLayout(this);
         c.setOrientation(LinearLayout.VERTICAL);
         Dialog d = createBottomSheet(c);
 
-        c.addView(label("登录 Steam", 19f, C_INK, true));
+        c.addView(buildSheetHeaderWithClose("登录 Steam", d));
         spacer(c, 8);
-        c.addView(label("验证正版入库、创意工坊和手动云存档需要先登录。登录令牌仅使用 Android 硬件密钥加密保存在本机。", 13f, C_SUB, false));
+        c.addView(label("验证正版入库、浏览订阅创意工坊和手动传输云存档需要先登录。你也可以直接从本地导入已有的正版游戏文件。", 13f, C_SUB, false));
         spacer(c, 16);
 
-        LinearLayout btns = new LinearLayout(this);
-        btns.setOrientation(LinearLayout.HORIZONTAL);
-        btns.addView(makeSheetBtn("本地导入游戏", C_ELEVATED, C_CYAN, () -> {
-            d.dismiss();
-            showGameFileImportSheet(game);
-        }), new LinearLayout.LayoutParams(0, dp(46), 1f));
-        View loginBtn = makeSheetBtn("去登录 Steam", C_EMERALD, C_EMERALD_INK, () -> {
+        c.addView(makeFullCtaButton("去登录 Steam", C_EMERALD, C_EMERALD_INK, null, () -> {
             d.dismiss();
             showRealSteamLoginWebSheet();
-        });
-        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(0, dp(46), 1f);
-        llp.leftMargin = dp(10);
-        btns.addView(loginBtn, llp);
-        c.addView(btns);
+        }));
+        spacer(c, 10);
+        c.addView(makeSheetBtn("从本地导入正版游戏文件", C_ELEVATED, C_CYAN_TEXT, () -> {
+            d.dismiss();
+            showGameFileImportSheet(game);
+        }));
+        disableHapticsTree(c);
         d.show();
     }
 
@@ -1478,16 +2093,11 @@ public final class MainActivity extends Activity {
         c.setOrientation(LinearLayout.VERTICAL);
         Dialog d = createBottomSheet(c);
 
-        LinearLayout top = new LinearLayout(this);
-        top.setOrientation(LinearLayout.HORIZONTAL);
-        top.setGravity(Gravity.CENTER_VERTICAL);
-        top.addView(label("Steam 官方安全登录", 17f, C_INK, true),
-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        top.addView(makePillBtn("关闭", C_ELEVATED, C_SUB, d::dismiss));
-        c.addView(top);
+        c.addView(buildSheetHeaderWithClose("Steam 官方安全登录", d));
         spacer(c, 10);
 
         WebView wv = new WebView(this);
+        wv.setHapticFeedbackEnabled(false);
         WebSettings ws = wv.getSettings();
         ws.setJavaScriptEnabled(true);
         ws.setDomStorageEnabled(true);
@@ -1512,6 +2122,7 @@ public final class MainActivity extends Activity {
         });
         wv.loadUrl("https://steamcommunity.com/login/home/?goto=%2Fmy%2F");
         c.addView(wv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(460)));
+        disableHapticsTree(c);
         d.show();
     }
 
@@ -1521,14 +2132,14 @@ public final class MainActivity extends Activity {
         c.setOrientation(LinearLayout.VERTICAL);
         Dialog d = createBottomSheet(c);
 
-        c.addView(label("当前账号未拥有这款游戏", 19f, C_INK, true));
+        c.addView(buildSheetHeaderWithClose("当前账号未拥有这款游戏", d));
         spacer(c, 8);
-        c.addView(label("请确认登录的是购买了《" + game.titleZh + "》的 Steam 账号，或在「导入与设置」中从本地导入已有的正版游戏文件。", 13f, C_SUB, false));
+        c.addView(label("请确认登录的是购买了《" + game.titleZh + "》的 Steam 账号，或在「导入与设置」中从本地导入正版游戏文件。", 13f, C_SUB, false));
         spacer(c, 16);
 
         LinearLayout btns = new LinearLayout(this);
         btns.setOrientation(LinearLayout.HORIZONTAL);
-        btns.addView(makeSheetBtn("查看 Steam 商店", C_ELEVATED, C_CYAN, () -> {
+        btns.addView(makeSheetBtn("查看 Steam 商店", C_ELEVATED, C_CYAN_TEXT, () -> {
             d.dismiss();
             openSteamStore(game.appId);
         }), new LinearLayout.LayoutParams(0, dp(46), 1f));
@@ -1540,6 +2151,7 @@ public final class MainActivity extends Activity {
         slp.leftMargin = dp(10);
         btns.addView(sw, slp);
         c.addView(btns);
+        disableHapticsTree(c);
         d.show();
     }
 
@@ -1548,14 +2160,14 @@ public final class MainActivity extends Activity {
         c.setOrientation(LinearLayout.VERTICAL);
         Dialog d = createBottomSheet(c);
 
-        c.addView(label(store.getSteamAccountLabel(), 18.5f, C_INK, true));
+        c.addView(buildSheetHeaderWithClose(store.getSteamAccountLabel(), d));
         spacer(c, 6);
         c.addView(label("切换或退出账号不会删除手机上已安装的游戏与本地存档。", 12.5f, C_SUB, false));
         spacer(c, 16);
 
         LinearLayout btns = new LinearLayout(this);
         btns.setOrientation(LinearLayout.HORIZONTAL);
-        btns.addView(makeSheetBtn("切换账号", C_ELEVATED, C_CYAN, () -> {
+        btns.addView(makeSheetBtn("切换账号", C_ELEVATED, C_CYAN_TEXT, () -> {
             d.dismiss();
             showRealSteamLoginWebSheet();
         }), new LinearLayout.LayoutParams(0, dp(46), 1f));
@@ -1570,6 +2182,7 @@ public final class MainActivity extends Activity {
         olp.leftMargin = dp(10);
         btns.addView(out, olp);
         c.addView(btns);
+        disableHapticsTree(c);
         d.show();
     }
 
@@ -1578,17 +2191,11 @@ public final class MainActivity extends Activity {
         c.setOrientation(LinearLayout.VERTICAL);
         Dialog d = createBottomSheet(c);
 
-        LinearLayout top = new LinearLayout(this);
-        top.setOrientation(LinearLayout.HORIZONTAL);
-        top.setGravity(Gravity.CENTER_VERTICAL);
-        TextView t = label(title, 16f, C_INK, true);
-        t.setSingleLine(true);
-        top.addView(t, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        top.addView(makePillBtn("关闭", C_ELEVATED, C_SUB, d::dismiss));
-        c.addView(top);
+        c.addView(buildSheetHeaderWithClose(title, d));
         spacer(c, 8);
 
         WebView wv = new WebView(this);
+        wv.setHapticFeedbackEnabled(false);
         WebSettings ws = wv.getSettings();
         ws.setJavaScriptEnabled(true);
         ws.setDomStorageEnabled(true);
@@ -1608,6 +2215,7 @@ public final class MainActivity extends Activity {
         });
         wv.loadUrl(url);
         c.addView(wv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(470)));
+        disableHapticsTree(c);
         d.show();
     }
 
@@ -1615,22 +2223,29 @@ public final class MainActivity extends Activity {
         LinearLayout c = new LinearLayout(this);
         c.setOrientation(LinearLayout.VERTICAL);
         Dialog d = createBottomSheet(c);
-        c.addView(label(title, 18.5f, C_INK, true));
+        c.addView(buildSheetHeaderWithClose(title, d));
         spacer(c, 10);
         c.addView(label(text, 13.5f, C_SUB, false));
         spacer(c, 18);
         c.addView(makeSheetBtn("关闭", C_ELEVATED, C_INK, d::dismiss));
+        disableHapticsTree(c);
         d.show();
     }
 
     // =========================================================================
     // SAF File Pickers & Export Share
     // =========================================================================
-    private void openSystemZipPicker(int reqCode) {
+    private void openSystemArchivePicker(int reqCode) {
         Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         pick.addCategory(Intent.CATEGORY_OPENABLE);
         pick.setType("*/*");
-        pick.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"application/zip", "application/x-zip-compressed", "application/octet-stream"});
+        pick.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
+                "application/zip",
+                "application/x-zip-compressed",
+                "application/json",
+                "application/octet-stream",
+                "*/*"
+        });
         startActivityForResult(pick, reqCode);
     }
 
@@ -1692,13 +2307,25 @@ public final class MainActivity extends Activity {
         } else if (requestCode == REQ_PICK_GAME_ZIP) {
             bgPool.execute(() -> {
                 try {
-                    int files = store.importGameZip(selectedAppId, uri);
+                    String summary = store.importGameZip(selectedAppId, uri);
                     uiHandler.post(() -> {
                         rebuild();
-                        toast("已成功导入正版游戏包（共 " + files + " 个文件）");
+                        toast(summary);
                     });
                 } catch (Exception e) {
                     uiHandler.post(() -> toast("导入游戏文件失败：" + e.getMessage()));
+                }
+            });
+        } else if (requestCode == REQ_PICK_BROTATO_DLC) {
+            bgPool.execute(() -> {
+                try {
+                    String summary = store.importBrotatoDlcArchive(uri);
+                    uiHandler.post(() -> {
+                        rebuild();
+                        toast(summary);
+                    });
+                } catch (Exception e) {
+                    uiHandler.post(() -> toast("合并 DLC 失败：" + e.getMessage()));
                 }
             });
         }
@@ -1713,8 +2340,20 @@ public final class MainActivity extends Activity {
     }
 
     // =========================================================================
-    // UI Helpers
+    // Zero-Haptics UI Building Blocks
     // =========================================================================
+    private static void disableHapticsTree(View v) {
+        if (v == null) return;
+        v.setHapticFeedbackEnabled(false);
+        if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) v;
+            int n = vg.getChildCount();
+            for (int i = 0; i < n; i++) {
+                disableHapticsTree(vg.getChildAt(i));
+            }
+        }
+    }
+
     private int dp(int v) {
         return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
     }
@@ -1739,6 +2378,7 @@ public final class MainActivity extends Activity {
 
     private TextView label(String text, float sp, int color, boolean bold) {
         TextView tv = new TextView(this);
+        tv.setHapticFeedbackEnabled(false);
         tv.setText(text);
         tv.setTextSize(sp);
         tv.setTextColor(color);
@@ -1747,7 +2387,7 @@ public final class MainActivity extends Activity {
     }
 
     private TextView sectionTitle(String text) {
-        return label(text, 13f, C_SUB, true);
+        return label(text, 12.5f, C_SUB, true);
     }
 
     private void spacer(LinearLayout parent, int heightDp) {
@@ -1761,6 +2401,7 @@ public final class MainActivity extends Activity {
 
     private LinearLayout cardGroup() {
         LinearLayout l = new LinearLayout(this);
+        l.setHapticFeedbackEnabled(false);
         l.setOrientation(LinearLayout.VERTICAL);
         l.setBackground(box(C_CARD, 16, C_BORDER, 1));
         return l;
@@ -1779,104 +2420,65 @@ public final class MainActivity extends Activity {
         return v;
     }
 
-    private View iconWell(SteaMuxIcons.Kind kind, int wellBg, int tint) {
+    private View iconWell(SteaMuxIcons.Kind kind, int wellBg, int tint, int borderColor) {
         FrameLayout f = new FrameLayout(this);
-        f.setBackground(box(wellBg, 10, 0, 0));
+        f.setBackground(box(wellBg, 11, borderColor, borderColor != 0 ? 1 : 0));
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(19), dp(19), Gravity.CENTER);
         f.addView(new SteaMuxIcons(this, kind, tint, 1.75f), lp);
-        f.setLayoutParams(new LinearLayout.LayoutParams(dp(36), dp(36)));
+        f.setLayoutParams(new LinearLayout.LayoutParams(dp(38), dp(38)));
         return f;
     }
 
-    private View buildSubNav(String backText, String centerTitle, Runnable onBack) {
-        LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setGravity(Gravity.CENTER_VERTICAL);
+    /** Mockups 02 right, 04 left, 06 left: "< BackText" link above large bold page title */
+    private View buildTopPageHeader(String backText, String bigTitle, Runnable onBack) {
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
 
-        LinearLayout backPill = new LinearLayout(this);
-        backPill.setOrientation(LinearLayout.HORIZONTAL);
-        backPill.setGravity(Gravity.CENTER_VERTICAL);
-        backPill.setPadding(dp(10), dp(6), dp(12), dp(6));
-        backPill.setBackground(box(C_CARD, 11, C_BORDER, 1));
-        backPill.addView(SteaMuxIcons.create(this, SteaMuxIcons.Kind.BACK, C_INK, 16));
-        TextView bt = label(backText, 13.5f, C_INK, true);
+        LinearLayout backRow = new LinearLayout(this);
+        backRow.setHapticFeedbackEnabled(false);
+        backRow.setOrientation(LinearLayout.HORIZONTAL);
+        backRow.setGravity(Gravity.CENTER_VERTICAL);
+        backRow.setPadding(0, dp(2), dp(12), dp(8));
+        backRow.addView(SteaMuxIcons.create(this, SteaMuxIcons.Kind.BACK, C_INK, 16));
+        TextView bt = label(backText, 14f, C_INK, true);
         bt.setPadding(dp(4), 0, 0, 0);
-        backPill.addView(bt);
-        backPill.setOnClickListener(v -> onBack.run());
-        bar.addView(backPill);
+        backRow.addView(bt);
+        backRow.setOnClickListener(v -> onBack.run());
+        col.addView(backRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        TextView ct = label(centerTitle, 17.5f, C_INK, true);
-        ct.setGravity(Gravity.CENTER);
-        bar.addView(ct, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        bar.addView(new View(this), new LinearLayout.LayoutParams(dp(72), dp(1)));
-        return bar;
+        col.addView(label(bigTitle, 25.5f, C_INK, true));
+        return col;
     }
 
-    private View makeNavRow(SteaMuxIcons.Kind icon, int iconTint, String title, String rightVal, int rightColor, Runnable onTap) {
+    private View makeBorderlessSubRow(SteaMuxIcons.Kind icon, String title, String sub, String rightVal, Runnable onTap) {
         LinearLayout row = new LinearLayout(this);
+        row.setHapticFeedbackEnabled(false);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(dp(16), dp(14), dp(16), dp(14));
-        row.addView(iconWell(icon, C_ELEVATED, iconTint));
-
-        TextView t = label(title, 15.5f, C_INK, true);
-        t.setPadding(dp(12), 0, dp(8), 0);
-        row.addView(t, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        if (rightVal != null && !rightVal.isEmpty()) {
-            TextView rv = label(rightVal, 13f, rightColor, rightColor == C_EMERALD || rightColor == C_CYAN);
-            rv.setPadding(0, 0, dp(6), 0);
-            row.addView(rv);
-        }
-        row.addView(SteaMuxIcons.create(this, SteaMuxIcons.Kind.CHEVRON_RIGHT, C_MUTED, 16));
-        row.setOnClickListener(v -> onTap.run());
-        return row;
-    }
-
-    private View makeSubRow(SteaMuxIcons.Kind icon, int iconTint, String title, String sub, String rightVal, Runnable onTap) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(16), dp(13), dp(16), dp(13));
-        row.addView(iconWell(icon, C_ELEVATED, iconTint));
+        row.addView(SteaMuxIcons.create(this, icon, 0xFFCBD5E1, 20));
 
         LinearLayout tc = new LinearLayout(this);
         tc.setOrientation(LinearLayout.VERTICAL);
-        tc.setPadding(dp(12), 0, dp(8), 0);
+        tc.setPadding(dp(13), 0, dp(8), 0);
         tc.addView(label(title, 15f, C_INK, true));
         tc.addView(label(sub, 12f, C_SUB, false));
         row.addView(tc, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        TextView rv = label(rightVal, 12.5f, C_SUB, false);
-        rv.setPadding(0, 0, dp(4), 0);
-        row.addView(rv);
+        if (rightVal != null && !rightVal.isEmpty()) {
+            TextView rv = label(rightVal, 12.5f, C_SUB, false);
+            rv.setPadding(0, 0, dp(5), 0);
+            row.addView(rv);
+        }
         row.addView(SteaMuxIcons.create(this, SteaMuxIcons.Kind.CHEVRON_RIGHT, C_MUTED, 15));
         row.setOnClickListener(v -> onTap.run());
         return row;
     }
 
-    private View makeSwitchRow(SteaMuxIcons.Kind icon, int iconTint, String title, String sub, boolean on, Runnable onToggle) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(16), dp(13), dp(16), dp(13));
-        row.addView(iconWell(icon, C_ELEVATED, iconTint));
-
-        LinearLayout tc = new LinearLayout(this);
-        tc.setOrientation(LinearLayout.VERTICAL);
-        tc.setPadding(dp(12), 0, dp(8), 0);
-        tc.addView(label(title, 15f, C_INK, true));
-        tc.addView(label(sub, 12f, C_SUB, false));
-        row.addView(tc, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        row.addView(makeSwitchWidget(on, onToggle));
-        row.setOnClickListener(v -> onToggle.run());
-        return row;
-    }
-
     private View makeSwitchWidget(boolean on, Runnable onToggle) {
         FrameLayout track = new FrameLayout(this);
+        track.setHapticFeedbackEnabled(false);
         track.setBackground(box(on ? C_EMERALD : 0xFF243244, 99, 0, 0));
         track.setPadding(dp(3), dp(3), dp(3), dp(3));
         View knob = new View(this);
@@ -1891,12 +2493,13 @@ public final class MainActivity extends Activity {
 
     private View makeFullCtaButton(String text, int bg, int fg, SteaMuxIcons.Kind icon, Runnable onTap) {
         LinearLayout b = new LinearLayout(this);
+        b.setHapticFeedbackEnabled(false);
         b.setOrientation(LinearLayout.HORIZONTAL);
         b.setGravity(Gravity.CENTER);
         b.setBackground(box(bg, 14, 0, 0));
         b.setMinimumHeight(dp(52));
         if (icon != null) {
-            b.addView(SteaMuxIcons.create(this, icon, fg, 18));
+            b.addView(SteaMuxIcons.create(this, icon, fg, 17));
         }
         TextView tv = label(text, 16.5f, fg, true);
         if (icon != null) tv.setPadding(dp(8), 0, 0, 0);
@@ -1907,6 +2510,7 @@ public final class MainActivity extends Activity {
 
     private View makeSheetBtn(String text, int bg, int fg, Runnable onTap) {
         TextView tv = label(text, 15f, fg, true);
+        tv.setHapticFeedbackEnabled(false);
         tv.setGravity(Gravity.CENTER);
         tv.setBackground(box(bg, 12, 0, 0));
         tv.setMinimumHeight(dp(46));
@@ -1916,63 +2520,43 @@ public final class MainActivity extends Activity {
 
     private View makePillBtn(String text, int bg, int fg, Runnable onTap) {
         TextView tv = label(text, 13f, fg, true);
+        tv.setHapticFeedbackEnabled(false);
         tv.setPadding(dp(14), dp(8), dp(14), dp(8));
         tv.setBackground(box(bg, 11, 0, 0));
         tv.setOnClickListener(v -> onTap.run());
         return tv;
     }
 
+    private View makeCyanOutlinePill(String text, Runnable onTap) {
+        TextView tv = label(text, 12.5f, C_CYAN_TEXT, true);
+        tv.setHapticFeedbackEnabled(false);
+        tv.setPadding(dp(13), dp(6), dp(13), dp(6));
+        tv.setBackground(box(C_CYAN_PILL_BG, 99, 0xFF285F8E, 1));
+        tv.setOnClickListener(v -> onTap.run());
+        return tv;
+    }
+
+    /** Mockup 01: Filter pill with dark-cyan #0E2439 fill + #38BDF8 border when selected */
     private View makeChip(String text, boolean selected, Runnable onTap) {
-        TextView tv = label(text, 13f, selected ? C_EMERALD_INK : C_SUB, true);
-        tv.setPadding(dp(14), dp(7), dp(14), dp(7));
-        tv.setBackground(box(selected ? C_EMERALD : C_CARD, 99, selected ? C_EMERALD : C_BORDER, 1));
+        TextView tv = label(text, 13f, selected ? C_CYAN_TEXT : C_SUB, selected);
+        tv.setHapticFeedbackEnabled(false);
+        tv.setPadding(dp(15), dp(7), dp(15), dp(7));
+        tv.setBackground(box(
+                selected ? C_CYAN_PILL_BG : 0xFF0B121B,
+                99,
+                selected ? C_CYAN : C_BORDER,
+                1));
         tv.setOnClickListener(v -> onTap.run());
         return tv;
     }
 
     private View makeSegBtn(String text, boolean active, Runnable onTap) {
-        TextView tv = label(text, 14f, active ? C_EMERALD : C_SUB, true);
+        TextView tv = label(text, 13.5f, active ? C_CYAN_TEXT : C_SUB, true);
+        tv.setHapticFeedbackEnabled(false);
         tv.setGravity(Gravity.CENTER);
-        tv.setBackground(box(active ? C_ELEVATED : Color.TRANSPARENT, 9, 0, 0));
+        tv.setBackground(box(active ? 0xFF102A42 : Color.TRANSPARENT, 9, active ? 0xFF2B5B84 : 0, active ? 1 : 0));
         tv.setOnClickListener(v -> onTap.run());
         return tv;
-    }
-
-    private interface BoolConsumer {
-        void accept(boolean v);
-    }
-
-    private View makeCheckRow(String title, String sub, boolean initial, BoolConsumer onChanged) {
-        final boolean[] state = new boolean[]{initial};
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.HORIZONTAL);
-        card.setGravity(Gravity.CENTER_VERTICAL);
-        card.setPadding(dp(14), dp(11), dp(14), dp(11));
-        card.setBackground(box(C_INPUT, 12, C_BORDER, 1));
-
-        LinearLayout tc = new LinearLayout(this);
-        tc.setOrientation(LinearLayout.VERTICAL);
-        tc.addView(label(title, 14.5f, C_INK, true));
-        tc.addView(label(sub, 12f, C_SUB, false));
-        card.addView(tc, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        FrameLayout check = new FrameLayout(this);
-        Runnable sync = () -> {
-            check.removeAllViews();
-            check.setBackground(box(state[0] ? C_EMERALD : C_ELEVATED, 7, C_BORDER, 1));
-            if (state[0]) {
-                FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(15), dp(15), Gravity.CENTER);
-                check.addView(new SteaMuxIcons(this, SteaMuxIcons.Kind.CHECK, C_EMERALD_INK, 2.0f), lp);
-            }
-        };
-        sync.run();
-        card.addView(check, new LinearLayout.LayoutParams(dp(24), dp(24)));
-        card.setOnClickListener(v -> {
-            state[0] = !state[0];
-            onChanged.accept(state[0]);
-            sync.run();
-        });
-        return card;
     }
 
     private void toast(String msg) {

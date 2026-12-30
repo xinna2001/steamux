@@ -7,11 +7,10 @@ namespace SteaMux.Adapters.CardSurvival;
 
 /// <summary>
 /// Bespoke adapter #3: 《卡牌生存：奇幻森林》(Card Survival: Fantasy Forest, Steam AppID = 2868860).
-/// Independent iOS evaluation:
+/// Scoped to Android (<see cref="GamePlatformSupport.AndroidOnly"/>) per dual-platform product matrix:
 ///   - Reuses CardTableTouchEngine (tap-to-read, drag-to-slot, scroll-vs-drag disambiguation, 2-step confirm).
-///   - Uses UnityAssetHeaderSurgeon to retarget macOS Steam Depot (2868862, MetalVS/MetalFS) -> iOS(9) in isolated cache.
-///   - Requires external Unity 2019.4.38f1 + HybridCLR iOS runtime pack dylib on non-jailbroken iOS; honestly reports
-///     missing runtime binary until provisioned.
+///   - Uses UnityAssetHeaderSurgeon to retarget Unity 2019.4.38f1 globalgamemanagers -> Android(13) in isolated cache.
+///   - Supports CSFFModFramework &amp; BepInEx 5.4 plugins/ Mod ZIP installation + .json save backup/import/export.
 /// </summary>
 public sealed class CardSurvivalFantasyForestAdapter : IGameAdapter
 {
@@ -22,7 +21,7 @@ public sealed class CardSurvivalFantasyForestAdapter : IGameAdapter
     public string TitleZh => "卡牌生存：奇幻森林";
     public string TitleEn => "Card Survival: Fantasy Forest";
     public string AccentHex => "#A78BFA";
-    public GamePlatformSupport PlatformSupport => GamePlatformSupport.DualNativeIosAndroid;
+    public GamePlatformSupport PlatformSupport => GamePlatformSupport.AndroidOnly;
     public ModEcosystemKind ModEcosystem => ModEcosystemKind.NexusMods;
     public string? NexusGameDomain => "cardsurvivalfantasyforest";
 

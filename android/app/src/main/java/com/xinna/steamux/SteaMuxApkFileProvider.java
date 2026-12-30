@@ -11,10 +11,12 @@ import android.provider.OpenableColumns;
 
 import java.io.File;
 import java.io.FileNotFoundException;
+import java.util.Locale;
 
 /**
- * Zero-dependency ContentProvider exposing downloaded engine APKs and exported save ZIPs
- * under cacheDir/shared_files/ with temporary read URI grants (Android 8..15 compatible).
+ * Zero-dependency ContentProvider exposing verified SteaMux self-update APKs,
+ * downloaded engine APKs, and exported save ZIP/JSON files under cacheDir/shared_files/
+ * with temporary read URI grants (Android 8..15 compatible).
  */
 public final class SteaMuxApkFileProvider extends ContentProvider {
 
@@ -77,12 +79,17 @@ public final class SteaMuxApkFileProvider extends ContentProvider {
 
     @Override
     public String getType(Uri uri) {
-        String seg = uri != null ? uri.getLastPathSegment() : "";
-        if (seg != null && seg.endsWith(".apk")) {
+        String seg = uri != null && uri.getLastPathSegment() != null
+                ? uri.getLastPathSegment().toLowerCase(Locale.US)
+                : "";
+        if (seg.endsWith(".apk")) {
             return "application/vnd.android.package-archive";
         }
-        if (seg != null && seg.endsWith(".zip")) {
+        if (seg.endsWith(".zip")) {
             return "application/zip";
+        }
+        if (seg.endsWith(".json")) {
+            return "application/json";
         }
         return "application/octet-stream";
     }

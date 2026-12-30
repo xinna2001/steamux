@@ -260,6 +260,104 @@ public sealed class SteamLoginSession : IDisposable
     }
 
     /// <summary>
+    /// Authenticates via QR for the multi-game SteaMux Hall without requiring Slay the Spire 2 ownership upfront
+    /// (so accounts owning Stardew Valley or Brotato can sign in cleanly too; Spire 2 ownership is also recorded if owned).
+    /// </summary>
+    public async Task SignInQrGeneralAsync(Action<string> displayChallenge, CancellationToken cancellationToken)
+    {
+        using (var steam = new SteamSignInClient())
+        {
+            await steam.EnsureConnectedAsync(cancellationToken).ConfigureAwait(false);
+            QrAuthSession session = await steam.Client.Authentication.BeginAuthSessionViaQRAsync(new AuthSessionDetails
+            {
+                DeviceFriendlyName = "SteaMux Mobile",
+                IsPersistentSession = true
+            }).WaitAsync(cancellationToken).ConfigureAwait(false);
+            session.ChallengeURLChanged = () => displayChallenge(session.ChallengeURL);
+            displayChallenge(session.ChallengeURL);
+            AuthPollResult result = await WaitForApprovalAsync(session, steam, cancellationToken).ConfigureAwait(false);
+            Retain(result);
+        }
+        await ConnectAccountAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Authenticates via password + Steam Guard for the multi-game SteaMux Hall without requiring Spire 2 ownership upfront.
+    /// </summary>
+    public async Task SignInWithPasswordGeneralAsync(string accountName, string password, ISteamGuardPrompt guard, CancellationToken cancellationToken)
+    {
+        using (var steam = new SteamSignInClient())
+        {
+            await steam.EnsureConnectedAsync(cancellationToken).ConfigureAwait(false);
+            var authenticator = new SteamGuardAuthenticator(guard);
+            CredentialsAuthSession session = await steam.Client.Authentication.BeginAuthSessionViaCredentialsAsync(new AuthSessionDetails
+            {
+                Username = accountName,
+                Password = password,
+                Authenticator = authenticator,
+                DeviceFriendlyName = "SteaMux Mobile",
+                IsPersistentSession = true
+            }).WaitAsync(cancellationToken).ConfigureAwait(false);
+            AuthPollResult result;
+            try
+            {
+                result = await session.PollingWaitForResultAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception error) when (authenticator.Submitted && IsInterruptedWait(error, cancellationToken))
+            {
+                result = await WaitForApprovalAsync(session, steam, cancellationToken).ConfigureAwait(false);
+            }
+            Retain(result);
+        }
+        await ConnectAccountAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Connects the stored Steam session and records SteamId/PersonaName (plus Spire 2 ownership if owned).</summary>
+    public async Task ConnectAccountAsync(CancellationToken cancellationToken)
+    {
+        if (!_credentials.HasCredentials) throw new InvalidOperationException("Steam sign-in required.");
+        if (_connection is { IsConnected: true } && LiveSteamId != null) return;
+        bool ownsSts2 = false;
+        for (int attempt = 1; ; attempt++)
+        {
+            _connection?.Dispose();
+            _connection = new SteamConnection(_credentials.AccountName!, ReadRefreshToken, _logger);
+            try
+            {
+                ownsSts2 = await Task.Run(() => VerifyOwnershipAsync(cancellationToken), cancellationToken).WaitAsync(cancellationToken).ConfigureAwait(false);
+                break;
+            }
+            catch (TimeoutException) when (attempt < ConnectAttempts)
+            {
+                _logger.Info("Connection", "Steam did not answer; retrying");
+            }
+            catch (SteamLoginFailedException busy) when (IsServerBusy(busy.Result) && attempt < ConnectAttempts)
+            {
+                _logger.Info("Connection", "Steam asked for another server (" + busy.Result + "); retrying");
+                await Task.Delay(TimeSpan.FromSeconds(attempt), cancellationToken).ConfigureAwait(false);
+            }
+        }
+        if (ownsSts2 && LiveSteamId is { } sid)
+        {
+            _credentials.RecordOwnership(sid, _connection!.PersonaName);
+        }
+    }
+
+    /// <summary>Connects and verifies that the signed-in Steam account owns <paramref name="appId"/>.</summary>
+    public async Task ConnectAndVerifyAppAsync(uint appId, CancellationToken cancellationToken)
+    {
+        if (appId == STS2Mobile.Steam.SteamApp.Id)
+        {
+            await ConnectAndVerifyAsync(cancellationToken).ConfigureAwait(false);
+            return;
+        }
+        await ConnectAccountAsync(cancellationToken).ConfigureAwait(false);
+        bool owns = await Task.Run(() => OwnershipVerifier.VerifyAppAsync(Connection, appId).WaitAsync(cancellationToken), cancellationToken).ConfigureAwait(false);
+        if (!owns)
+            throw new UnauthorizedAccessException($"The signed-in Steam account does not own AppID {appId}.");
+    }
+
+    /// <summary>
     /// Signs out of Steam on this device: asks Steam to revoke the stored refresh token, then forgets the sign-in here whatever Steam
     /// answered, or after <see cref="RevokeTimeout"/> without an answer. The game and the saves are not touched.
     /// </summary>

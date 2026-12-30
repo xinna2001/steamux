@@ -7,6 +7,13 @@
 
     <queries>
         <package android:name="com.godot.game" />
+        <package android:name="abc.smapi.gameloader" />
+        <package android:name="com.zane.stardewvalley" />
+        <package android:name="io.github.cinderbox" />
+        <package android:name="com.chucklefish.stardewvalley" />
+        <package android:name="org.godotengine.brotato" />
+        <package android:name="com.blobfish.brotato" />
+        <package android:name="com.winlator" />
         <package android:name="com.valvesoftware.android.steam.community" />
         <intent>
             <action android:name="android.intent.action.VIEW" />
@@ -74,6 +81,13 @@
             android:configChanges="orientation|screenSize|keyboardHidden"
             android:exported="false"
             android:process=":engine_csff"
+            android:screenOrientation="sensorLandscape" />
+
+        <activity
+            android:name=".IsolatedEngineActivities$BrotatoEngineActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="false"
+            android:process=":engine_brotato"
             android:screenOrientation="sensorLandscape" />
 
         <activity

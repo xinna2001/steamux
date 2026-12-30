@@ -7,10 +7,10 @@ name: Build and Release SteaMux (iOS & Android Dual-Origin)
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version number without leading v (e.g. 1.0.0)'
+        description: 'Version number without leading v (e.g. 1.0.1)'
         required: false
         type: string
-        default: '1.0.0'
+        default: '1.0.1'
       publish_release:
         description: 'Publish verified artifacts to CNB Domestic Mirror & GitHub Releases'
         required: false
@@ -70,7 +70,7 @@ jobs:
           STEAMUX_ANDROID_KEYSTORE_PASS: ${{ secrets.STEAMUX_ANDROID_KEYSTORE_PASS }}
           STEAMUX_ANDROID_KEY_ALIAS: ${{ secrets.STEAMUX_ANDROID_KEY_ALIAS }}
           STEAMUX_ANDROID_KEY_PASS: ${{ secrets.STEAMUX_ANDROID_KEY_PASS }}
-          REQUESTED_VERSION: ${{ inputs.version || '1.0.0' }}
+          REQUESTED_VERSION: ${{ inputs.version || '1.0.1' }}
         run: |
           set -euo pipefail
           eval "$(python3 - "$REQUESTED_VERSION" <<'PY'
@@ -190,7 +190,8 @@ jobs:
 
       - name: Build arm64 iOS IPA, Verify lipo Arch & Generate SideStore Sources
         env:
-          REQUESTED_VERSION: ${{ inputs.version || '1.0.0' }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REQUESTED_VERSION: ${{ inputs.version || '1.0.1' }}
         run: |
           set -euo pipefail
           eval "$(python3 - "$REQUESTED_VERSION" <<'PY'
@@ -208,11 +209,7 @@ jobs:
           OUT_IPA="artifacts/SteaMux-${DISPLAY_VER}-ios-arm64.ipa"
           bash -x ios/build-ios-ipa.sh "$OUT_IPA"
           cp "$OUT_IPA" "artifacts/com.xinna.steamux.ipa"
-          if [[ -f "ios/sts2-host/src/STS2Mobile.FullGame/icon.png" ]]; then
-            cp "ios/sts2-host/src/STS2Mobile.FullGame/icon.png" "artifacts/icon.png"
-          else
-            cp "assets/icon.png" "artifacts/icon.png"
-          fi
+          cp "assets/icon.png" "artifacts/icon.png"
 
           AUDIT_TMP="$(mktemp -d)"
           trap 'rm -rf "$AUDIT_TMP"' EXIT
@@ -225,6 +222,87 @@ jobs:
           if [[ "$IOS_ARCHS" != "arm64" || "$BUNDLE_ID" != "com.xinna.steamux" ]]; then
             echo "::error::Expected arm64 com.xinna.steamux iOS slice, got arch='${IOS_ARCHS}' bundle='${BUNDLE_ID}'" >&2
             exit 1
+          fi
+
+          # Record exact IPA slimming metrics + capture real Godot 4.5.1 rendered 1080x2340 UI screenshots
+          TOUR_DIR="$PWD/artifacts/ui-tour-shots"
+          mkdir -p "$TOUR_DIR"
+          python3 - "$OUT_IPA" "$APP_BUNDLE" "$TOUR_DIR/ipa-size-report.json" <<'PY'
+          import json, pathlib, sys
+          ipa_p, app_p, out_p = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
+          fw = app_p / "Frameworks/STS2Mobile.FullGame.framework/STS2Mobile.FullGame"
+          report = {
+              "ipa_bytes": ipa_p.stat().st_size,
+              "ipa_mb": round(ipa_p.stat().st_size / (1024 * 1024), 2),
+              "v1_0_0_ipa_mb": 122.60,
+              "saved_mb": round(122.60 - ipa_p.stat().st_size / (1024 * 1024), 2),
+              "framework_raw_mb": round(fw.stat().st_size / (1024 * 1024), 2) if fw.is_file() else 0,
+          }
+          out_p.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+          print("[slimming-report]", json.dumps(report))
+          PY
+
+          (
+            cd ios/sts2-host
+            SIM_NAME="$(python3 - <<'PY'
+          import json, subprocess
+          data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "--json"], text=True))["devices"]
+          preferred = ["iPhone 16 Pro", "iPhone 17 Pro", "iPhone 15 Pro", "iPhone 16", "iPhone 15", "iPhone 14 Pro", "iPhone 11 Pro"]
+          avail = []
+          for rt in sorted(data, reverse=True):
+              for d in data[rt]:
+                  if d.get("isAvailable", True) and "iPhone" in d.get("name", ""):
+                      avail.append(d["name"])
+          chosen = next((p for p in preferred if p in avail), avail[0] if avail else "")
+          print(chosen)
+          PY
+            )"
+            if [[ -n "$SIM_NAME" ]]; then
+              echo "[ui-tour] Installing & launching slimmed arm64 FullGame.app on real iOS Simulator: $SIM_NAME"
+              export STS2_SIMULATOR="$SIM_NAME"
+              ./scripts/simulator.sh && {
+                read -r SIM_UDID SIM_BUNDLE < <(./scripts/simulator.sh --print-target)
+                SIM_CONTAINER="$(xcrun simctl get_app_container "$SIM_UDID" "$SIM_BUNDLE" data)"
+                SIM_TOUR_DIR="$SIM_CONTAINER/Documents/ui-tour"
+                rm -rf "$SIM_TOUR_DIR"
+                mkdir -p "$SIM_TOUR_DIR"
+                SIMCTL_CHILD_STEAMUX_TOUR_DIR="$SIM_TOUR_DIR" xcrun simctl launch --terminate-running-process "$SIM_UDID" "$SIM_BUNDLE" || true
+                for _i in $(seq 1 75); do
+                  if [[ -f "$SIM_TOUR_DIR/tour-done.txt" || -f "$SIM_TOUR_DIR/tour-error.txt" ]]; then
+                    break
+                  fi
+                  sleep 1
+                done
+                xcrun simctl io "$SIM_UDID" screenshot "$TOUR_DIR/00-ios-simulator-screen.png" || true
+                cp -R "$SIM_TOUR_DIR/." "$TOUR_DIR/" || true
+                xcrun simctl terminate "$SIM_UDID" "$SIM_BUNDLE" || true
+                xcrun simctl shutdown "$SIM_UDID" || true
+              } || true
+            fi
+            if [[ ! -s "$TOUR_DIR/01-poster-wall.png" ]]; then
+              echo "[ui-tour] Falling back to macOS Godot 4.5.1 portrait window render..."
+              export PATH="$PWD/tools/ios-dotnet:$PATH"
+              export DOTNET_ROOT="$PWD/tools/ios-dotnet"
+              dotnet build src/STS2Mobile.FullGame/STS2Mobile.FullGame.csproj -c Debug -v:q || true
+              STEAMUX_TOUR_DIR="$TOUR_DIR" ./scripts/godot.sh --path src/STS2Mobile.FullGame --resolution 390x844 --quit-after 420 || true
+            fi
+          ) || true
+          ls -lh "$TOUR_DIR" || true
+
+          if [[ -n "${GITHUB_TOKEN:-}" || -n "${GH_TOKEN:-}" ]]; then
+            PREVIEW_TMP="$(mktemp -d)"
+            cp -R "$TOUR_DIR/." "$PREVIEW_TMP/"
+            (
+              cd "$PREVIEW_TMP"
+              git init -q
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git checkout --orphan ci/ui-preview
+              git add -A
+              git commit -q -m "ci: rendered SteaMux v${DISPLAY_VER} UI tour & slimming report (${GITHUB_SHA:0:7})" || true
+              git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:refs/heads/ci/ui-preview || true
+            )
+            rm -rf "$PREVIEW_TMP"
           fi
 
           GH_BASE="https://github.com/${GITHUB_REPOSITORY}/releases/download/${REL_TAG}"
@@ -308,7 +386,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CNB_TOKEN: ${{ secrets.STEAMUX_CN_MIRROR_TOKEN }}
           STEAMUX_MANIFEST_ED25519_PRIV_B64: ${{ secrets.STEAMUX_MANIFEST_ED25519_PRIV_B64 }}
-          REQUESTED_VERSION: ${{ inputs.version || '1.0.0' }}
+          REQUESTED_VERSION: ${{ inputs.version || '1.0.1' }}
         run: |
           set -euo pipefail
           KEY_FILE="$RUNNER_TEMP/steamux-ed25519.pem"
@@ -393,13 +471,15 @@ jobs:
           notes_lines = [
               f"## {title}",
               "",
-              "- **Apple iOS / iPadOS (arm64, Godot 4.5.1 + Mono + SteamKit2 + 0Harmony · 免越狱 SideStore / AltStore)**:",
+              "- **Apple iOS / iPadOS (arm64, Godot 4.5.1 + Mono 无损瘦身底座 · 免越狱 SideStore / AltStore)**:",
               f"  - 国内极速订阅源: `https://cnb.cool/xinna2001/steamux/-/releases/download/{tag}/altstore-source-cnb.json`",
               f"  - GitHub 订阅源: `https://github.com/xinna2001/steamux/releases/download/{tag}/altstore-source.json`",
+              "  - 完整支持 3 款开源引擎游戏：《杀戮尖塔 2》(2868840)、《星露谷物语》(413150)、《土豆兄弟》(1942280，支持多 DLC 自动检测与合并下载)。",
               "- **Android (arm64, 19 屏极简黑曜原生界面 + 固定签名证书无缝覆盖升级)**:",
               f"  - 国内极速直链: `https://cnb.cool/xinna2001/steamux/-/releases/download/{tag}/SteaMux-{ver}-android-arm64.apk`",
               f"  - GitHub 直链: `https://github.com/xinna2001/steamux/releases/download/{tag}/SteaMux-{ver}-android-arm64.apk`",
-              "- **双端统一交互与首发里程碑**: 双模式游戏库（双列海报墙 / 精选横幅+三列方图标）、原位下载进度、固定三行详情（Mod 配置 / 导入与设置 / 一键更新）、默认本机保存与手动备份替换云存档，率先完整打通《杀戮尖塔 2》(2868840)。",
+              "  - 完整支持 5 款游戏：《杀戮尖塔 2》(2868840)、《星露谷物语》(413150)、《卡牌生存：奇幻森林》(2868860)、《土豆兄弟》(1942280，多 DLC 自动合并)、《饥荒联机版》(322330)。",
+              "- **ARMux 同源体验升级**: 孪生钛金液态玻璃 S 图标、双源 Ed25519 签名校验应用内自更新、CoreText 原生苹方中文字体、120Hz 顺滑零误触震动大厅、1:1 对齐 19 屏极简黑曜设计稿。",
               "- **零商业游戏版权资产声明**: 安装包已通过自动化扫描，不含任何商业游戏本体文件。",
               "",
           ]

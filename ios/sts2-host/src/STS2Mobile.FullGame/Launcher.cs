@@ -70,6 +70,7 @@ public partial class Launcher : Control
 
     public override void _Ready()
     {
+        DeviceHaptics.SuppressInLauncher = true;
         SessionStats.Mark("launcher-ready");
         GetTree().Root.CallDeferred(Node.MethodName.AddChild, new SessionStats());
         LauncherOrientation.UsePortrait(GetWindow());
@@ -93,7 +94,7 @@ public partial class Launcher : Control
 
     private void PollAppearance(double delta)
     {
-        if (_gameStarted) return;
+        if (_gameStarted || (_hall != null && _hall.Visible)) return;
         _appearancePoll += delta;
         if (_appearancePoll < 0.25) return;
         _appearancePoll = 0;
@@ -103,7 +104,8 @@ public partial class Launcher : Control
 
     public override void _Input(InputEvent @event)
     {
-        if (!_gameStarted) _view?.HandleEdgeSwipe(@event);
+        if (_gameStarted || (_hall != null && _hall.Visible)) return;
+        _view?.HandleEdgeSwipe(@event);
     }
 
     /// <summary>Nothing may load the game's assembly until preparation has made it, so the game comes after it.</summary>
@@ -354,6 +356,8 @@ public partial class Launcher : Control
     private void ShowReopen(string status, bool openGameNext = false, bool skipWarmup = false)
     {
         _settled = false;
+        _hall?.Hide();
+        SetLegacyViewSuspended(false);
         _view.Step = openGameNext ? SetupStep.Reopen : null;
         if (openGameNext && (skipWarmup || _login?.HasStoredCredentials == true))
         {
@@ -377,10 +381,16 @@ public partial class Launcher : Control
     private void ShowEntry(string? message = null, bool failed = false)
     {
         _settled = true;
+        _hallStartupSettled = true;
         LeaveSubScreens();
         bool underWay = _installer.Pending != null;
         // The player left a download or it stopped: the game that was here may be gone.
         if (underWay) _noGameReason ??= NoGame;
+        if (_hall != null && OS.GetEnvironment("STS2_SCREEN").Length == 0)
+        {
+            RefreshHall(failed ? message : null, isError: failed);
+            return;
+        }
         bool signedIn = _login.HasStoredCredentials;
         var (version, branch, update) = _noGameReason == null ? InstalledSummary() : default;
         bool reopen = ModChangesPending && ModChangesNeedReopen;
@@ -588,12 +598,14 @@ public partial class Launcher : Control
         try
         {
             var graphics = PhoneGraphicsSettings.Load(ProjectSettings.GlobalizePath("user://" + PhoneGraphicsSettings.FileName));
+            DeviceHaptics.SuppressInLauncher = !graphics.HapticsEnabled;
             await LauncherOrientation.UseGameAsync(GetWindow(), graphics.StartInPortrait, graphics.ScreenFit);
             await StartEntryAsync();
         }
         catch when (_entry?.GameCreated != true)
         {
             // The game did not begin, so the player can try again, perhaps with another account, back on the launcher's portrait screens.
+            DeviceHaptics.SuppressInLauncher = true;
             RuntimeServices.Unbind();
             _lobbies?.Dispose();
             _lobbies = null;
@@ -606,6 +618,7 @@ public partial class Launcher : Control
         _gameStarted = true;
         _hall?.SetBusyOverlay(null);
         _hall?.Hide();
+        SetLegacyViewSuspended(true);
         _view.Hide();
         GD.Print("The game reached its main menu.");
         SessionStats.Mark("main-menu");
@@ -727,8 +740,15 @@ public partial class Launcher : Control
             GD.Print($"App back at {DateTime.Now:HH:mm:ss}.");
             if (!_gameStarted)
             {
-                if (LauncherTheme.SyncAppearance(LauncherFolder)) _view?.RefreshTheme();
-                _view?.RefreshSafeArea();
+                if (_hall != null && _hall.Visible)
+                {
+                    _hall.OnAppResumed();
+                }
+                else
+                {
+                    if (LauncherTheme.SyncAppearance(LauncherFolder)) _view?.RefreshTheme();
+                    _view?.RefreshSafeArea();
+                }
             }
         }
         if (what == NotificationApplicationPaused && _gameStarted) _entry!.FlushSaves();

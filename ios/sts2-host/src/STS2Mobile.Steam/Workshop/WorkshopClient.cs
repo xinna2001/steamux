@@ -23,6 +23,8 @@ public sealed class WorkshopClient
 
     public WorkshopClient(SteamConnection connection) : this(new ConnectionWorkshopCalls(connection), SteamApp.Id) { }
 
+    public WorkshopClient(SteamConnection connection, uint appId) : this(new ConnectionWorkshopCalls(connection), appId) { }
+
     internal WorkshopClient(IWorkshopCalls calls, uint appId)
     {
         _calls = calls;

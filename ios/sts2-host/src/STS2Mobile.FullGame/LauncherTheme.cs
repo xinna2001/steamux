@@ -318,34 +318,58 @@ public static class LauncherTheme
         AntiAliasingSize = 1.5f,
     };
 
-    /// <summary>Falls back to the engine font if bundled fonts did not import, and attaches CJK system fonts for Chinese UI.</summary>
+    /// <summary>Loads bundled Latin fonts + native iOS CoreText PingFang SC + bundled SteaMuxCJK.otf fallback so Chinese is 100% crisp on iOS.</summary>
     private static Fonts LoadFonts()
     {
-        var cjkFallback = new SystemFont
+        var fallbacks = new Godot.Collections.Array<Font>();
+
+        // 1. Primary CJK: Genuine Apple PingFang SC resolved via CoreText URL in native/app_version.mm
+        try
         {
-            FontNames = ["PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Heiti SC", "sans-serif"],
-            AllowSystemFallback = true,
-        };
+            string sysPath = AppAbout.SystemCjkFontPath();
+            if (!string.IsNullOrEmpty(sysPath) && System.IO.File.Exists(sysPath))
+            {
+                var appleFont = new FontFile();
+                if (appleFont.LoadDynamicFont(sysPath) == Error.Ok)
+                    fallbacks.Add(appleFont);
+            }
+        }
+        catch { }
+
+        // 2. Guaranteed Bundled CJK Fallback: SIL-OFL Noto Sans CJK SC subset packed directly in FullGame.pck
+        try
+        {
+            if (FileAccess.FileExists("res://fonts/SteaMuxCJK.otf"))
+            {
+                byte[] otfBytes = FileAccess.GetFileAsBytes("res://fonts/SteaMuxCJK.otf");
+                if (otfBytes is { Length: > 1024 })
+                {
+                    fallbacks.Add(new FontFile { Data = otfBytes });
+                }
+            }
+        }
+        catch { }
+
         Font Load(string name)
         {
             var font = ResourceLoader.Exists(name) ? ResourceLoader.Load<FontFile>(name) : null;
-            if (font == null) GD.PushWarning("Launcher font missing, using the engine's: " + name);
-            if (font != null) font.Fallbacks = [cjkFallback];
-            return font ?? (Font)cjkFallback;
+            if (font == null) GD.PushWarning("Launcher font missing, using bundled CJK fallback: " + name);
+            if (font != null && fallbacks.Count > 0) font.Fallbacks = fallbacks;
+            return font ?? (fallbacks.Count > 0 ? fallbacks[0] : new FontVariation());
         }
         Font body = Load("res://fonts/AtkinsonHyperlegibleNext.ttf");
         Font figures = Load("res://fonts/AtkinsonHyperlegibleMono.ttf");
-        return new Fonts(Weight(body, 700, cjkFallback), Weight(body, 400, cjkFallback), Weight(body, 650, cjkFallback), Weight(figures, 450, cjkFallback));
+        return new Fonts(Weight(body, 700, fallbacks), Weight(body, 400, fallbacks), Weight(body, 650, fallbacks), Weight(figures, 450, fallbacks));
     }
 
-    private static Font Weight(Font font, int weight, Font cjkFallback)
+    private static Font Weight(Font font, int weight, Godot.Collections.Array<Font> fallbacks)
     {
         if (font is not FontFile) return font;
         long tag = TextServerManager.GetPrimaryInterface().NameToTag("wght");
         return new FontVariation
         {
             BaseFont = font,
-            Fallbacks = [cjkFallback],
+            Fallbacks = fallbacks,
             VariationOpentype = new Godot.Collections.Dictionary { { tag, weight } },
         };
     }

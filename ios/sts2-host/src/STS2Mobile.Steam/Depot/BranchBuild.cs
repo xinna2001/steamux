@@ -21,7 +21,10 @@ public sealed record BranchBuild(string Branch, uint BuildId, ulong ManifestId)
     }
 }
 
-/// <summary>Reads the game's branches from Steam. It downloads nothing and changes nothing.</summary>
+/// <summary>Represents an owned DLC depot attached to a base Steam game (e.g. Brotato: Abyssal Terrors + New Dawn).</summary>
+public sealed record OwnedDlcDepot(uint BaseAppId, uint DlcAppId, uint DepotId, string Branch, ulong ManifestId);
+
+/// <summary>Reads the game's branches and owned DLC sub-depots from Steam PICS.</summary>
 public static class SteamBuilds
 {
     public static async Task<Dictionary<string, BranchBuild?>> ReadAsync(Connection.SteamConnection connection, uint appId, uint depotId, IEnumerable<string> branches, CancellationToken cancellationToken)
@@ -30,7 +33,7 @@ public static class SteamBuilds
         return branches.ToDictionary(branch => branch, branch => BranchBuild.Read(depots, depotId, branch), StringComparer.Ordinal);
     }
 
-    /// <summary>The <c>depots</c> section of the app's product information, which holds its branches.</summary>
+    /// <summary>The <c>depots</c> section of the app's product information, which holds its branches and DLC sub-depots.</summary>
     public static Task<KeyValue> ReadDepotsAsync(Connection.SteamConnection connection, uint appId, CancellationToken cancellationToken) =>
         // The connection's first sign-in blocks its caller.
         Task.Run(async () =>
@@ -43,4 +46,72 @@ public static class SteamBuilds
                 ?? throw new InvalidDataException("Steam returned no information about the game.");
             return app.KeyValues["depots"];
         }, cancellationToken);
+
+    /// <summary>
+    /// Scans the base game's PICS <c>depots</c> tree for all child depots tagged with <c>dlcappid</c> (and optional explicit DLC apps),
+    /// verifies real Steam ownership + depot decryption key availability for each, and returns all owned DLC depots so they are
+    /// automatically downloaded and merged right into the base game folder in one pass.
+    /// </summary>
+    public static List<(uint DlcAppId, uint DepotId, ulong ManifestId)> ExtractDlcDepotCandidates(KeyValue depots, uint primaryDepotId, string branch = "public")
+    {
+        var found = new List<(uint DlcAppId, uint DepotId, ulong ManifestId)>();
+        foreach (var child in depots.Children)
+        {
+            if (!uint.TryParse(child.Name, out uint depotId) || depotId == 0 || depotId == primaryDepotId)
+                continue;
+            uint dlcAppId = child["dlcappid"].AsUnsignedInteger();
+            if (dlcAppId == 0)
+                continue;
+            // Skip OS-restricted binary-only depots for incompatible desktop OS if OS list excludes windows/all
+            string? oslist = child["config"]["oslist"].Value;
+            if (!string.IsNullOrEmpty(oslist) &&
+                !oslist.Contains("windows", StringComparison.OrdinalIgnoreCase) &&
+                !oslist.Contains("macos", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            var manifestEntry = child["manifests"][branch];
+            string? gid = manifestEntry["gid"].Value ?? manifestEntry.Value;
+            if ((!ulong.TryParse(gid, out ulong manifestId) || manifestId == 0) && branch != "public")
+            {
+                var pubEntry = child["manifests"]["public"];
+                gid = pubEntry["gid"].Value ?? pubEntry.Value;
+                ulong.TryParse(gid, out manifestId);
+            }
+            if (manifestId > 0)
+                found.Add((dlcAppId, depotId, manifestId));
+        }
+        return found;
+    }
+
+    public static async Task<IReadOnlyList<OwnedDlcDepot>> DiscoverOwnedDlcDepotsAsync(
+        Connection.SteamConnection connection,
+        uint baseAppId,
+        uint primaryDepotId,
+        KeyValue depots,
+        string branch,
+        CancellationToken cancellationToken)
+    {
+        var candidates = ExtractDlcDepotCandidates(depots, primaryDepotId, branch);
+        var owned = new List<OwnedDlcDepot>();
+        foreach (var (dlcAppId, depotId, manifestId) in candidates)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                // Steam's authoritative license gate for DLC depots is GetDepotDecryptionKey(depotId, baseAppId):
+                // owned DLCs return EResult.OK + 32-byte AES key; unowned DLCs return AccessDenied.
+                var keyRes = await connection.Apps.GetDepotDecryptionKey(depotId, baseAppId).ToTask().WaitAsync(cancellationToken).ConfigureAwait(false);
+                if (keyRes.Result == EResult.OK && keyRes.DepotKey is { Length: > 0 })
+                {
+                    owned.Add(new OwnedDlcDepot(baseAppId, dlcAppId, depotId, branch, manifestId));
+                }
+            }
+            catch (Exception) when (!cancellationToken.IsCancellationRequested)
+            {
+                // Unowned or inaccessible optional DLC never blocks base game installation.
+            }
+        }
+        return owned;
+    }
 }

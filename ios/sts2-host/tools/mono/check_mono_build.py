@@ -61,20 +61,31 @@ REMOVED_ASSEMBLIES = (
     "Mono.Cecil.Mdb",
     "Mono.Cecil.Pdb",
     "System.ComponentModel.Annotations",
+    "System.ComponentModel.EventBasedAsync",
+    "System.Data",
+    "System.Data.Common",
+    "System.Data.DataSetExtensions",
     "System.Diagnostics.TextWriterTraceListener",
     "System.Formats.Tar",
+    "System.IO.FileSystem.AccessControl",
+    "System.IO.FileSystem.Watcher",
     "System.Linq.AsyncEnumerable",
     "System.Linq.Parallel",
     "System.Linq.Queryable",
     "System.Net.Http.Json",
     "System.Net.HttpListener",
     "System.Net.Mail",
+    "System.Net.Ping",
     "System.Net.ServerSentEvents",
     "System.Net.WebClient",
     "System.Net.WebProxy",
     "System.Private.DataContractSerialization",
     "System.Reflection.DispatchProxy",
+    "System.Resources.Writer",
     "System.Runtime.InteropServices.JavaScript",
+    "System.Threading.AccessControl",
+    "System.Transactions",
+    "System.Transactions.Local",
 )
 # What the app's assemblies may refer to that is not in the publish: the game's files arrive at run time.
 GAME_ASSEMBLIES = ("sts2", "SmartFormat", "SmartFormat.ZString", "Steamworks.NET", "Sentry", "Sentry.Godot")
@@ -334,6 +345,7 @@ WATCH_FUNCTIONS = (
     "sts2_haptic_impact", "sts2_haptic_notify",
     "sts2_appearance_system_is_dark", "sts2_appearance_set_override", "sts2_appearance_override",
     "sts2_mod_import_pick", "sts2_mod_import_poll", "sts2_mod_import_poll_incoming", "sts2_share_file",
+    "sts2_cjk_font_path", "sts2_updater_check_start", "sts2_updater_poll_json", "sts2_updater_install_sidestore",
 )
 
 

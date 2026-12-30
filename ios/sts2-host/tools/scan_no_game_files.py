@@ -57,6 +57,11 @@ MAIN_PACK_ALLOWED = (
     ".godot/imported/AtkinsonHyperlegibleMono.ttf-*.fontdata",
     "fonts/AtkinsonHyperlegibleNext-OFL.txt",
     "fonts/AtkinsonHyperlegibleMono-OFL.txt",
+    "fonts/SteaMuxCJK.otf",
+    "fonts/SteaMuxCJK.otf.import",
+    ".godot/imported/SteaMuxCJK.otf-*.fontdata",
+    "fonts/SteaMuxCJK-OFL.txt",
+    "assets/steamux-brand-icon.png",
     # Empty entries Godot's export writes for each script of the launcher's assembly.
     "*.cs",
 )

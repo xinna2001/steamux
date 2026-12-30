@@ -301,6 +301,7 @@ def accept_zip_documents(properties: dict) -> None:
         raise ValueError("The export opens documents in place")
     properties["CFBundleDocumentTypes"] = [ZIP_DOCUMENT_TYPE]
     properties["LSSupportsOpeningDocumentsInPlace"] = False
+    properties["LSApplicationQueriesSchemes"] = ["sidestore", "altstore"]
 
 
 def add_native_source(name: str) -> None:

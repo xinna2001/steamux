@@ -12,6 +12,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "SteaMux.Adapters.CardSurviv
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "SteaMux.Adapters.DontStarveTogether", "adapters\SteaMux.Adapters.DontStarveTogether\SteaMux.Adapters.DontStarveTogether.csproj", "{A1100006-0000-4000-8000-000000000006}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "SteaMux.Adapters.Brotato", "adapters\SteaMux.Adapters.Brotato\SteaMux.Adapters.Brotato.csproj", "{A1100007-0000-4000-8000-000000000007}"
+EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "SteaMux.Core.Tests", "tests\SteaMux.Core.Tests\SteaMux.Core.Tests.csproj", "{A1100005-0000-4000-8000-000000000005}"
 EndProject
 Global
@@ -40,6 +42,10 @@ Global
 		{A1100006-0000-4000-8000-000000000006}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{A1100006-0000-4000-8000-000000000006}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{A1100006-0000-4000-8000-000000000006}.Release|Any CPU.Build.0 = Release|Any CPU
+		{A1100007-0000-4000-8000-000000000007}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{A1100007-0000-4000-8000-000000000007}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{A1100007-0000-4000-8000-000000000007}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{A1100007-0000-4000-8000-000000000007}.Release|Any CPU.Build.0 = Release|Any CPU
 		{A1100005-0000-4000-8000-000000000005}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
 		{A1100005-0000-4000-8000-000000000005}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{A1100005-0000-4000-8000-000000000005}.Release|Any CPU.ActiveCfg = Release|Any CPU

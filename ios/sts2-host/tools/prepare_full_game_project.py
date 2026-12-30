@@ -84,43 +84,38 @@ def stage_native_extensions() -> list[dict]:
 
 
 def placeholder_icon(size: int = ICON_SIZE) -> bytes:
-    """An opaque Spatial Obsidian RGB PNG with the SteaMux 'S' emblem (zero game assets)."""
-    bg = bytes((8, 13, 22))
-    card = bytes((15, 24, 38))
-    emerald = bytes((46, 204, 143))
-    cyan = bytes((56, 189, 248))
+    """An opaque Spatial Obsidian 8-bit RGB PNG with the ARMux-sibling Titanium 'S' + Cyan-Sapphire Wing."""
+    canonical = ROOT.parents[1] / "assets/icon-1024-rgb.png"
+    if size == ICON_SIZE and canonical.is_file():
+        data = canonical.read_bytes()
+        if data[:8] == b"\x89PNG\r\n\x1a\n" and struct.unpack(">IIBB", data[16:26]) == (ICON_SIZE, ICON_SIZE, 8, 2):
+            return data
 
-    pad = max(1, size * 3 // 16)
-    gx0, gx1 = size * 5 // 16, size - max(1, size * 5 // 16)
-    gy0, gy1 = size * 4 // 16, size - max(1, size * 4 // 16)
-    bar_h = max(1, (gy1 - gy0) // 5)
-    mid_y0 = (gy0 + gy1 - bar_h) // 2
+    import sys as _sys
+    scripts_dir = str(ROOT.parents[1] / "scripts")
+    if scripts_dir not in _sys.path:
+        _sys.path.insert(0, scripts_dir)
+    import gen_steamux_icon as _gen
 
+    rgba_png = _gen.render_icon_png(size, rounded=False)
+    pos = 8
+    idat_parts = []
+    while pos < len(rgba_png):
+        length = struct.unpack_from(">I", rgba_png, pos)[0]
+        ctype = rgba_png[pos + 4 : pos + 8]
+        cbody = rgba_png[pos + 8 : pos + 8 + length]
+        if ctype == b"IDAT":
+            idat_parts.append(cbody)
+        pos += 12 + length
+    raw_rgba = zlib.decompress(b"".join(idat_parts))
+    stride_rgba = 1 + size * 4
     rows_list = []
     for y in range(size):
-        in_card_y = pad <= y < size - pad
-        in_s_top = gy0 <= y < gy0 + bar_h
-        in_s_mid = mid_y0 <= y < mid_y0 + bar_h
-        in_s_bot = gy1 - bar_h <= y < gy1
-        in_s_upper = gy0 + bar_h <= y < mid_y0
-        in_s_lower = mid_y0 + bar_h <= y < gy1 - bar_h
-
-        line = bytearray(b"\x00")
+        src = raw_rgba[y * stride_rgba + 1 : (y + 1) * stride_rgba]
+        line = bytearray(1 + size * 3)
+        line[0] = 0
         for x in range(size):
-            in_s = False
-            if gx0 <= x < gx1:
-                if in_s_top or in_s_mid or in_s_bot:
-                    in_s = True
-                elif in_s_upper and x < gx0 + bar_h:
-                    in_s = True
-                elif in_s_lower and x >= gx1 - bar_h:
-                    in_s = True
-            if in_s:
-                line.extend(cyan if y < size // 2 else emerald)
-            elif in_card_y and pad <= x < size - pad:
-                line.extend(card)
-            else:
-                line.extend(bg)
+            line[1 + x * 3 : 1 + x * 3 + 3] = src[x * 4 : x * 4 + 3]
         rows_list.append(bytes(line))
 
     rows = b"".join(rows_list)

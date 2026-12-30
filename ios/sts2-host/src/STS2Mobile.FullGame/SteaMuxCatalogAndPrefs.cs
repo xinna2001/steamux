@@ -26,9 +26,11 @@ public sealed record SteaMuxGameEntry(
     string TitleEn,
     string GenreSubtitle,
     string SizeEstimate,
+    uint PrimaryDepotId,
+    bool SupportsWorkshop,
     Color AccentColor,
-    bool IosEngineReady,
-    string? PlatformBadge);
+    bool InProcessNativeReady,
+    string EngineSummary);
 
 public sealed class SteaMuxPrefs
 {
@@ -53,7 +55,7 @@ public sealed class SteaMuxPrefs
                 prefs.FilterInstalledOnly = f.GetBoolean();
             if (root.TryGetProperty("askBeforeCellular", out var c) && (c.ValueKind is JsonValueKind.True or JsonValueKind.False))
                 prefs.AskBeforeCellular = c.GetBoolean();
-            if (root.TryGetProperty("lastSelectedAppId", out var a) && a.TryGetUInt32(out uint aid))
+            if (root.TryGetProperty("lastSelectedAppId", out var a) && a.TryGetUInt32(out uint aid) && SteaMuxCatalog.Contains(aid))
                 prefs.LastSelectedAppId = aid;
         }
         catch (Exception)
@@ -73,7 +75,7 @@ public sealed class SteaMuxPrefs
                 ["layout"] = (int)Layout,
                 ["filterInstalledOnly"] = FilterInstalledOnly,
                 ["askBeforeCellular"] = AskBeforeCellular,
-                ["lastSelectedAppId"] = LastSelectedAppId,
+                ["lastSelectedAppId"] = SteaMuxCatalog.Contains(LastSelectedAppId) ? LastSelectedAppId : 2868840u,
             };
             string path = System.IO.Path.Combine(launcherFolder, FileName);
             string tmp = path + ".partial";
@@ -89,14 +91,47 @@ public sealed class SteaMuxPrefs
 
 public static class SteaMuxCatalog
 {
+    /// <summary>
+    /// iOS Open-Source Engine Game Roster (strictly open-source engine titles; closed-source Unity and Android-only titles excluded).
+    /// </summary>
     public static readonly IReadOnlyList<SteaMuxGameEntry> Games =
     [
-        new(2868840, "杀戮尖塔 2", "Slay the Spire 2", "卡牌构筑 · Roguelike", "2.4 GB", new Color("2ecc8f"), true, null),
-        new(413150, "星露谷物语", "Stardew Valley", "农场模拟 · 角色扮演", "680 MB", new Color("34d399"), false, "即将支持"),
-        new(2868860, "卡牌生存：奇幻森林", "Card Survival: Fantasy Forest", "硬核生存 · 卡牌模拟", "1.1 GB", new Color("38bdf8"), false, "即将支持"),
-        new(1942280, "土豆兄弟", "Brotato", "竞技场射击 · 轻度肉鸽", "260 MB", new Color("a78bfa"), false, "即将支持"),
-        new(322330, "饥荒联机版", "Don't Starve Together", "多人联机 · 荒野生存", "3.2 GB", new Color("f59e0b"), false, "安卓专享"),
+        new(
+            AppId: 2868840,
+            TitleZh: "杀戮尖塔 2",
+            TitleEn: "Slay the Spire 2",
+            GenreSubtitle: "卡牌构筑 · Roguelike",
+            SizeEstimate: "2.4 GB",
+            PrimaryDepotId: 2868841,
+            SupportsWorkshop: true,
+            AccentColor: new Color("2ecc8f"),
+            InProcessNativeReady: true,
+            EngineSummary: "Godot 4.5 Mono 原生内嵌引擎"),
+        new(
+            AppId: 413150,
+            TitleZh: "星露谷物语",
+            TitleEn: "Stardew Valley",
+            GenreSubtitle: "农场模拟 · 角色扮演",
+            SizeEstimate: "680 MB",
+            PrimaryDepotId: 413151,
+            SupportsWorkshop: false,
+            AccentColor: new Color("38bdf8"),
+            InProcessNativeReady: false,
+            EngineSummary: "FNA / MonoGame 开源引擎"),
+        new(
+            AppId: 1942280,
+            TitleZh: "土豆兄弟",
+            TitleEn: "Brotato",
+            GenreSubtitle: "竞技场射击 · 轻度肉鸽",
+            SizeEstimate: "260 MB",
+            PrimaryDepotId: 1942281,
+            SupportsWorkshop: true,
+            AccentColor: new Color("a78bfa"),
+            InProcessNativeReady: false,
+            EngineSummary: "Godot 3.5 开源引擎 · 自动合并 DLC"),
     ];
+
+    public static bool Contains(uint appId) => Games.Any(g => g.AppId == appId);
 
     public static SteaMuxGameEntry Find(uint appId) =>
         Games.FirstOrDefault(g => g.AppId == appId) ?? Games[0];
@@ -110,6 +145,152 @@ public static class SteaMuxCatalog
         fallback
             ? $"https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{appId.ToString(CultureInfo.InvariantCulture)}/header.jpg"
             : $"https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{appId.ToString(CultureInfo.InvariantCulture)}/library_hero.jpg";
+}
+
+/// <summary>
+/// Loads and caches the genuine sculpted Titanium 'S' SteaMux brand icon from res://assets/steamux-brand-icon.png,
+/// falling back cleanly to res://icon.png.
+/// </summary>
+public static class SteaMuxBrandLogo
+{
+    private static bool _attempted;
+    private static Texture2D? _cached;
+
+    public static Texture2D? GetTexture()
+    {
+        if (_attempted) return _cached;
+        _attempted = true;
+
+        try
+        {
+            const string brandPath = "res://assets/steamux-brand-icon.png";
+            if (FileAccess.FileExists(brandPath))
+            {
+                byte[] pngBytes = FileAccess.GetFileAsBytes(brandPath);
+                if (pngBytes is { Length: > 64 })
+                {
+                    var img = new Image();
+                    if (img.LoadPngFromBuffer(pngBytes) == Error.Ok)
+                    {
+                        _cached = ImageTexture.CreateFromImage(img);
+                        return _cached;
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Fall through to res://icon.png.
+        }
+
+        try
+        {
+            if (ResourceLoader.Exists("res://icon.png"))
+                _cached = ResourceLoader.Load<Texture2D>("res://icon.png");
+        }
+        catch
+        {
+            _cached = null;
+        }
+
+        return _cached;
+    }
+}
+
+/// <summary>
+/// Dual-origin (CNB + GitHub) Ed25519-verified self-updater bridge backed by native AppAbout updater exports,
+/// enabling ARMux-style one-tap SideStore installation on iOS.
+/// </summary>
+public sealed class SteaMuxSelfUpdater
+{
+    private string _lastRawJson = "";
+
+    public string State { get; private set; } = "idle";
+    public bool HasUpdate { get; private set; }
+    public string CurrentVersion { get; private set; } = AppAbout.Version()?.Version ?? "1.0.1";
+    public string LatestVersion { get; private set; } = "";
+    public string ReleaseTag { get; private set; } = "";
+    public string RouteLabel { get; private set; } = "CNB 国内极速源";
+    public bool PreferCnb { get; set; } = true;
+    public string Message { get; private set; } = "";
+
+    public void StartCheck()
+    {
+        try
+        {
+            State = "checking";
+            AppAbout.StartUpdateCheck();
+            Poll();
+        }
+        catch
+        {
+            State = "idle";
+        }
+    }
+
+    public bool Poll()
+    {
+        string raw;
+        try
+        {
+            raw = AppAbout.PollUpdateStatusJson();
+        }
+        catch
+        {
+            return false;
+        }
+
+        if (string.IsNullOrEmpty(raw) || string.Equals(raw, _lastRawJson, StringComparison.Ordinal))
+            return false;
+
+        _lastRawJson = raw;
+        try
+        {
+            using var doc = JsonDocument.Parse(raw);
+            var root = doc.RootElement;
+            string nextState = ReadStr(root, "state") ?? State;
+            bool nextHasUpdate = root.TryGetProperty("hasUpdate", out var hu) && hu.ValueKind == JsonValueKind.True;
+            string nextCur = ReadStr(root, "currentVersion") ?? CurrentVersion;
+            string nextLatest = ReadStr(root, "latestVersion") ?? "";
+            string nextTag = ReadStr(root, "releaseTag") ?? "";
+            string nextRoute = ReadStr(root, "routeLabel") ?? RouteLabel;
+            bool nextPreferCnb = !root.TryGetProperty("preferCnb", out var pc) || pc.ValueKind != JsonValueKind.False;
+            string nextMsg = ReadStr(root, "message") ?? "";
+
+            bool changed =
+                !string.Equals(State, nextState, StringComparison.Ordinal) ||
+                HasUpdate != nextHasUpdate ||
+                !string.Equals(LatestVersion, nextLatest, StringComparison.Ordinal) ||
+                !string.Equals(ReleaseTag, nextTag, StringComparison.Ordinal) ||
+                !string.Equals(Message, nextMsg, StringComparison.Ordinal);
+
+            State = nextState;
+            HasUpdate = nextHasUpdate;
+            if (!string.IsNullOrEmpty(nextCur)) CurrentVersion = nextCur;
+            LatestVersion = nextLatest;
+            ReleaseTag = nextTag;
+            if (!string.IsNullOrEmpty(nextRoute)) RouteLabel = nextRoute;
+            PreferCnb = nextPreferCnb;
+            Message = nextMsg;
+            return changed;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public bool InstallViaSideStore()
+    {
+        string tag = !string.IsNullOrWhiteSpace(ReleaseTag)
+            ? ReleaseTag
+            : (!string.IsNullOrWhiteSpace(LatestVersion) ? "v" + LatestVersion.TrimStart('v', 'V') : "");
+        if (string.IsNullOrWhiteSpace(tag)) return false;
+        return AppAbout.InstallUpdateViaSideStore(tag, PreferCnb) != 0;
+    }
+
+    private static string? ReadStr(JsonElement obj, string prop) =>
+        obj.TryGetProperty(prop, out var el) && el.ValueKind == JsonValueKind.String ? el.GetString() : null;
 }
 
 /// <summary>
@@ -127,6 +308,8 @@ public sealed class SteaMuxArtCache
         _cacheFolder = System.IO.Path.Combine(launcherFolder, "steamux-art");
         try { System.IO.Directory.CreateDirectory(_cacheFolder); } catch { }
     }
+
+    public bool HasInflight => _inflight.Count > 0;
 
     public Texture2D? TryGetOrFetch(uint appId, bool hero, Action onLoaded)
     {
@@ -223,19 +406,51 @@ public sealed class SteaMuxArtCache
 }
 
 /// <summary>
-/// Imports a user-provided Steam game ZIP archive into Documents/game using GameLayout.Files
-/// without hardcoding any game assembly name.
+/// Generalized Steam game ZIP archive importer for all 3 open-source engine games:
+/// - 2868840 (Slay the Spire 2): validates against GameLayout.Files without hardcoding any game assembly name.
+/// - 413150 (Stardew Valley): validates Stardew Valley.dll + Content/ tree and strips outer wrapper folder.
+/// - 1942280 (Brotato): validates Brotato.pck and automatically merges any bundled DLC .pck files (e.g. *Abyssal*.pck).
 /// </summary>
 public static class SteaMuxGameZipImporter
 {
     public static (bool Ok, string Message, int ExtractedCount) ImportArchive(string archivePath, string gameFolder, CancellationToken cancel)
     {
+        var (ok, msg, count, _) = ImportArchive(2868840, archivePath, gameFolder, cancel);
+        return (ok, msg, count);
+    }
+
+    public static (bool Ok, string Message, int ExtractedCount, IReadOnlyList<string> MergedDlcPacks) ImportArchive(
+        uint appId,
+        string archivePath,
+        string targetFolder,
+        CancellationToken cancel)
+    {
         using var zip = ZipFile.OpenRead(archivePath);
         var entries = zip.Entries
             .Where(e => !string.IsNullOrEmpty(e.Name))
-            .Select(e => (Entry: e, Norm: e.FullName.Replace('\\', '/').TrimStart('/')))
+            .Select(e => (Entry: e, Norm: NormalizeArchivePath(e.FullName)))
+            .Where(e => e.Norm != null)
+            .Select(e => (e.Entry, Norm: e.Norm!))
             .ToList();
 
+        if (entries.Count == 0)
+            return (false, "所选压缩包为空或路径格式无效。", 0, []);
+
+        if (appId == 2868840)
+            return ImportSpire2(entries, targetFolder, cancel);
+        if (appId == 413150)
+            return ImportStardewValley(entries, targetFolder, cancel);
+        if (appId == 1942280)
+            return ImportBrotato(entries, targetFolder, cancel);
+
+        return (false, "暂不支持该游戏的压缩包结构。", 0, []);
+    }
+
+    private static (bool Ok, string Message, int ExtractedCount, IReadOnlyList<string> MergedDlcPacks) ImportSpire2(
+        List<(ZipArchiveEntry Entry, string Norm)> entries,
+        string gameFolder,
+        CancellationToken cancel)
+    {
         var resolved = new List<(ZipArchiveEntry Entry, string TargetRelative)>();
         foreach (var spec in GameLayout.Files)
         {
@@ -249,33 +464,123 @@ public static class SteaMuxGameZipImporter
             if (match.Entry == null)
             {
                 if (!spec.Optional)
-                    return (false, $"压缩包中缺少正版游戏文件：{fileName}。请将电脑 Steam 目录下的完整游戏文件夹打包为 ZIP 后重试。", 0);
+                    return (false, $"压缩包中缺少正版游戏文件：{fileName}。请将电脑 Steam 目录下的完整游戏文件夹打包为 ZIP 后重试。", 0, []);
                 continue;
             }
             resolved.Add((match.Entry, spec.GamePath));
         }
 
-        string staging = gameFolder.TrimEnd(System.IO.Path.DirectorySeparatorChar) + ".import-staging";
+        ExtractAtomically(resolved, gameFolder, cancel);
+        return (true, $"已校验并导入 {resolved.Count} 个正版游戏核心文件。", resolved.Count, []);
+    }
+
+    private static (bool Ok, string Message, int ExtractedCount, IReadOnlyList<string> MergedDlcPacks) ImportStardewValley(
+        List<(ZipArchiveEntry Entry, string Norm)> entries,
+        string depotFolder,
+        CancellationToken cancel)
+    {
+        var dllMatch = entries.FirstOrDefault(e =>
+            string.Equals(System.IO.Path.GetFileName(e.Norm), "Stardew Valley.dll", StringComparison.OrdinalIgnoreCase));
+        if (dllMatch.Entry == null)
+        {
+            return (false, "压缩包中未找到 Stardew Valley.dll。请将电脑 Steam 目录下完整的 Stardew Valley 文件夹打包为 ZIP 后重试。", 0, []);
+        }
+
+        string rootPrefix = GetParentPrefix(dllMatch.Norm);
+        bool hasContent = entries.Any(e =>
+        {
+            string rel = StripPrefix(e.Norm, rootPrefix);
+            return rel.StartsWith("Content/", StringComparison.OrdinalIgnoreCase);
+        });
+        if (!hasContent)
+        {
+            return (false, "压缩包中缺少 Content/ 游戏资源目录。请打包完整的《星露谷物语》正版目录后重试。", 0, []);
+        }
+
+        var resolved = entries
+            .Where(e => rootPrefix.Length == 0 || e.Norm.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
+            .Select(e => (e.Entry, StripPrefix(e.Norm, rootPrefix)))
+            .Where(pair => pair.Item2.Length > 0)
+            .ToList();
+
+        ExtractAtomically(resolved, depotFolder, cancel);
+        return (true, $"已校验并导入《星露谷物语》正版目录（共 {resolved.Count} 个文件）。", resolved.Count, []);
+    }
+
+    private static (bool Ok, string Message, int ExtractedCount, IReadOnlyList<string> MergedDlcPacks) ImportBrotato(
+        List<(ZipArchiveEntry Entry, string Norm)> entries,
+        string depotFolder,
+        CancellationToken cancel)
+    {
+        var pckMatch = entries.FirstOrDefault(e =>
+            string.Equals(System.IO.Path.GetFileName(e.Norm), "Brotato.pck", StringComparison.OrdinalIgnoreCase));
+        if (pckMatch.Entry == null)
+        {
+            return (false, "压缩包中未找到 Brotato.pck。请将电脑 Steam 目录下完整的 Brotato 文件夹打包为 ZIP 后重试。", 0, []);
+        }
+
+        string rootPrefix = GetParentPrefix(pckMatch.Norm);
+        var resolved = new List<(ZipArchiveEntry Entry, string TargetRelative)>();
+        var dlcPacks = new List<string>();
+
+        foreach (var (entry, norm) in entries)
+        {
+            string rel = StripPrefix(norm, rootPrefix);
+            string fileName = System.IO.Path.GetFileName(norm);
+            if (rootPrefix.Length == 0 || norm.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                if (rel.Length == 0) continue;
+                resolved.Add((entry, rel));
+                if (fileName.EndsWith(".pck", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(fileName, "Brotato.pck", StringComparison.OrdinalIgnoreCase))
+                {
+                    dlcPacks.Add(fileName);
+                }
+            }
+            else if (fileName.EndsWith(".pck", StringComparison.OrdinalIgnoreCase) &&
+                     (fileName.Contains("Abyssal", StringComparison.OrdinalIgnoreCase) ||
+                      fileName.Contains("dlc", StringComparison.OrdinalIgnoreCase) ||
+                      fileName.Contains("Brotato", StringComparison.OrdinalIgnoreCase)))
+            {
+                resolved.Add((entry, fileName));
+                if (!string.Equals(fileName, "Brotato.pck", StringComparison.OrdinalIgnoreCase))
+                    dlcPacks.Add(fileName);
+            }
+        }
+
+        var distinctDlc = dlcPacks.Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).ToList();
+        ExtractAtomically(resolved, depotFolder, cancel);
+        string dlcSuffix = distinctDlc.Count > 0 ? $"，并自动合入 {distinctDlc.Count} 个 DLC 扩展包" : "";
+        return (true, $"已校验并导入《土豆兄弟》正版资源（共 {resolved.Count} 个文件{dlcSuffix}）。", resolved.Count, distinctDlc);
+    }
+
+    private static void ExtractAtomically(
+        List<(ZipArchiveEntry Entry, string TargetRelative)> resolved,
+        string destinationFolder,
+        CancellationToken cancel)
+    {
+        string staging = destinationFolder.TrimEnd(System.IO.Path.DirectorySeparatorChar) + ".import-staging";
         if (System.IO.Directory.Exists(staging)) System.IO.Directory.Delete(staging, recursive: true);
         System.IO.Directory.CreateDirectory(staging);
 
         try
         {
+            string rootFull = System.IO.Path.GetFullPath(staging) + System.IO.Path.DirectorySeparatorChar;
             foreach (var (entry, rel) in resolved)
             {
                 cancel.ThrowIfCancellationRequested();
                 string dest = System.IO.Path.GetFullPath(System.IO.Path.Combine(staging, rel));
-                string rootFull = System.IO.Path.GetFullPath(staging) + System.IO.Path.DirectorySeparatorChar;
                 if (!dest.StartsWith(rootFull, StringComparison.Ordinal))
                     throw new System.IO.InvalidDataException("压缩包路径越界，已拒绝导入。");
                 System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(dest)!);
                 entry.ExtractToFile(dest, overwrite: true);
             }
 
-            if (System.IO.Directory.Exists(gameFolder)) System.IO.Directory.Delete(gameFolder, recursive: true);
-            System.IO.Directory.Move(staging, gameFolder);
-            DeviceStorage.ExcludeFromBackup(gameFolder);
-            return (true, $"已校验并导入 {resolved.Count} 个正版游戏核心文件。", resolved.Count);
+            string? parent = System.IO.Path.GetDirectoryName(destinationFolder);
+            if (!string.IsNullOrEmpty(parent)) System.IO.Directory.CreateDirectory(parent);
+            if (System.IO.Directory.Exists(destinationFolder)) System.IO.Directory.Delete(destinationFolder, recursive: true);
+            System.IO.Directory.Move(staging, destinationFolder);
+            DeviceStorage.ExcludeFromBackup(destinationFolder);
         }
         catch
         {
@@ -283,6 +588,26 @@ public static class SteaMuxGameZipImporter
             throw;
         }
     }
+
+    private static string? NormalizeArchivePath(string raw)
+    {
+        string norm = raw.Replace('\\', '/').TrimStart('/');
+        if (norm.Length == 0 || norm.Contains(':') || norm.Contains('\0')) return null;
+        string[] parts = norm.Split('/');
+        if (parts.Any(p => p is ".." or "." or "")) return null;
+        return norm;
+    }
+
+    private static string GetParentPrefix(string normPath)
+    {
+        int slash = normPath.LastIndexOf('/');
+        return slash >= 0 ? normPath[..(slash + 1)] : "";
+    }
+
+    private static string StripPrefix(string normPath, string prefix) =>
+        prefix.Length > 0 && normPath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+            ? normPath[prefix.Length..]
+            : normPath;
 }
 
 public static class SteaMuxExternalLinks
@@ -290,4 +615,6 @@ public static class SteaMuxExternalLinks
     public static void OpenSteamStore(uint appId) => AppAbout.RequestAppStorePage(appId);
 
     public static void OpenNexusMods(uint appId) => AppAbout.RequestNexusModsPage(appId);
+
+    public static void OpenReleases() => AppAbout.RequestReleasesPage();
 }

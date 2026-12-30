@@ -468,6 +468,15 @@ def build_app(unsigned: bool) -> None:
 def write_main_pack(host_pack: Path, output: Path) -> None:
     files = dict(godot_pack.read_pack(host_pack))
     files["project.binary"] = library.game_mount_settings(files["project.binary"])
+    cjk_font = ROOT / "src/STS2Mobile.FullGame/fonts/SteaMuxCJK.otf"
+    if cjk_font.is_file():
+        files["fonts/SteaMuxCJK.otf"] = cjk_font.read_bytes()
+    cjk_ofl = ROOT / "src/STS2Mobile.FullGame/fonts/SteaMuxCJK-OFL.txt"
+    if cjk_ofl.is_file():
+        files["fonts/SteaMuxCJK-OFL.txt"] = cjk_ofl.read_bytes()
+    brand_icon = ROOT.parents[1] / "assets/icon-1024-rgb.png"
+    if brand_icon.is_file():
+        files["assets/steamux-brand-icon.png"] = brand_icon.read_bytes()
     with output.open("wb") as stream:
         godot_pack.write_pack(stream, files.items())
 

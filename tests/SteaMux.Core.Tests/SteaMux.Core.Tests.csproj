@@ -13,5 +13,6 @@
     <ProjectReference Include="..\..\adapters\SteaMux.Adapters.Stardew\SteaMux.Adapters.Stardew.csproj" />
     <ProjectReference Include="..\..\adapters\SteaMux.Adapters.CardSurvival\SteaMux.Adapters.CardSurvival.csproj" />
     <ProjectReference Include="..\..\adapters\SteaMux.Adapters.DontStarveTogether\SteaMux.Adapters.DontStarveTogether.csproj" />
+    <ProjectReference Include="..\..\adapters\SteaMux.Adapters.Brotato\SteaMux.Adapters.Brotato.csproj" />
   </ItemGroup>
 </Project>

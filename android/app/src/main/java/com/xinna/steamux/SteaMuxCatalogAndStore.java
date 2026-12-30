@@ -19,15 +19,20 @@ import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Date;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
@@ -35,14 +40,26 @@ import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
 
 /**
- * 100% De-Mocked SteaMux Android Store:
- * - Zero fake pre-installed or pre-owned hardcoded IDs!
- * - Real PackageManager inspection for STS2 Godot 4.5.1 Mono Android runtime (com.godot.game)
- *   + on-demand HTTPS downloader with mirror fallback.
- * - Real local save sets (Standard vs Modded), 10-slot backup & restore, ZIP save/game/mod import & export.
- * - Real Steam session vault (Android Keystore AES-256-GCM) + live Steam Workshop search.
+ * 100% De-Mocked SteaMux v1.0.1 Android 5-Game Catalog, Multi-DLC Merger & Runtime Inspector:
+ * 1. 2868840 《杀戮尖塔 2》: com.godot.game Godot 4.5.1 Mono runtime check/download + GDPC v3 & sts2.dll check.
+ * 2. 413150  《星露谷物语》: PackageManager detection for SMAPI Android / Stardew runners
+ *    (abc.smapi.gameloader, com.zane.stardewvalley, io.github.cinderbox) + Stardew Valley.dll & Content/
+ *    validation + real SMAPI manifest.json Mod parser.
+ * 3. 2868860 《卡牌生存：奇幻森林》: real Assembly-CSharp.dll + globalgamemanagers Unity 2019.4 SerializedFile
+ *    header inspection & Android(13) target retargeting in isolated runtime-cache/ + CSFFModFramework /
+ *    BepInEx plugins/ Mod ZIP installer + .json / .zip save backup, import & export.
+ * 4. 1942280 《土豆兄弟》: real Brotato.pck (GDPC v1, Godot 3.5) inspection + automatic multi-DLC .pck
+ *    (*Abyssal*.pck, *NewDawn*.pck, *dlc*.pck) discovery & merge into games/1942280/depot/ with
+ *    steamux-merged-dlcs.json manifest + Workshop search + :engine_brotato handoff.
+ * 5. 322330  《饥荒联机版》: Workshop search + modinfo.lua Mod ZIP parser + Cluster/local/ZIP saves.
  */
 public final class SteaMuxCatalogAndStore {
+
+    public static final int APP_STS2 = 2868840;
+    public static final int APP_STARDEW = 413150;
+    public static final int APP_CARD_SURVIVAL = 2868860;
+    public static final int APP_BROTATO = 1942280;
+    public static final int APP_DST = 322330;
 
     public static final String STS2_ENGINE_PACKAGE = "com.godot.game";
     public static final String[] STS2_ENGINE_APK_URLS = new String[]{
@@ -50,32 +67,67 @@ public final class SteaMuxCatalogAndStore {
             "https://ghfast.top/https://github.com/ModinMobileSTS/Sts2MobileLauncher/releases/download/v0.1.16-fix/sts2-re-v0.1.16-fix-importer.apk"
     };
 
+    public static final String[] STARDEW_RUNNER_PACKAGES = new String[]{
+            "abc.smapi.gameloader",
+            "com.zane.stardewvalley",
+            "io.github.cinderbox",
+            "com.chucklefish.stardewvalley"
+    };
+
+    public static final String[] BROTATO_RUNNER_PACKAGES = new String[]{
+            "org.godotengine.brotato",
+            "com.blobfish.brotato"
+    };
+
+    public static final String[] PC_CONTAINER_PACKAGES = new String[]{
+            "com.winlator"
+    };
+
+    public static final String MERGED_DLC_MANIFEST_NAME = "steamux-merged-dlcs.json";
+
     public static final int LAYOUT_POSTER_WALL = 0;
     public static final int LAYOUT_BANNER_ICONS = 1;
 
     public static final class GameSpec {
         public final int appId;
         public final String titleZh;
+        public final String shortGridTitleZh;
         public final String titleEn;
         public final String genreSubtitle;
         public final String sizeEstimate;
         public final int accentColor;
         public final String processName;
         public final Class<?> hostActivityClass;
-        public final boolean sts2Primary;
+        public final boolean androidExclusiveBadgeInGrid;
+        public final String dependencyTitleZh;
+        public final String dependencyDescZh;
 
-        public GameSpec(int appId, String titleZh, String titleEn, String genreSubtitle,
-                        String sizeEstimate, int accentColor, String processName,
-                        Class<?> hostActivityClass, boolean sts2Primary) {
+        public GameSpec(
+                int appId,
+                String titleZh,
+                String shortGridTitleZh,
+                String titleEn,
+                String genreSubtitle,
+                String sizeEstimate,
+                int accentColor,
+                String processName,
+                Class<?> hostActivityClass,
+                boolean androidExclusiveBadgeInGrid,
+                String dependencyTitleZh,
+                String dependencyDescZh
+        ) {
             this.appId = appId;
             this.titleZh = titleZh;
+            this.shortGridTitleZh = shortGridTitleZh;
             this.titleEn = titleEn;
             this.genreSubtitle = genreSubtitle;
             this.sizeEstimate = sizeEstimate;
             this.accentColor = accentColor;
             this.processName = processName;
             this.hostActivityClass = hostActivityClass;
-            this.sts2Primary = sts2Primary;
+            this.androidExclusiveBadgeInGrid = androidExclusiveBadgeInGrid;
+            this.dependencyTitleZh = dependencyTitleZh;
+            this.dependencyDescZh = dependencyDescZh;
         }
     }
 
@@ -84,14 +136,48 @@ public final class SteaMuxCatalogAndStore {
         public final String name;
         public final String version;
         public final String source;
+        public final String requiredFramework;
         public boolean enabled;
 
-        public ModItem(String id, String name, String version, String source, boolean enabled) {
+        public ModItem(String id, String name, String version, String source, String requiredFramework, boolean enabled) {
             this.id = id;
             this.name = name;
             this.version = version;
             this.source = source;
+            this.requiredFramework = requiredFramework != null ? requiredFramework : "";
             this.enabled = enabled;
+        }
+    }
+
+    public static final class MergedDlcEntry {
+        public final int dlcAppId;
+        public final String titleZh;
+        public final String fileName;
+        public final long sizeBytes;
+        public final String sha256;
+        public final String engineVersion;
+
+        public MergedDlcEntry(int dlcAppId, String titleZh, String fileName, long sizeBytes, String sha256, String engineVersion) {
+            this.dlcAppId = dlcAppId;
+            this.titleZh = titleZh;
+            this.fileName = fileName;
+            this.sizeBytes = sizeBytes;
+            this.sha256 = sha256;
+            this.engineVersion = engineVersion;
+        }
+    }
+
+    public static final class DepotInspection {
+        public final boolean valid;
+        public final String headline;
+        public final String detail;
+        public final List<MergedDlcEntry> mergedDlcs;
+
+        public DepotInspection(boolean valid, String headline, String detail, List<MergedDlcEntry> mergedDlcs) {
+            this.valid = valid;
+            this.headline = headline;
+            this.detail = detail;
+            this.mergedDlcs = mergedDlcs != null ? mergedDlcs : Collections.<MergedDlcEntry>emptyList();
         }
     }
 
@@ -131,11 +217,13 @@ public final class SteaMuxCatalogAndStore {
         public final int fileCount;
         public final long totalBytes;
         public final boolean hasModded;
+        public final boolean singleJsonFile;
 
-        public ZipSaveInspection(int fileCount, long totalBytes, boolean hasModded) {
+        public ZipSaveInspection(int fileCount, long totalBytes, boolean hasModded, boolean singleJsonFile) {
             this.fileCount = fileCount;
             this.totalBytes = totalBytes;
             this.hasModded = hasModded;
+            this.singleJsonFile = singleJsonFile;
         }
     }
 
@@ -171,16 +259,71 @@ public final class SteaMuxCatalogAndStore {
 
     private static List<GameSpec> buildCatalog() {
         List<GameSpec> list = new ArrayList<>();
-        list.add(new GameSpec(2868840, "杀戮尖塔 2", "Slay the Spire 2", "卡牌构筑 · Roguelike", "2.4 GB",
-                0xFF2ECC8F, ":engine_sts2", IsolatedEngineActivities.Sts2EngineActivity.class, true));
-        list.add(new GameSpec(413150, "星露谷物语", "Stardew Valley", "农场模拟 · 角色扮演", "680 MB",
-                0xFF34D399, ":engine_sdv", IsolatedEngineActivities.StardewEngineActivity.class, false));
-        list.add(new GameSpec(2868860, "卡牌生存：奇幻森林", "Card Survival: Fantasy Forest", "硬核生存 · 卡牌模拟", "1.1 GB",
-                0xFF38BDF8, ":engine_csff", IsolatedEngineActivities.CardSurvivalEngineActivity.class, false));
-        list.add(new GameSpec(1942280, "土豆兄弟", "Brotato", "竞技场射击 · 轻度肉鸽", "260 MB",
-                0xFFA78BFA, ":engine_sts2", IsolatedEngineActivities.Sts2EngineActivity.class, false));
-        list.add(new GameSpec(322330, "饥荒联机版", "Don't Starve Together", "多人联机 · 荒野生存", "3.2 GB",
-                0xFFF59E0B, ":engine_dst", IsolatedEngineActivities.DstEngineActivity.class, false));
+        list.add(new GameSpec(
+                APP_STS2,
+                "杀戮尖塔 2",
+                "杀戮尖塔 2",
+                "Slay the Spire 2",
+                "卡牌构筑 · Roguelike",
+                "2.4 GB",
+                0xFF23C48E,
+                ":engine_sts2",
+                IsolatedEngineActivities.Sts2EngineActivity.class,
+                false,
+                "BaseLib",
+                "随已启用工坊 Mod 自动挂载 · 卡牌直触常驻"));
+        list.add(new GameSpec(
+                APP_STARDEW,
+                "星露谷物语",
+                "星露谷物语",
+                "Stardew Valley",
+                "农场模拟 · 角色扮演",
+                "680 MB",
+                0xFF34D399,
+                ":engine_sdv",
+                IsolatedEngineActivities.StardewEngineActivity.class,
+                false,
+                "SMAPI 4.5.2 & Content Patcher",
+                "自动识别 manifest.json 依赖 · 农场网格直触常驻"));
+        list.add(new GameSpec(
+                APP_CARD_SURVIVAL,
+                "卡牌生存：奇幻森林",
+                "奇幻森林",
+                "Card Survival: Fantasy Forest",
+                "硬核生存 · 卡牌模拟",
+                "1.4 GB",
+                0xFF38BDF8,
+                ":engine_csff",
+                IsolatedEngineActivities.CardSurvivalEngineActivity.class,
+                false,
+                "CSFFModFramework & BepInEx 5.4",
+                "隔离重定向 Unity 2019.4 Android 头 · 自动挂载 plugins/"));
+        list.add(new GameSpec(
+                APP_BROTATO,
+                "土豆兄弟",
+                "土豆兄弟",
+                "Brotato",
+                "竞技场射击 · 多 DLC 合包",
+                "380 MB",
+                0xFFA78BFA,
+                ":engine_brotato",
+                IsolatedEngineActivities.BrotatoEngineActivity.class,
+                false,
+                "ModLoader & 多 DLC 自动合包器",
+                "自动发现并合并深海魔怪等 .pck · 左半屏浮动摇杆常驻"));
+        list.add(new GameSpec(
+                APP_DST,
+                "饥荒联机版",
+                "饥荒联机版",
+                "Don't Starve Together",
+                "多人联机 · 荒野生存",
+                "3.2 GB",
+                0xFFF59E0B,
+                ":engine_dst",
+                IsolatedEngineActivities.DstEngineActivity.class,
+                true,
+                "Klei Lua ModOverrides 桥接器",
+                "解析 modinfo.lua 并同步 PC 联机工坊配置"));
         return Collections.unmodifiableList(list);
     }
 
@@ -193,6 +336,25 @@ public final class SteaMuxCatalogAndStore {
             if (g.appId == appId) return g;
         }
         return catalog.get(0);
+    }
+
+    public GameSpec getHeroFeaturedGame() {
+        int recentId = prefs.getInt("last_launched_app_id", APP_STS2);
+        GameSpec candidate = findGame(recentId);
+        if (isInstalled(candidate.appId)) {
+            return candidate;
+        }
+        for (GameSpec g : catalog) {
+            if (isInstalled(g.appId)) return g;
+        }
+        return catalog.get(0);
+    }
+
+    public void recordGameLaunched(int appId) {
+        prefs.edit()
+                .putInt("last_launched_app_id", appId)
+                .putLong("last_played_ms_" + appId, System.currentTimeMillis())
+                .apply();
     }
 
     public List<GameSpec> getGamesFiltered(boolean installedOnly) {
@@ -212,7 +374,6 @@ public final class SteaMuxCatalogAndStore {
         return n;
     }
 
-    // Layout & Download Prefs
     public int getLayoutMode() {
         return prefs.getInt("layout_mode", LAYOUT_POSTER_WALL);
     }
@@ -237,51 +398,456 @@ public final class SteaMuxCatalogAndStore {
         prefs.edit().putBoolean("ask_cellular", val).apply();
     }
 
-    // Real Install & STS2 Engine Package Detection
-    public boolean isSts2EngineApkInstalled() {
+    // =========================================================================
+    // Real PackageManager Detection for Per-Game Native Runners
+    // =========================================================================
+    public String detectInstalledPackage(String[] candidatePackages) {
+        PackageManager pm = appContext.getPackageManager();
+        for (String pkg : candidatePackages) {
+            try {
+                PackageInfo info = pm.getPackageInfo(pkg, 0);
+                if (info != null) return pkg;
+            } catch (PackageManager.NameNotFoundException ignored) {}
+        }
+        return null;
+    }
+
+    public String getPackageVersionNameOrNull(String pkg) {
+        if (pkg == null || pkg.isEmpty()) return null;
         try {
-            PackageInfo info = appContext.getPackageManager().getPackageInfo(STS2_ENGINE_PACKAGE, 0);
-            return info != null;
-        } catch (PackageManager.NameNotFoundException e) {
-            return false;
+            PackageInfo info = appContext.getPackageManager().getPackageInfo(pkg, 0);
+            return info != null && info.versionName != null ? info.versionName : "已安装";
+        } catch (Throwable ignored) {
+            return null;
         }
     }
 
+    public boolean isSts2EngineApkInstalled() {
+        return detectInstalledPackage(new String[]{STS2_ENGINE_PACKAGE}) != null;
+    }
+
     public String getSts2EngineVersionName() {
-        try {
-            PackageInfo info = appContext.getPackageManager().getPackageInfo(STS2_ENGINE_PACKAGE, 0);
-            return info != null && info.versionName != null ? info.versionName : "0.1.16-fix";
-        } catch (Exception e) {
-            return null;
-        }
+        return getPackageVersionNameOrNull(STS2_ENGINE_PACKAGE);
     }
 
     public Intent getSts2EngineLaunchIntent() {
         return appContext.getPackageManager().getLaunchIntentForPackage(STS2_ENGINE_PACKAGE);
     }
 
+    public String detectStardewRunnerPackage() {
+        return detectInstalledPackage(STARDEW_RUNNER_PACKAGES);
+    }
+
+    public String detectBrotatoRunnerPackage() {
+        return detectInstalledPackage(BROTATO_RUNNER_PACKAGES);
+    }
+
+    public String detectPcContainerPackage() {
+        return detectInstalledPackage(PC_CONTAINER_PACKAGES);
+    }
+
+    public Intent getRunnerLaunchIntentForGame(int appId) {
+        PackageManager pm = appContext.getPackageManager();
+        String pkg = null;
+        if (appId == APP_STS2) {
+            pkg = detectInstalledPackage(new String[]{STS2_ENGINE_PACKAGE});
+        } else if (appId == APP_STARDEW) {
+            pkg = detectStardewRunnerPackage();
+        } else if (appId == APP_BROTATO) {
+            pkg = detectBrotatoRunnerPackage();
+        } else if (appId == APP_CARD_SURVIVAL || appId == APP_DST) {
+            pkg = detectPcContainerPackage();
+        }
+        return pkg != null ? pm.getLaunchIntentForPackage(pkg) : null;
+    }
+
+    // =========================================================================
+    // Isolated Game Directories (games/<appId>/depot + backward-compat game/)
+    // =========================================================================
     public File gameRoot(int appId) {
         return new File(appContext.getFilesDir(), "games/" + appId);
     }
 
-    public File gamePayloadDir(int appId) {
-        return new File(gameRoot(appId), "game");
+    public File gameDepotDir(int appId) {
+        File depot = new File(gameRoot(appId), "depot");
+        if (hasAnyFiles(depot)) {
+            return depot;
+        }
+        File legacy = new File(gameRoot(appId), "game");
+        if (hasAnyFiles(legacy)) {
+            return legacy;
+        }
+        return depot;
     }
 
-    public boolean hasLocalGamePayload(int appId) {
-        File dir = gamePayloadDir(appId);
-        File[] children = dir.listFiles();
+    public File gamePayloadDir(int appId) {
+        return gameDepotDir(appId);
+    }
+
+    public File runtimeCacheDir(int appId) {
+        File d = new File(gameRoot(appId), "runtime-cache");
+        if (!d.exists()) d.mkdirs();
+        return d;
+    }
+
+    private static boolean hasAnyFiles(File dir) {
+        File[] children = dir != null ? dir.listFiles() : null;
         return children != null && children.length > 0;
     }
 
+    public boolean hasLocalGamePayload(int appId) {
+        return hasAnyFiles(new File(gameRoot(appId), "depot"))
+                || hasAnyFiles(new File(gameRoot(appId), "game"));
+    }
+
     public boolean isInstalled(int appId) {
-        if (appId == 2868840) {
+        if (appId == APP_STS2) {
             return isSts2EngineApkInstalled() || hasLocalGamePayload(appId);
+        }
+        if (appId == APP_STARDEW) {
+            return detectStardewRunnerPackage() != null || hasLocalGamePayload(appId);
         }
         return hasLocalGamePayload(appId);
     }
 
+    public String buildPosterCardSubtitle(GameSpec game) {
+        boolean installed = isInstalled(game.appId);
+        if (!installed) {
+            return "未下载 · " + game.sizeEstimate;
+        }
+        List<ModItem> mods = listInstalledMods(game.appId);
+        int enabledMods = 0;
+        for (ModItem m : mods) {
+            if (m.enabled) enabledMods++;
+        }
+        if (game.appId == APP_BROTATO) {
+            List<MergedDlcEntry> dlcs = readMergedDlcs(APP_BROTATO);
+            if (!dlcs.isEmpty()) {
+                return "已安装 · " + dlcs.size() + " 个 DLC";
+            }
+        }
+        if (isModsMasterEnabled(game.appId) && enabledMods > 0) {
+            return "已安装 · " + enabledMods + " 个 Mod";
+        }
+        if (!mods.isEmpty()) {
+            return "已安装 · " + mods.size() + " 个 Mod";
+        }
+        return "已安装 · 本地保存";
+    }
+
+    // =========================================================================
+    // Real Per-Game Binary Depot Inspection, Unity Retargeting & Multi-DLC Merge
+    // =========================================================================
+    public DepotInspection inspectGameDepotAndRuntime(int appId) {
+        File depot = gameDepotDir(appId);
+        if (appId == APP_STS2) {
+            String ver = getSts2EngineVersionName();
+            File pck = findFirstFileBySuffix(depot, ".pck");
+            File dll = findFirstFileNamed(depot, "sts2.dll");
+            String pckNote = pck != null ? inspectGodotPackSummary(pck, 4, 5) : "未导入本地 .pck";
+            boolean ok = ver != null || (pck != null && dll != null && hasPeHeader(dll));
+            return new DepotInspection(ok,
+                    ver != null ? ("Godot 4.5.1 + Mono 运行时 (" + ver + ") 已就绪") : pckNote,
+                    "隔离进程 :engine_sts2 · " + pckNote,
+                    Collections.<MergedDlcEntry>emptyList());
+        }
+
+        if (appId == APP_STARDEW) {
+            String runnerPkg = detectStardewRunnerPackage();
+            File sdvDll = findFirstFileNamed(depot, "Stardew Valley.dll");
+            File contentDir = findFirstDirNamed(depot, "Content");
+            boolean dllOk = sdvDll != null && hasPeHeader(sdvDll);
+            boolean contentOk = contentDir != null && contentDir.isDirectory();
+            boolean ok = runnerPkg != null || (dllOk && contentOk);
+            String runnerDesc = runnerPkg != null
+                    ? ("已检测到安卓运行器 " + runnerPkg)
+                    : "未检测到外部 SMAPI 安卓运行器（支持本地正版仓库校验与模组管理）";
+            String depotDesc = (dllOk && contentOk)
+                    ? "Stardew Valley.dll (.NET PE) + Content/ 校验通过"
+                    : "待导入 Stardew Valley.dll 与 Content/ 正版目录";
+            return new DepotInspection(ok, runnerDesc, depotDesc, Collections.<MergedDlcEntry>emptyList());
+        }
+
+        if (appId == APP_CARD_SURVIVAL) {
+            File csDll = findFirstFileNamed(depot, "Assembly-CSharp.dll");
+            File ggm = findFirstFileNamed(depot, "globalgamemanagers");
+            boolean dllOk = csDll != null && hasPeHeader(csDll);
+            String unitySummary = "待导入 Managed/Assembly-CSharp.dll 与 globalgamemanagers";
+            boolean ggmOk = false;
+            if (ggm != null && ggm.isFile()) {
+                String retargeted = inspectAndRetargetUnityGlobalGameManagers(ggm, runtimeCacheDir(APP_CARD_SURVIVAL));
+                if (retargeted != null) {
+                    ggmOk = true;
+                    unitySummary = "Unity " + retargeted + " 已隔离重定向至 Android(13) 缓存";
+                } else {
+                    unitySummary = "globalgamemanagers 头部格式异常";
+                }
+            }
+            File bepPlugins = new File(new File(gameRoot(APP_CARD_SURVIVAL), "mods"), "BepInEx/plugins");
+            int pluginDlls = countFilesWithSuffix(bepPlugins, ".dll");
+            String detail = unitySummary + (dllOk ? " · Assembly-CSharp.dll 校验通过" : "")
+                    + (pluginDlls > 0 ? (" · 已挂载 " + pluginDlls + " 个 BepInEx 插件 DLL") : "");
+            return new DepotInspection(dllOk && ggmOk, unitySummary, detail, Collections.<MergedDlcEntry>emptyList());
+        }
+
+        if (appId == APP_BROTATO) {
+            List<MergedDlcEntry> merged = scanAndMergeBrotatoDlcs();
+            File mainPck = findFirstFileNamed(depot, "Brotato.pck");
+            if (mainPck == null) {
+                mainPck = findPrimaryNonDlcPck(depot);
+            }
+            boolean ok = false;
+            String pckHeadline = "待导入 Brotato.pck (Godot 3.5 GDPC v1)";
+            if (mainPck != null && mainPck.isFile()) {
+                String check = inspectGodotPackSummary(mainPck, 3, 5);
+                ok = check.contains("校验通过");
+                pckHeadline = check;
+            }
+            String dlcNote = merged.isEmpty()
+                    ? "可随时导入深海魔怪 (Abyssal Terrors) 等正版 DLC .pck 自动合包"
+                    : ("已合并 " + merged.size() + " 个 DLC (" + joinDlcTitles(merged) + ") · 左半屏浮动摇杆就绪");
+            return new DepotInspection(ok, pckHeadline, dlcNote, merged);
+        }
+
+        if (appId == APP_DST) {
+            File verTxt = findFirstFileNamed(depot, "version.txt");
+            File exe = findFirstFileNamed(depot, "dontstarve_steam_x64.exe");
+            boolean ok = verTxt != null && exe != null && hasPeHeader(exe);
+            String buildVer = "未知构建";
+            if (verTxt != null) {
+                try { buildVer = readFileString(verTxt).trim(); } catch (Exception ignored) {}
+            }
+            stageDstModOverridesLua();
+            String headline = ok
+                    ? ("饥荒联机版 PC 构建 #" + buildVer + " 校验通过")
+                    : "待导入 data/version.txt 与 bin64/dontstarve_steam_x64.exe";
+            return new DepotInspection(ok, headline,
+                    "隔离进程 :engine_dst · modoverrides.lua 已同步",
+                    Collections.<MergedDlcEntry>emptyList());
+        }
+
+        return new DepotInspection(hasLocalGamePayload(appId), "本地仓库已就绪", "", Collections.<MergedDlcEntry>emptyList());
+    }
+
+    /**
+     * Inspects Godot .pck binary header (GDPC magic 0x43504447, format v1 for Godot 3.5 vs v2/v3 for Godot 4.5).
+     */
+    public static String inspectGodotPackSummary(File pckFile, int expectedMajor, int expectedMinor) {
+        if (pckFile == null || !pckFile.isFile() || pckFile.length() < 88) {
+            return ".pck 文件缺失或长度截断";
+        }
+        try (FileInputStream fis = new FileInputStream(pckFile)) {
+            byte[] hdr = new byte[96];
+            int n = fis.read(hdr);
+            if (n < 88) return ".pck 头部读取不完整";
+            ByteBuffer bb = ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN);
+            int magic = bb.getInt(0);
+            if (magic != 0x43504447) {
+                return "非合法 GDPC 资源包头";
+            }
+            int fmtVer = bb.getInt(4);
+            int major = bb.getInt(8);
+            int minor = bb.getInt(12);
+            int patch = bb.getInt(16);
+            if (major != expectedMajor || minor != expectedMinor) {
+                return String.format(Locale.US, "引擎版本不匹配 (检测到 Godot %d.%d.%d PCK v%d，需 %d.%d)",
+                        major, minor, patch, fmtVer, expectedMajor, expectedMinor);
+            }
+            if (fmtVer <= 1) {
+                int entryCount = bb.getInt(84);
+                return String.format(Locale.US, "Godot %d.%d.%d (GDPC v%d, %d 项资源) 校验通过",
+                        major, minor, patch, fmtVer, Math.max(0, entryCount));
+            }
+            return String.format(Locale.US, "Godot %d.%d.%d (GDPC v%d) 校验通过", major, minor, patch, fmtVer);
+        } catch (Exception e) {
+            return ".pck 校验异常: " + e.getMessage();
+        }
+    }
+
+    /**
+     * Inspects Unity 2019.4+ SerializedFile header on globalgamemanagers and writes an Android(13)-retargeted
+     * copy into isolated runtime-cache/globalgamemanagers.retargeted without mutating read-only depot/.
+     */
+    public static String inspectAndRetargetUnityGlobalGameManagers(File ggmFile, File isolatedCacheDir) {
+        if (ggmFile == null || !ggmFile.isFile() || ggmFile.length() < 32) {
+            return null;
+        }
+        try {
+            int headLen = (int) Math.min(ggmFile.length(), 4096L);
+            byte[] head = new byte[headLen];
+            try (FileInputStream fis = new FileInputStream(ggmFile)) {
+                if (fis.read(head) < 32) return null;
+            }
+            ByteBuffer be = ByteBuffer.wrap(head).order(ByteOrder.BIG_ENDIAN);
+            int formatVersion = be.getInt(8);
+            if (formatVersion < 15 || formatVersion > 25) {
+                return null;
+            }
+            boolean metaBigEndian = head[16] != 0;
+            int cursor = formatVersion >= 22 ? 48 : 20;
+            int nulIdx = -1;
+            for (int i = cursor; i < head.length; i++) {
+                if (head[i] == 0) {
+                    nulIdx = i;
+                    break;
+                }
+            }
+            if (nulIdx <= cursor || nulIdx + 5 > head.length) {
+                return null;
+            }
+            String unityVersion = new String(head, cursor, nulIdx - cursor, StandardCharsets.US_ASCII);
+            int platformOffset = nulIdx + 1;
+
+            // Stage retargeted copy into isolated cache (targetPlatform = 13 for Android)
+            if (isolatedCacheDir != null && ggmFile.length() <= 64L * 1024L * 1024L) {
+                isolatedCacheDir.mkdirs();
+                File staged = new File(isolatedCacheDir, "globalgamemanagers.retargeted");
+                if (!staged.isFile() || staged.length() != ggmFile.length()) {
+                    byte[] full = readAllBytesBounded(ggmFile, 64 * 1024 * 1024);
+                    ByteBuffer patchBuf = ByteBuffer.wrap(full, platformOffset, 4)
+                            .order(metaBigEndian ? ByteOrder.BIG_ENDIAN : ByteOrder.LITTLE_ENDIAN);
+                    patchBuf.putInt(13); // UnityBuildTargetId.Android = 13
+                    try (FileOutputStream fos = new FileOutputStream(staged)) {
+                        fos.write(full);
+                    }
+                }
+            }
+            return unityVersion;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /**
+     * Discovers all Brotato DLC .pck archives (*Abyssal*.pck, *NewDawn*.pck, *dlc*.pck) across depot/
+     * and dlc_staging/, merges them into games/1942280/depot/ without touching Brotato.pck, and writes
+     * games/1942280/depot/steamux-merged-dlcs.json.
+     */
+    public List<MergedDlcEntry> scanAndMergeBrotatoDlcs() {
+        File root = gameRoot(APP_BROTATO);
+        File targetDepot = new File(root, "depot");
+        if (!targetDepot.exists() && hasAnyFiles(new File(root, "game"))) {
+            targetDepot = new File(root, "game");
+        }
+        targetDepot.mkdirs();
+
+        List<File> searchDirs = new ArrayList<>();
+        searchDirs.add(targetDepot);
+        File dlcStaging = new File(root, "dlc_staging");
+        if (dlcStaging.isDirectory()) searchDirs.add(dlcStaging);
+
+        Map<String, MergedDlcEntry> byName = new LinkedHashMap<>();
+        for (File dir : searchDirs) {
+            List<File> pcks = new ArrayList<>();
+            collectFilesBySuffix(dir, ".pck", pcks);
+            Collections.sort(pcks, Comparator.comparing(File::getName));
+            for (File pck : pcks) {
+                String name = pck.getName();
+                if (name.equalsIgnoreCase("Brotato.pck")) continue;
+                if (!looksLikeBrotatoDlcPck(name)) continue;
+
+                String check = inspectGodotPackSummary(pck, 3, 5);
+                if (!check.contains("校验通过")) continue;
+
+                File dest = new File(targetDepot, name);
+                try {
+                    if (!pck.getCanonicalPath().equals(dest.getCanonicalPath())) {
+                        copyFile(pck, dest);
+                    }
+                    int dlcAppId = inferBrotatoDlcAppId(name);
+                    String titleZh = dlcAppId == 2868390
+                            ? "深海魔怪 (Abyssal Terrors)"
+                            : name.replaceAll("(?i)\\.pck$", "");
+                    String sha = SteaMuxSelfUpdater.sha256HexOfFile(dest);
+                    byName.put(name.toLowerCase(Locale.US), new MergedDlcEntry(
+                            dlcAppId, titleZh, name, dest.length(), sha, check));
+                } catch (Exception ignored) {}
+            }
+        }
+
+        List<MergedDlcEntry> list = new ArrayList<>(byName.values());
+        writeMergedDlcManifest(targetDepot, APP_BROTATO, list);
+        return list;
+    }
+
+    public List<MergedDlcEntry> readMergedDlcs(int appId) {
+        File depot = gameDepotDir(appId);
+        File manifestFile = new File(depot, MERGED_DLC_MANIFEST_NAME);
+        if (!manifestFile.isFile() && appId == APP_BROTATO && hasLocalGamePayload(APP_BROTATO)) {
+            return scanAndMergeBrotatoDlcs();
+        }
+        List<MergedDlcEntry> out = new ArrayList<>();
+        if (!manifestFile.isFile()) return out;
+        try {
+            JSONObject root = new JSONObject(readFileString(manifestFile));
+            JSONArray arr = root.optJSONArray("mergedDlcs");
+            if (arr != null) {
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject o = arr.getJSONObject(i);
+                    String fname = o.optString("fileName", "");
+                    if (!fname.isEmpty() && new File(depot, fname).isFile()) {
+                        out.add(new MergedDlcEntry(
+                                o.optInt("dlcAppId", 2868390),
+                                o.optString("titleZh", fname),
+                                fname,
+                                o.optLong("sizeBytes", 0L),
+                                o.optString("sha256Hex", ""),
+                                o.optString("engineVersion", "Godot 3.5")));
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+
+    private void writeMergedDlcManifest(File depotDir, int parentAppId, List<MergedDlcEntry> entries) {
+        try {
+            JSONObject root = new JSONObject();
+            root.put("parentAppId", parentAppId);
+            root.put("updatedAtMs", System.currentTimeMillis());
+            JSONArray arr = new JSONArray();
+            for (MergedDlcEntry e : entries) {
+                JSONObject o = new JSONObject();
+                o.put("dlcAppId", e.dlcAppId);
+                o.put("titleZh", e.titleZh);
+                o.put("fileName", e.fileName);
+                o.put("sizeBytes", e.sizeBytes);
+                o.put("sha256Hex", e.sha256);
+                o.put("engineVersion", e.engineVersion);
+                arr.put(o);
+            }
+            root.put("mergedDlcs", arr);
+            writeFileString(new File(depotDir, MERGED_DLC_MANIFEST_NAME), root.toString(2));
+        } catch (Exception ignored) {}
+    }
+
+    private static boolean looksLikeBrotatoDlcPck(String fileName) {
+        String lower = fileName.toLowerCase(Locale.US);
+        return lower.contains("abyssal")
+                || lower.contains("newdawn")
+                || lower.contains("new_dawn")
+                || lower.contains("dlc")
+                || lower.contains("expansion");
+    }
+
+    private static int inferBrotatoDlcAppId(String fileName) {
+        String lower = fileName.toLowerCase(Locale.US);
+        if (lower.contains("abyssal")) return 2868390;
+        return 19422801;
+    }
+
+    private static String joinDlcTitles(List<MergedDlcEntry> list) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < list.size(); i++) {
+            if (i > 0) sb.append("、");
+            sb.append(list.get(i).titleZh);
+        }
+        return sb.toString();
+    }
+
+    // =========================================================================
     // Steam Encrypted Session (Zero Fake SteamIDs!)
+    // =========================================================================
     public boolean isSteamSignedIn() {
         String sid = vault.getSecret("steam_id64");
         return sid != null && sid.length() >= 15;
@@ -296,7 +862,7 @@ public final class SteaMuxCatalogAndStore {
         String sid = getSteamId64();
         if (name != null && !name.isEmpty()) return name;
         if (sid != null) return "SteamID " + sid;
-        return "未登录";
+        return "Steam 账号";
     }
 
     public void saveSteamSessionFromCookies(String cookieHeader, String fallbackPersona) {
@@ -306,7 +872,10 @@ public final class SteaMuxCatalogAndStore {
             String steamId64 = m.group(1);
             vault.putSecret("steam_id64", steamId64);
             vault.putSecret("steam_login_secure", m.group(0));
-            String persona = (fallbackPersona != null && !fallbackPersona.isEmpty()) ? fallbackPersona : ("Steam 用户 " + steamId64.substring(Math.max(0, steamId64.length() - 6)));
+            String cleanTitle = fallbackPersona != null ? fallbackPersona.replace("Steam Community :: ", "").trim() : "";
+            String persona = !cleanTitle.isEmpty()
+                    ? cleanTitle
+                    : ("Steam 用户 " + steamId64.substring(Math.max(0, steamId64.length() - 6)));
             prefs.edit().putString("steam_persona", persona).apply();
         }
     }
@@ -317,10 +886,6 @@ public final class SteaMuxCatalogAndStore {
         prefs.edit().remove("steam_persona").apply();
     }
 
-    /**
-     * Queries Steam Community XML profile games list to check if the signed-in account owns appId.
-     * Returns 1 = confirmed owned, 0 = confirmed NOT owned (public list without appId), -1 = profile private / network unknown.
-     */
     public int checkSteamOwnershipOnline(int appId) {
         String sid = getSteamId64();
         if (sid == null) return 0;
@@ -350,7 +915,9 @@ public final class SteaMuxCatalogAndStore {
         }
     }
 
-    // On-Demand Download of MIT-Licensed STS2 Godot 4.5.1 Mono Android Runtime APK
+    // =========================================================================
+    // On-Demand Download of MIT-Licensed STS2 Godot 4.5.1 Mono Android Runtime
+    // =========================================================================
     public File downloadSts2EngineApk(ProgressCallback progress, boolean[] cancelFlag) throws Exception {
         File outFile = new File(SteaMuxApkFileProvider.sharedDir(appContext), "sts2-godot451-mono-runtime.apk");
         File tmpFile = new File(SteaMuxApkFileProvider.sharedDir(appContext), "sts2-godot451-mono-runtime.apk.part");
@@ -384,10 +951,10 @@ public final class SteaMuxCatalogAndStore {
                             if (pct != lastPct) {
                                 lastPct = pct;
                                 progress.onProgress(Math.min(0.99, done / (double) total),
-                                        "正在下载运行引擎 " + pct + "% (" + formatBytes(done) + " / " + formatBytes(total) + ")");
+                                        formatBytes(done) + " / " + formatBytes(total));
                             }
                         } else {
-                            progress.onProgress(0.5, "正在下载运行引擎 (" + formatBytes(done) + ")...");
+                            progress.onProgress(0.5, formatBytes(done));
                         }
                     }
                 }
@@ -399,7 +966,7 @@ public final class SteaMuxCatalogAndStore {
                     copyFile(tmpFile, outFile);
                     tmpFile.delete();
                 }
-                progress.onProgress(1.0, "引擎下载完成，正在拉起系统安装...");
+                progress.onProgress(1.0, "下载完成，正在拉起安装...");
                 return outFile;
             } catch (InterruptedException ie) {
                 throw ie;
@@ -420,7 +987,7 @@ public final class SteaMuxCatalogAndStore {
             c.setInstanceFollowRedirects(false);
             c.setConnectTimeout(12000);
             c.setReadTimeout(20000);
-            c.setRequestProperty("User-Agent", "SteaMux-Android/1.0.0");
+            c.setRequestProperty("User-Agent", "SteaMux-Android/1.0.1");
             int code = c.getResponseCode();
             if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
                 String loc = c.getHeaderField("Location");
@@ -434,13 +1001,18 @@ public final class SteaMuxCatalogAndStore {
         throw new java.io.IOException("Too many redirects");
     }
 
-    // Mods Management (Per-Game Isolated)
+    // =========================================================================
+    // Per-Game Isolated Mod Parsers (SMAPI manifest.json / CSFF BepInEx / DST modinfo.lua)
+    // =========================================================================
     public boolean isModsMasterEnabled(int appId) {
-        return prefs.getBoolean("mods_master_" + appId, false);
+        return prefs.getBoolean("mods_master_" + appId, true);
     }
 
     public void setModsMasterEnabled(int appId, boolean enabled) {
         prefs.edit().putBoolean("mods_master_" + appId, enabled).apply();
+        if (appId == APP_DST) {
+            stageDstModOverridesLua();
+        }
     }
 
     public List<ModItem> listInstalledMods(int appId) {
@@ -452,9 +1024,11 @@ public final class SteaMuxCatalogAndStore {
         for (File dir : children) {
             if (!dir.isDirectory()) continue;
             String id = dir.getName();
+            if ("BepInEx".equalsIgnoreCase(id)) continue; // Shared staging tree for CSFF plugins
             String name = id;
             String ver = "1.0.0";
             String src = "本地导入";
+            String reqFw = "";
             File meta = new File(dir, "steamux-mod.json");
             if (meta.isFile()) {
                 try {
@@ -462,50 +1036,217 @@ public final class SteaMuxCatalogAndStore {
                     name = obj.optString("name", id);
                     ver = obj.optString("version", "1.0.0");
                     src = obj.optString("source", "本地导入");
+                    reqFw = obj.optString("requiredFramework", "");
                 } catch (Exception ignored) {}
             }
             boolean on = prefs.getBoolean("mod_on_" + appId + "_" + id, true);
-            out.add(new ModItem(id, name, ver, src, on));
+            out.add(new ModItem(id, name, ver, src, reqFw, on));
         }
         return out;
     }
 
     public void setSingleModEnabled(int appId, String modId, boolean enabled) {
         prefs.edit().putBoolean("mod_on_" + appId + "_" + modId, enabled).apply();
+        if (appId == APP_CARD_SURVIVAL) {
+            syncCsffBepInExPlugins();
+        } else if (appId == APP_DST) {
+            stageDstModOverridesLua();
+        }
     }
 
     public void deleteMod(int appId, String modId) {
         File dir = new File(new File(gameRoot(appId), "mods"), new File(modId).getName());
         deleteRecursive(dir);
+        if (appId == APP_CARD_SURVIVAL) {
+            syncCsffBepInExPlugins();
+        } else if (appId == APP_DST) {
+            stageDstModOverridesLua();
+        }
     }
 
     public String importModZip(int appId, Uri uri) throws Exception {
-        String displayName = "mod_" + (System.currentTimeMillis() % 100000);
+        String fallbackId = "mod_" + (System.currentTimeMillis() % 100000);
         String rawLast = uri.getLastPathSegment();
         if (rawLast != null) {
             String base = new File(rawLast).getName().replaceAll("\\.[zZ][iI][pP]$", "");
             base = base.replaceAll("[^A-Za-z0-9._\\-\\u4e00-\\u9fa5]", "_");
-            if (!base.isEmpty()) displayName = base;
+            if (!base.isEmpty()) fallbackId = base;
         }
-        File targetDir = new File(new File(gameRoot(appId), "mods"), displayName);
-        deleteRecursive(targetDir);
-        targetDir.mkdirs();
 
-        int extracted = extractZipUriSafely(uri, targetDir);
+        File stagingDir = new File(gameRoot(appId), "mod_import_tmp");
+        deleteRecursive(stagingDir);
+        stagingDir.mkdirs();
+
+        int extracted = extractZipUriSafely(uri, stagingDir);
         if (extracted == 0) {
-            deleteRecursive(targetDir);
+            deleteRecursive(stagingDir);
             throw new java.io.IOException("ZIP 压缩包为空");
         }
+
+        String modId = fallbackId;
+        String displayName = fallbackId;
+        String version = "1.0.0";
+        String source = "本地导入";
+        String requiredFramework = "";
+
+        if (appId == APP_STARDEW) {
+            File smapiManifest = findFirstFileNamed(stagingDir, "manifest.json");
+            if (smapiManifest != null) {
+                JSONObject sm = parseLenientJsonObject(readFileString(smapiManifest));
+                String uid = sm.optString("UniqueID", "").trim();
+                String nm = sm.optString("Name", "").trim();
+                String vr = sm.optString("Version", "").trim();
+                if (!uid.isEmpty()) modId = sanitizeFolderId(uid);
+                if (!nm.isEmpty()) displayName = nm;
+                if (!vr.isEmpty()) version = vr;
+                source = "Nexus Mods";
+                requiredFramework = "SMAPI 4.5.2";
+            }
+        } else if (appId == APP_CARD_SURVIVAL) {
+            File csffInfo = findFirstFileNamed(stagingDir, "ModInfo.json");
+            if (csffInfo == null) csffInfo = findFirstFileNamed(stagingDir, "manifest.json");
+            if (csffInfo != null) {
+                try {
+                    JSONObject ci = parseLenientJsonObject(readFileString(csffInfo));
+                    String idVal = ci.optString("ModId", ci.optString("id", "")).trim();
+                    String nmVal = ci.optString("Name", ci.optString("name", "")).trim();
+                    String vrVal = ci.optString("Version", ci.optString("version", "")).trim();
+                    if (!idVal.isEmpty()) modId = sanitizeFolderId(idVal);
+                    if (!nmVal.isEmpty()) displayName = nmVal;
+                    if (!vrVal.isEmpty()) version = vrVal;
+                } catch (Exception ignored) {}
+            }
+            source = "Nexus Mods";
+            requiredFramework = modId.equalsIgnoreCase("CSFFModFramework") ? "核心前置" : "CSFFModFramework & BepInEx 5.4";
+        } else if (appId == APP_DST) {
+            File modInfoLua = findFirstFileNamed(stagingDir, "modinfo.lua");
+            if (modInfoLua != null) {
+                String lua = readFileString(modInfoLua);
+                String luaName = extractLuaStringField(lua, "name");
+                String luaVer = extractLuaStringField(lua, "version");
+                if (!luaName.isEmpty()) displayName = luaName;
+                if (!luaVer.isEmpty()) version = luaVer;
+                source = "创意工坊";
+                requiredFramework = "Klei Lua 5.1";
+            }
+        } else if (appId == APP_STS2) {
+            File stsManifest = findFirstFileNamed(stagingDir, "mod_manifest.json");
+            if (stsManifest != null) {
+                try {
+                    JSONObject sm = parseLenientJsonObject(readFileString(stsManifest));
+                    String idVal = sm.optString("id", "").trim();
+                    String nmVal = sm.optString("name", "").trim();
+                    String vrVal = sm.optString("version", "").trim();
+                    if (!idVal.isEmpty()) modId = sanitizeFolderId(idVal);
+                    if (!nmVal.isEmpty()) displayName = nmVal;
+                    if (!vrVal.isEmpty()) version = vrVal;
+                    source = "创意工坊";
+                    requiredFramework = "BaseLib";
+                } catch (Exception ignored) {}
+            }
+        } else if (appId == APP_BROTATO) {
+            source = "创意工坊";
+            requiredFramework = "ModLoader";
+        }
+
+        File targetDir = new File(new File(gameRoot(appId), "mods"), modId);
+        deleteRecursive(targetDir);
+        targetDir.getParentFile().mkdirs();
+        if (!stagingDir.renameTo(targetDir)) {
+            copyDirectory(stagingDir, targetDir);
+            deleteRecursive(stagingDir);
+        }
+
         JSONObject meta = new JSONObject();
+        meta.put("id", modId);
         meta.put("name", displayName);
-        meta.put("version", "1.0");
-        meta.put("source", "ZIP 导入");
+        meta.put("version", version);
+        meta.put("source", source);
+        meta.put("requiredFramework", requiredFramework);
         writeFileString(new File(targetDir, "steamux-mod.json"), meta.toString(2));
-        setSingleModEnabled(appId, displayName, true);
+        setSingleModEnabled(appId, modId, true);
+        setModsMasterEnabled(appId, true);
+
+        if (appId == APP_CARD_SURVIVAL) {
+            syncCsffBepInExPlugins();
+        } else if (appId == APP_DST) {
+            stageDstModOverridesLua();
+        }
         return displayName;
     }
 
-    // Live Steam Workshop Search (Screen 10)
+    /**
+     * Stages enabled Card Survival: Fantasy Forest Mod DLLs & ModInfo assets into
+     * games/2868860/mods/BepInEx/plugins/ cleanly without mutating base game files.
+     */
+    public void syncCsffBepInExPlugins() {
+        File modsRoot = new File(gameRoot(APP_CARD_SURVIVAL), "mods");
+        File pluginsOut = new File(modsRoot, "BepInEx/plugins");
+        deleteRecursive(pluginsOut);
+        if (!isModsMasterEnabled(APP_CARD_SURVIVAL)) {
+            return;
+        }
+        pluginsOut.mkdirs();
+        List<ModItem> mods = listInstalledMods(APP_CARD_SURVIVAL);
+        for (ModItem m : mods) {
+            if (!m.enabled) continue;
+            File srcModDir = new File(modsRoot, m.id);
+            if (!srcModDir.isDirectory()) continue;
+            File outSlot = new File(pluginsOut, m.id);
+            outSlot.mkdirs();
+            try {
+                copyDirectory(srcModDir, outSlot);
+            } catch (Exception ignored) {}
+        }
+    }
+
+    /**
+     * Generates modoverrides.lua for Don't Starve Together (322330) reflecting enabled Workshop/ZIP Lua mods.
+     */
+    public void stageDstModOverridesLua() {
+        try {
+            File cache = runtimeCacheDir(APP_DST);
+            StringBuilder sb = new StringBuilder();
+            sb.append("return {\n");
+            if (isModsMasterEnabled(APP_DST)) {
+                for (ModItem m : listInstalledMods(APP_DST)) {
+                    if (m.enabled) {
+                        String safeKey = m.id.replace("\"", "");
+                        sb.append("  [\"").append(safeKey).append("\"] = { enabled = true },\n");
+                    }
+                }
+            }
+            sb.append("}\n");
+            writeFileString(new File(cache, "modoverrides.lua"), sb.toString());
+        } catch (Exception ignored) {}
+    }
+
+    private static JSONObject parseLenientJsonObject(String raw) throws Exception {
+        if (raw == null) return new JSONObject();
+        String s = raw.replace("\uFEFF", "");
+        // Strip /* ... */ block comments and // line comments used in SMAPI manifest.json
+        s = s.replaceAll("(?s)/\\*.*?\\*/", "");
+        s = s.replaceAll("(?m)^\\s*//.*$", "");
+        // Strip trailing commas before } or ]
+        s = s.replaceAll(",\\s*([}\\]])", "$1");
+        return new JSONObject(s);
+    }
+
+    private static String extractLuaStringField(String luaSource, String fieldName) {
+        if (luaSource == null) return "";
+        Matcher m = Pattern.compile("(?m)^\\s*" + Pattern.quote(fieldName) + "\\s*=\\s*[\"']([^\"'\\r\\n]+)[\"']")
+                .matcher(luaSource);
+        return m.find() ? m.group(1).trim() : "";
+    }
+
+    private static String sanitizeFolderId(String raw) {
+        String clean = raw.replaceAll("[^A-Za-z0-9._\\-\\u4e00-\\u9fa5]", "_");
+        return clean.isEmpty() ? "mod_item" : clean;
+    }
+
+    // =========================================================================
+    // Live Steam Workshop Search (Supports STS2, Brotato, DST, etc.)
+    // =========================================================================
     public List<WorkshopEntry> searchSteamWorkshop(int appId, String query) {
         List<WorkshopEntry> results = new ArrayList<>();
         HttpURLConnection conn = null;
@@ -538,7 +1279,9 @@ public final class SteaMuxCatalogAndStore {
         return results;
     }
 
-    // Local Saves, Backups & Manual Cloud Staging
+    // =========================================================================
+    // Local Saves, 10-Slot Rolling Backups, JSON/ZIP Import & Export
+    // =========================================================================
     public File savesDir(int appId, boolean modded) {
         File d = new File(gameRoot(appId), modded ? "saves/modded" : "saves/standard");
         if (!d.exists()) d.mkdirs();
@@ -562,14 +1305,24 @@ public final class SteaMuxCatalogAndStore {
     }
 
     public String formatLocalSaveStatus(int appId) {
+        SaveSummary s = readSaveSummary(appId);
+        if (s.lastModifiedMs > 0) {
+            String t = new SimpleDateFormat("HH:mm", Locale.CHINA).format(new Date(s.lastModifiedMs));
+            return "已保存到手机 · " + t;
+        }
+        return "已保存到手机";
+    }
+
+    public String formatDetailedSaveSubtitle(int appId) {
         boolean modsOn = isModsMasterEnabled(appId);
         SaveSummary s = readSaveSummary(appId);
         String mode = modsOn ? "Mod 存档" : "原版存档";
+        int activeFiles = modsOn ? s.moddedFiles : s.standardFiles;
         if (s.lastModifiedMs > 0) {
             String t = new SimpleDateFormat("MM-dd HH:mm", Locale.CHINA).format(new Date(s.lastModifiedMs));
-            return "已保存到手机 · " + mode + " · " + t;
+            return mode + " · " + t + " · " + activeFiles + " 个文件";
         }
-        return "手机本地保存 · " + mode;
+        return mode + " · 默认保存在这台手机";
     }
 
     public List<BackupEntry> listBackups(int appId) {
@@ -596,12 +1349,23 @@ public final class SteaMuxCatalogAndStore {
         if (countFilesRecursive(std) == 0 && countFilesRecursive(mod) == 0) {
             return null;
         }
-        String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
+        String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(new Date());
         String id = stamp + (manual ? "_manual" : "_auto");
-        File dest = new File(new File(gameRoot(appId), "backups"), id);
+        File backupsRoot = new File(gameRoot(appId), "backups");
+        File dest = new File(backupsRoot, id);
         dest.mkdirs();
         copyDirectory(std, new File(dest, "standard"));
         copyDirectory(mod, new File(dest, "modded"));
+
+        // Cap rolling backups at 10 newest slots
+        File[] all = backupsRoot.listFiles();
+        if (all != null && all.length > 10) {
+            Arrays.sort(all, (a, b) -> b.getName().compareTo(a.getName()));
+            for (int i = 10; i < all.length; i++) {
+                deleteRecursive(all[i]);
+            }
+        }
+
         return new BackupEntry(id, manual ? "手动备份" : "替换前自动备份",
                 new SimpleDateFormat("MM-dd HH:mm", Locale.CHINA).format(new Date()),
                 countFilesRecursive(dest), dirBytesRecursive(dest), dest);
@@ -637,6 +1401,16 @@ public final class SteaMuxCatalogAndStore {
     }
 
     public ZipSaveInspection inspectSaveZip(Uri uri) throws Exception {
+        String seg = uri.getLastPathSegment() != null ? uri.getLastPathSegment().toLowerCase(Locale.US) : "";
+        if (seg.endsWith(".json")) {
+            byte[] raw = readUriBytesBounded(uri, 16 * 1024 * 1024);
+            String txt = new String(raw, StandardCharsets.UTF_8).trim();
+            if (!txt.startsWith("{") && !txt.startsWith("[")) {
+                throw new java.io.IOException("所选 .json 存档文件格式无效");
+            }
+            return new ZipSaveInspection(1, raw.length, false, true);
+        }
+
         int count = 0;
         long total = 0;
         boolean hasModded = false;
@@ -654,12 +1428,39 @@ public final class SteaMuxCatalogAndStore {
                 while ((n = zis.read(buf)) != -1) total += n;
             }
         }
-        if (count == 0) throw new java.io.IOException("所选压缩包中没有找到存档文件");
-        return new ZipSaveInspection(count, total, hasModded);
+        if (count == 0) {
+            // Also accept raw JSON save file when ContentResolver URI segment lacks .json suffix
+            byte[] raw = readUriBytesBounded(uri, 16 * 1024 * 1024);
+            String txt = new String(raw, StandardCharsets.UTF_8).trim();
+            if (raw.length > 2 && (txt.startsWith("{") || txt.startsWith("["))) {
+                return new ZipSaveInspection(1, raw.length, false, true);
+            }
+            throw new java.io.IOException("所选文件中没有找到有效存档");
+        }
+        return new ZipSaveInspection(count, total, hasModded, false);
     }
 
     public int importSaveZip(int appId, Uri uri) throws Exception {
         createBackup(appId, false);
+        ZipSaveInspection check = inspectSaveZip(uri);
+        if (check.singleJsonFile) {
+            byte[] raw = readUriBytesBounded(uri, 16 * 1024 * 1024);
+            File targetBase = savesDir(appId, isModsMasterEnabled(appId));
+            String fileName = appId == APP_CARD_SURVIVAL ? "AutoSave.json" : "save_imported.json";
+            String rawLast = uri.getLastPathSegment();
+            if (rawLast != null) {
+                String clean = new File(rawLast).getName();
+                if (clean.toLowerCase(Locale.US).endsWith(".json")) {
+                    fileName = clean.replaceAll("[^A-Za-z0-9._\\-]", "_");
+                }
+            }
+            File out = new File(targetBase, fileName);
+            try (FileOutputStream fos = new FileOutputStream(out)) {
+                fos.write(raw);
+            }
+            return 1;
+        }
+
         File std = savesDir(appId, false);
         File mod = savesDir(appId, true);
         int imported = 0;
@@ -671,8 +1472,10 @@ public final class SteaMuxCatalogAndStore {
                 if (entry.isDirectory()) continue;
                 String norm = entry.getName().replace('\\', '/').replaceAll("^/+", "");
                 if (norm.contains("..")) continue;
-                File base = norm.toLowerCase(Locale.ROOT).startsWith("modded/") ? mod : std;
-                String rel = norm.replaceFirst("^(standard|modded)/", "");
+                File base = norm.toLowerCase(Locale.ROOT).startsWith("modded/")
+                        ? mod
+                        : (norm.toLowerCase(Locale.ROOT).startsWith("standard/") ? std : savesDir(appId, isModsMasterEnabled(appId)));
+                String rel = norm.replaceFirst("^(?i)(standard|modded)/", "");
                 File out = new File(base, rel);
                 String canonicalBase = base.getCanonicalPath() + File.separator;
                 if (!out.getCanonicalPath().startsWith(canonicalBase)) continue;
@@ -687,22 +1490,116 @@ public final class SteaMuxCatalogAndStore {
         return imported;
     }
 
-    public int importGameZip(int appId, Uri uri) throws Exception {
-        File dest = gamePayloadDir(appId);
-        File staging = new File(gameRoot(appId), "game_staging");
-        deleteRecursive(staging);
-        staging.mkdirs();
-        int count = extractZipUriSafely(uri, staging);
-        if (count == 0) {
-            deleteRecursive(staging);
-            throw new java.io.IOException("所选游戏压缩包为空");
-        }
-        deleteRecursive(dest);
-        staging.renameTo(dest);
-        return count;
+    /**
+     * Imports a full game depot ZIP (or Brotato DLC .pck ZIP when additiveMerge == true) into
+     * games/<appId>/depot/, running real per-game validation, Unity header retargeting, or multi-DLC merge!
+     */
+    public String importGameZip(int appId, Uri uri) throws Exception {
+        return importGameOrDlcArchive(appId, uri, false);
     }
 
-    // Storage readout for Screen 16
+    public String importBrotatoDlcArchive(Uri uri) throws Exception {
+        return importGameOrDlcArchive(APP_BROTATO, uri, true);
+    }
+
+    private String importGameOrDlcArchive(int appId, Uri uri, boolean additiveDlcOnly) throws Exception {
+        File root = gameRoot(appId);
+        File destDepot = new File(root, "depot");
+        File staging = new File(root, additiveDlcOnly ? "dlc_staging" : "depot_staging");
+        deleteRecursive(staging);
+        staging.mkdirs();
+
+        String rawLast = uri.getLastPathSegment() != null ? new File(uri.getLastPathSegment()).getName() : "";
+        int count;
+        if (rawLast.toLowerCase(Locale.US).endsWith(".pck")) {
+            File outPck = new File(staging, rawLast.replaceAll("[^A-Za-z0-9._\\-]", "_"));
+            try (InputStream in = appContext.getContentResolver().openInputStream(uri);
+                 FileOutputStream fos = new FileOutputStream(outPck)) {
+                byte[] buf = new byte[32768];
+                int n;
+                while ((n = in.read(buf)) != -1) fos.write(buf, 0, n);
+            }
+            count = outPck.length() > 0 ? 1 : 0;
+        } else {
+            count = extractZipUriSafely(uri, staging);
+        }
+
+        if (count == 0) {
+            deleteRecursive(staging);
+            throw new java.io.IOException("所选压缩包或资源文件为空");
+        }
+
+        if (additiveDlcOnly && appId == APP_BROTATO) {
+            List<MergedDlcEntry> merged = scanAndMergeBrotatoDlcs();
+            deleteRecursive(staging);
+            if (merged.isEmpty()) {
+                throw new java.io.IOException("未在所选包中检测到有效的 Godot 3.5 DLC .pck 扩展包");
+            }
+            return "已自动合并 " + merged.size() + " 个 DLC（" + joinDlcTitles(merged) + "）";
+        }
+
+        // Validate game-specific payload before committing
+        if (appId == APP_STARDEW) {
+            File sdvDll = findFirstFileNamed(staging, "Stardew Valley.dll");
+            File content = findFirstDirNamed(staging, "Content");
+            if (sdvDll == null || !hasPeHeader(sdvDll) || content == null) {
+                deleteRecursive(staging);
+                throw new java.io.IOException("校验未通过：需包含正版 Stardew Valley.dll 与 Content/ 目录");
+            }
+        } else if (appId == APP_CARD_SURVIVAL) {
+            File csDll = findFirstFileNamed(staging, "Assembly-CSharp.dll");
+            File ggm = findFirstFileNamed(staging, "globalgamemanagers");
+            if (csDll == null || !hasPeHeader(csDll) || ggm == null) {
+                deleteRecursive(staging);
+                throw new java.io.IOException("校验未通过：需包含 Managed/Assembly-CSharp.dll 与 globalgamemanagers");
+            }
+            String unityVer = inspectAndRetargetUnityGlobalGameManagers(ggm, runtimeCacheDir(APP_CARD_SURVIVAL));
+            if (unityVer == null) {
+                deleteRecursive(staging);
+                throw new java.io.IOException("globalgamemanagers 非有效的 Unity 2019.4 资源头");
+            }
+        } else if (appId == APP_BROTATO) {
+            File anyPck = findFirstFileBySuffix(staging, ".pck");
+            if (anyPck == null || !inspectGodotPackSummary(anyPck, 3, 5).contains("校验通过")) {
+                deleteRecursive(staging);
+                throw new java.io.IOException("校验未通过：需包含有效的 Godot 3.5 GDPC v1 (.pck) 资源包");
+            }
+        } else if (appId == APP_DST) {
+            File verTxt = findFirstFileNamed(staging, "version.txt");
+            File exe = findFirstFileNamed(staging, "dontstarve_steam_x64.exe");
+            if (verTxt == null || exe == null || !hasPeHeader(exe)) {
+                deleteRecursive(staging);
+                throw new java.io.IOException("校验未通过：需包含 data/version.txt 与 bin64/dontstarve_steam_x64.exe");
+            }
+        }
+
+        if (appId == APP_BROTATO && hasAnyFiles(destDepot)) {
+            // Additive merge if user imported a DLC-only archive on top of existing Brotato depot!
+            File mainInStaging = findFirstFileNamed(staging, "Brotato.pck");
+            if (mainInStaging == null) {
+                copyDirectory(staging, destDepot);
+                deleteRecursive(staging);
+                List<MergedDlcEntry> dlcs = scanAndMergeBrotatoDlcs();
+                return "已合并更新 DLC 扩展包（当前共 " + dlcs.size() + " 个 DLC）";
+            }
+        }
+
+        deleteRecursive(destDepot);
+        if (!staging.renameTo(destDepot)) {
+            copyDirectory(staging, destDepot);
+            deleteRecursive(staging);
+        }
+
+        // Remove legacy v1.0.0 game/ folder if migrated to depot/
+        File legacy = new File(root, "game");
+        if (legacy.isDirectory() && !legacy.equals(destDepot)) {
+            deleteRecursive(legacy);
+        }
+
+        DepotInspection post = inspectGameDepotAndRuntime(appId);
+        return "已通过校验并导入 " + count + " 个文件 · " + post.headline;
+    }
+
     public String getUsedStorageLabel() {
         long used = dirBytesRecursive(new File(appContext.getFilesDir(), "games"));
         return formatBytes(used);
@@ -728,6 +1625,124 @@ public final class SteaMuxCatalogAndStore {
             return String.format(Locale.US, "%d KB", bytes / 1024L);
         }
         return bytes + " B";
+    }
+
+    // =========================================================================
+    // File & Binary Inspection Utilities
+    // =========================================================================
+    public static boolean hasPeHeader(File f) {
+        if (f == null || !f.isFile() || f.length() < 2) return false;
+        try (FileInputStream fis = new FileInputStream(f)) {
+            int b0 = fis.read();
+            int b1 = fis.read();
+            return b0 == 0x4D && b1 == 0x5A;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static File findFirstFileNamed(File dir, String exactName) {
+        if (dir == null || !dir.isDirectory()) return null;
+        File[] list = dir.listFiles();
+        if (list == null) return null;
+        for (File f : list) {
+            if (f.isFile() && f.getName().equalsIgnoreCase(exactName)) return f;
+        }
+        for (File f : list) {
+            if (f.isDirectory()) {
+                File sub = findFirstFileNamed(f, exactName);
+                if (sub != null) return sub;
+            }
+        }
+        return null;
+    }
+
+    private static File findFirstDirNamed(File dir, String exactName) {
+        if (dir == null || !dir.isDirectory()) return null;
+        File[] list = dir.listFiles();
+        if (list == null) return null;
+        for (File f : list) {
+            if (f.isDirectory() && f.getName().equalsIgnoreCase(exactName)) return f;
+        }
+        for (File f : list) {
+            if (f.isDirectory()) {
+                File sub = findFirstDirNamed(f, exactName);
+                if (sub != null) return sub;
+            }
+        }
+        return null;
+    }
+
+    private static File findFirstFileBySuffix(File dir, String suffixLower) {
+        if (dir == null || !dir.isDirectory()) return null;
+        File[] list = dir.listFiles();
+        if (list == null) return null;
+        for (File f : list) {
+            if (f.isFile() && f.getName().toLowerCase(Locale.US).endsWith(suffixLower)) return f;
+        }
+        for (File f : list) {
+            if (f.isDirectory()) {
+                File sub = findFirstFileBySuffix(f, suffixLower);
+                if (sub != null) return sub;
+            }
+        }
+        return null;
+    }
+
+    private static File findPrimaryNonDlcPck(File dir) {
+        List<File> pcks = new ArrayList<>();
+        collectFilesBySuffix(dir, ".pck", pcks);
+        for (File f : pcks) {
+            if (!looksLikeBrotatoDlcPck(f.getName())) return f;
+        }
+        return pcks.isEmpty() ? null : pcks.get(0);
+    }
+
+    private static void collectFilesBySuffix(File dir, String suffixLower, List<File> out) {
+        if (dir == null || !dir.isDirectory()) return;
+        File[] list = dir.listFiles();
+        if (list == null) return;
+        for (File f : list) {
+            if (f.isDirectory()) collectFilesBySuffix(f, suffixLower, out);
+            else if (f.getName().toLowerCase(Locale.US).endsWith(suffixLower)) out.add(f);
+        }
+    }
+
+    private static int countFilesWithSuffix(File dir, String suffixLower) {
+        List<File> out = new ArrayList<>();
+        collectFilesBySuffix(dir, suffixLower, out);
+        return out.size();
+    }
+
+    private byte[] readUriBytesBounded(Uri uri, int maxBytes) throws Exception {
+        try (InputStream in = appContext.getContentResolver().openInputStream(uri);
+             ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
+            if (in == null) throw new java.io.IOException("无法读取所选文件");
+            byte[] buf = new byte[16384];
+            int total = 0;
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                total += n;
+                if (total > maxBytes) throw new java.io.IOException("文件超出大小限制");
+                bos.write(buf, 0, n);
+            }
+            return bos.toByteArray();
+        }
+    }
+
+    private static byte[] readAllBytesBounded(File file, int maxBytes) throws Exception {
+        try (FileInputStream fis = new FileInputStream(file);
+             ByteArrayOutputStream bos = new ByteArrayOutputStream((int) Math.min(file.length(), maxBytes))) {
+            byte[] buf = new byte[32768];
+            int total = 0;
+            int n;
+            while ((n = fis.read(buf)) != -1) {
+                total += n;
+                if (total > maxBytes) throw new java.io.IOException("File too large");
+                bos.write(buf, 0, n);
+            }
+            return bos.toByteArray();
+        }
     }
 
     private int extractZipUriSafely(Uri uri, File targetDir) throws Exception {
@@ -850,6 +1865,7 @@ public final class SteaMuxCatalogAndStore {
     }
 
     private static void writeFileString(File f, String s) throws Exception {
+        f.getParentFile().mkdirs();
         try (FileOutputStream fos = new FileOutputStream(f)) {
             fos.write(s.getBytes(StandardCharsets.UTF_8));
         }
