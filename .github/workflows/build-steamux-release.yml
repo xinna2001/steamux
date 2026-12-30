@@ -156,7 +156,7 @@ jobs:
 
   build-steamux-ios:
     name: Build SteaMux Native iOS IPA (arm64 Godot 4.5.1 + Mono) & SideStore Sources
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 90
     needs: unit-and-hygiene-tests
     if: ${{ !inputs.reuse_run_id }}
