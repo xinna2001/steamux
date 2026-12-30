@@ -12,7 +12,7 @@ public sealed record WorkshopAppInfo(uint Depot, IReadOnlyList<string> BranchesO
     public static async Task<WorkshopAppInfo> ReadAsync(SteamConnection connection, uint appId, CancellationToken cancellationToken) =>
         Read(await SteamBuilds.ReadDepotsAsync(connection, appId, cancellationToken).ConfigureAwait(false), appId);
 
-    internal static WorkshopAppInfo Read(KeyValue depots, uint appId)
+    public static WorkshopAppInfo Read(KeyValue depots, uint appId)
     {
         uint depot = depots["workshopdepot"].AsUnsignedInteger();
         var branches = depots["branches"].Children.Where(branch => !string.IsNullOrEmpty(branch.Name))

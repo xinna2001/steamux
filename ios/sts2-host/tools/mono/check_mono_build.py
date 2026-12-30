@@ -62,7 +62,6 @@ REMOVED_ASSEMBLIES = (
     "Mono.Cecil.Pdb",
     "System.ComponentModel.Annotations",
     "System.ComponentModel.EventBasedAsync",
-    "System.Data",
     "System.Data.Common",
     "System.Data.DataSetExtensions",
     "System.Diagnostics.TextWriterTraceListener",
@@ -81,10 +80,8 @@ REMOVED_ASSEMBLIES = (
     "System.Net.WebProxy",
     "System.Private.DataContractSerialization",
     "System.Reflection.DispatchProxy",
-    "System.Resources.Writer",
     "System.Runtime.InteropServices.JavaScript",
     "System.Threading.AccessControl",
-    "System.Transactions",
     "System.Transactions.Local",
 )
 # What the app's assemblies may refer to that is not in the publish: the game's files arrive at run time.

@@ -164,7 +164,7 @@ public partial class Launcher
                 bool isWs = wsRecords.TryGetValue(i.Id, out var ws);
                 string src = isWs ? "创意工坊" : "本地导入";
                 string ver = isWs && ws != null
-                    ? DateTimeOffset.FromUnixTimeSeconds(ws.TimeUpdated).ToLocalTime().ToString("MM-dd 更新", CultureInfo.InvariantCulture)
+                    ? DateTimeOffset.FromUnixTimeSeconds(ws.Updated).ToLocalTime().ToString("MM-dd 更新", CultureInfo.InvariantCulture)
                     : i.Id;
                 string? warn = i.Issues.Count > 0 ? i.Issues[0].Text : null;
                 return new SteaMuxUnifiedModItem(i.Id, i.Name, src, ver, i.On, warn, isWs ? ws?.Item : null);
@@ -196,7 +196,7 @@ public partial class Launcher
                 var active = modsOn ? summary.Modded : summary.Standard;
                 if (active.Files > 0 && active.LastChanged is { } ts)
                 {
-                    DateTime local = ts.ToLocalTime();
+                    DateTimeOffset local = ts.ToLocalTime();
                     return ($"已保存到手机 · {local:HH:mm}", $"{modeTag}  ·  {local:MM-dd HH:mm}  ·  {active.Files} 个文件", backups);
                 }
                 return ($"已保存到手机", $"{modeTag}  ·  原版 {summary.Standard.Files} 个 / Mod {summary.Modded.Files} 个文件", backups);
