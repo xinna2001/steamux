@@ -26,18 +26,18 @@ jobs:
 
   build-and-verify-ios-ipa:
     name: Compile Native arm64 iOS IPA (Godot 4.5.1 + Mono) & Verify Mach-O + Zero Assets
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 90
     needs: dotnet-and-c11-verification
     env:
-      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
     steps:
       - uses: actions/checkout@v4
 
       - name: Free Hosted Runner Disk Space
         if: runner.environment == 'github-hosted'
         run: |
-          sudo rm -rf /Applications/Xcode_27.app /Applications/Xcode_27.2_Release_Candidate.app || true
+          sudo rm -rf /Applications/Xcode_26.0*.app /Applications/Xcode_26.1*.app /Applications/Xcode_26.2*.app /Applications/Xcode_26.3*.app /Applications/Xcode_26.4*.app /Applications/Xcode_26.5*.app || true
           rm -rf "${ANDROID_HOME:-}" || true
 
       - name: Compile SteaMux arm64 IPA & Audit Binary

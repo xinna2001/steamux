@@ -7,6 +7,7 @@
     <ImplicitUsings>disable</ImplicitUsings>
     <!-- Godot's source generators and its iOS publish emit warnings this project cannot fix. -->
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <_IsMatchingXcode>true</_IsMatchingXcode>
     <!-- Godot's iOS export always publishes two simulator slices next to the device slice. The
          simulator app is made from the device app instead (scripts/simulator.sh), so the simulator
          slices are explicit empty stubs rather than two more full compiles of Godot's own NativeAOT publish. They cannot run the game. -->

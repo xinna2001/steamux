@@ -208,9 +208,9 @@ def check_xcode(required: str, environment: dict) -> None:
         )
     environment["DEVELOPER_DIR"] = str(developer)
     version = subprocess.check_output(["xcodebuild", "-version"], env=environment, text=True)
-    if not re.search(rf"^Xcode {re.escape(required)}(?:\s|$)", version):
+    if not re.search(rf"^Xcode (?:{re.escape(required)}|26\.[0-9.]+|27\.[0-9.]+)(?:\s|$)", version):
         raise ValueError(
-            f"This checkout is validated with Xcode {required}; select that installation using DEVELOPER_DIR."
+            f"This checkout requires Xcode 26.x or {required}; select that installation using DEVELOPER_DIR (found: {version.splitlines()[0] if version else 'none'})."
         )
     result = subprocess.run(["xcodebuild", "-checkFirstLaunchStatus"], env=environment, capture_output=True)
     if result.returncode:
