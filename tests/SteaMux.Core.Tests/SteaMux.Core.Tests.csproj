@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\core\SteaMux.Core\SteaMux.Core.csproj" />
+    <ProjectReference Include="..\..\adapters\SteaMux.Adapters.Sts2\SteaMux.Adapters.Sts2.csproj" />
+    <ProjectReference Include="..\..\adapters\SteaMux.Adapters.Stardew\SteaMux.Adapters.Stardew.csproj" />
+    <ProjectReference Include="..\..\adapters\SteaMux.Adapters.CardSurvival\SteaMux.Adapters.CardSurvival.csproj" />
+    <ProjectReference Include="..\..\adapters\SteaMux.Adapters.DontStarveTogether\SteaMux.Adapters.DontStarveTogether.csproj" />
+  </ItemGroup>
+</Project>

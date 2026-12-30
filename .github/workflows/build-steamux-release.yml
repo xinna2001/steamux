@@ -1,0 +1,361 @@
+name: Build and Release SteaMux (iOS & Android Dual-Origin)
+
+"on":
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version number without leading v (e.g. 1.0.0)'
+        required: false
+        type: string
+        default: '1.0.0'
+      publish_release:
+        description: 'Publish verified artifacts to CNB Domestic Mirror & GitHub Releases'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: read
+
+env:
+  EXPECTED_ANDROID_CERT_SHA256: '8ecc96a98c19bca47e19607bab70631461a3cb4de0380a46930cd83a076a0bd5'
+  PINNED_ED25519_PUB_HEX: 'b994000b25e8ccb38370c62287b5b4870acd7d66d99f8d01bb77abca4145febe'
+
+jobs:
+  unit-and-hygiene-tests:
+    name: .NET 8 Core, 4 Adapters, C11 Bridge & Zero-Asset Scan
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Run Full Cross-Language Verification Suite
+        run: python3 -m unittest discover -s tests -v
+
+  build-steamux-android:
+    name: Build Signed SteaMux Android APK (arm64 / Multi-Process)
+    runs-on: ubuntu-24.04
+    needs: unit-and-hygiene-tests
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Provision Android SDK 35, Build Signed APK & Verify Pinned Cert + Zero Game Assets
+        env:
+          STEAMUX_ANDROID_KEYSTORE_B64: ${{ secrets.STEAMUX_ANDROID_KEYSTORE_B64 }}
+          STEAMUX_ANDROID_KEYSTORE_PASS: ${{ secrets.STEAMUX_ANDROID_KEYSTORE_PASS }}
+          STEAMUX_ANDROID_KEY_ALIAS: ${{ secrets.STEAMUX_ANDROID_KEY_ALIAS }}
+          STEAMUX_ANDROID_KEY_PASS: ${{ secrets.STEAMUX_ANDROID_KEY_PASS }}
+          REQUESTED_VERSION: ${{ inputs.version || '1.0.0' }}
+        run: |
+          set -euo pipefail
+          eval "$(python3 - "$REQUESTED_VERSION" <<'PY'
+          import json, shlex, subprocess, sys
+          meta = json.loads(subprocess.check_output([sys.executable, "scripts/compute_build_version.py", "--version", sys.argv[1]], text=True))
+          print("DISPLAY_VER=" + shlex.quote(meta["display_version"]))
+          print("BUILD_NUM=" + shlex.quote(str(meta["build_number"])))
+          PY
+          )"
+          export STEAMUX_VERSION="$DISPLAY_VER"
+          export STEAMUX_VERSION_CODE="$BUILD_NUM"
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          mkdir -p "$SDK_ROOT"
+          SDKMANAGER=""
+          for cand in "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" $(find "$SDK_ROOT/cmdline-tools" -name sdkmanager 2>/dev/null || true); do
+            if [[ -x "$cand" ]]; then SDKMANAGER="$cand"; break; fi
+          done
+          if [[ -z "$SDKMANAGER" ]]; then
+            curl -fsSL -L "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" -o /tmp/cmdtools.zip
+            mkdir -p "$SDK_ROOT/cmdline-tools"
+            unzip -q /tmp/cmdtools.zip -d "$SDK_ROOT/cmdline-tools"
+            mv "$SDK_ROOT/cmdline-tools/cmdline-tools" "$SDK_ROOT/cmdline-tools/latest"
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "build-tools;35.0.0" "platforms;android-35"
+          export ANDROID_HOME="$SDK_ROOT"
+          export ANDROID_SDK_ROOT="$SDK_ROOT"
+
+          KEYSTORE_FILE="$RUNNER_TEMP/steamux-release.p12"
+          trap 'rm -f "$KEYSTORE_FILE"' EXIT
+
+          if [[ -n "${STEAMUX_ANDROID_KEYSTORE_B64:-}" ]]; then
+            printf '%s' "$STEAMUX_ANDROID_KEYSTORE_B64" | tr -d '[:space:]' | base64 -d > "$KEYSTORE_FILE"
+            test -s "$KEYSTORE_FILE"
+            export STEAMUX_KEYSTORE_PATH="$KEYSTORE_FILE"
+            export STEAMUX_KEYSTORE_PASSWORD="${STEAMUX_ANDROID_KEYSTORE_PASS}"
+            export STEAMUX_KEY_ALIAS="${STEAMUX_ANDROID_KEY_ALIAS:-steamuxrelease}"
+            export STEAMUX_KEY_PASSWORD="${STEAMUX_ANDROID_KEY_PASS}"
+          elif [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
+            keytool -genkeypair -noprompt -keystore "$KEYSTORE_FILE" -storetype PKCS12 \
+              -keyalg RSA -keysize 2048 -validity 10000 -alias steamuxpr \
+              -storepass SteaMuxPrOnly2026 -keypass SteaMuxPrOnly2026 \
+              -dname "CN=SteaMux-PR, OU=CI, O=Xinna, L=Beijing, ST=Beijing, C=CN"
+            export STEAMUX_KEYSTORE_PATH="$KEYSTORE_FILE"
+            export STEAMUX_KEYSTORE_PASSWORD="SteaMuxPrOnly2026"
+            export STEAMUX_KEY_ALIAS="steamuxpr"
+            export STEAMUX_KEY_PASSWORD="SteaMuxPrOnly2026"
+          else
+            echo "::error::STEAMUX_ANDROID_KEYSTORE_B64 is empty on non-PR build!" >&2
+            exit 1
+          fi
+
+          pushd android
+          gradle :app:assembleRelease --no-daemon --stacktrace
+          popd
+
+          APK_FOUND="$(find android/app/build/outputs/apk/release -name '*.apk' ! -name '*-unsigned.apk' | head -n 1)"
+          test -s "$APK_FOUND"
+          mkdir -p artifacts
+          OUT_APK="artifacts/SteaMux-${DISPLAY_VER}-android-arm64.apk"
+          cp "$APK_FOUND" "$OUT_APK"
+
+          APKSIGNER="$SDK_ROOT/build-tools/35.0.0/apksigner"
+          CERT_REPORT="$("$APKSIGNER" verify --verbose --print-certs "$OUT_APK")"
+          printf '%s\n' "$CERT_REPORT"
+          ACTUAL_CERT_SHA256="$(printf '%s\n' "$CERT_REPORT" | awk '/Signer #1 certificate SHA-256 digest:/ {print tolower($NF); exit}')"
+          if [[ "${GITHUB_EVENT_NAME}" != "pull_request" && "$ACTUAL_CERT_SHA256" != "$EXPECTED_ANDROID_CERT_SHA256" ]]; then
+            echo "::error::Android cert SHA-256 mismatch! Expected ${EXPECTED_ANDROID_CERT_SHA256}, got ${ACTUAL_CERT_SHA256}" >&2
+            exit 1
+          fi
+
+          python3 scripts/scan_no_game_files.py "$OUT_APK"
+          ls -lh "$OUT_APK"
+
+      - name: Upload SteaMux Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: steamux-android-apk
+          path: artifacts/SteaMux-*-android-arm64.apk
+          if-no-files-found: error
+
+  build-steamux-ios:
+    name: Build SteaMux Native iOS IPA (arm64) & SideStore Sources
+    runs-on: macos-15
+    needs: unit-and-hygiene-tests
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build arm64 iOS IPA, Verify lipo Arch & Generate SideStore Sources
+        env:
+          REQUESTED_VERSION: ${{ inputs.version || '1.0.0' }}
+        run: |
+          set -euo pipefail
+          eval "$(python3 - "$REQUESTED_VERSION" <<'PY'
+          import json, shlex, subprocess, sys
+          meta = json.loads(subprocess.check_output([sys.executable, "scripts/compute_build_version.py", "--version", sys.argv[1]], text=True))
+          print("DISPLAY_VER=" + shlex.quote(meta["display_version"]))
+          print("BUILD_NUM=" + shlex.quote(str(meta["build_number"])))
+          print("REL_TAG=" + shlex.quote(meta["release_tag"]))
+          PY
+          )"
+          export STEAMUX_VERSION="$DISPLAY_VER"
+          export STEAMUX_BUILD_NUMBER="$BUILD_NUM"
+
+          mkdir -p artifacts
+          OUT_IPA="artifacts/SteaMux-${DISPLAY_VER}-ios-arm64.ipa"
+          bash -x ios/build-ios-ipa.sh "$OUT_IPA"
+          cp "$OUT_IPA" "artifacts/com.xinna.steamux.ipa"
+          cp "assets/icon.png" "artifacts/icon.png"
+
+          AUDIT_TMP="$(mktemp -d)"
+          trap 'rm -rf "$AUDIT_TMP"' EXIT
+          unzip -q "$OUT_IPA" -d "$AUDIT_TMP/ipa"
+          IOS_ARCHS="$(lipo -archs "$AUDIT_TMP/ipa/Payload/SteaMuxiOS.app/SteaMuxiOS" | xargs)"
+          echo "[arch-audit] SteaMuxiOS lipo -archs: ${IOS_ARCHS}"
+          if [[ "$IOS_ARCHS" != "arm64" ]]; then
+            echo "::error::Expected arm64 iOS slice, got '${IOS_ARCHS}'" >&2
+            exit 1
+          fi
+
+          GH_BASE="https://github.com/${GITHUB_REPOSITORY}/releases/download/${REL_TAG}"
+          CNB_BASE="https://cnb.cool/xinna2001/steamux/-/releases/download/${REL_TAG}"
+
+          python3 scripts/make_altstore_source.py "artifacts/com.xinna.steamux.ipa" \
+            --download-url "${GH_BASE}/com.xinna.steamux.ipa" \
+            --icon-url "${GH_BASE}/icon.png" \
+            --website "https://github.com/${GITHUB_REPOSITORY}" \
+            --notes "SteaMux ${DISPLAY_VER} (Spatial Obsidian iOS/Android Indie Launcher)" \
+            --output "artifacts/altstore-source.json"
+
+          python3 scripts/make_altstore_source.py "artifacts/com.xinna.steamux.ipa" \
+            --download-url "${CNB_BASE}/com.xinna.steamux.ipa" \
+            --icon-url "${CNB_BASE}/icon.png" \
+            --website "https://cnb.cool/xinna2001/steamux" \
+            --notes "SteaMux ${DISPLAY_VER} (CNB 国内极速源)" \
+            --output "artifacts/altstore-source-cnb.json"
+
+          python3 scripts/scan_no_game_files.py "$OUT_IPA" "artifacts/com.xinna.steamux.ipa"
+          ls -lh artifacts/
+
+      - name: Upload SteaMux iOS Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: steamux-ios-ipa
+          path: |
+            artifacts/SteaMux-*-ios-arm64.ipa
+            artifacts/com.xinna.steamux.ipa
+            artifacts/icon.png
+            artifacts/altstore-source.json
+            artifacts/altstore-source-cnb.json
+          if-no-files-found: error
+
+  publish-dual-origin-release:
+    name: Sign Manifest & Publish to CNB Domestic Mirror + GitHub Releases
+    runs-on: ubuntu-24.04
+    needs: [unit-and-hygiene-tests, build-steamux-android, build-steamux-ios]
+    if: github.event_name == 'workflow_dispatch' && (inputs.publish_release == true || inputs.publish_release == 'true')
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download All Verified Build Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-staging
+          merge-multiple: true
+
+      - name: Sign Ed25519 Manifest, Sync CNB Mirror & Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CNB_TOKEN: ${{ secrets.STEAMUX_CN_MIRROR_TOKEN }}
+          STEAMUX_MANIFEST_ED25519_PRIV_B64: ${{ secrets.STEAMUX_MANIFEST_ED25519_PRIV_B64 }}
+          REQUESTED_VERSION: ${{ inputs.version || '1.0.0' }}
+        run: |
+          set -euo pipefail
+          KEY_FILE="$RUNNER_TEMP/steamux-ed25519.pem"
+          trap 'rm -f "$KEY_FILE"' EXIT
+          (umask 077 && printf '%s' "$STEAMUX_MANIFEST_ED25519_PRIV_B64" | tr -d '[:space:]' | base64 -d > "$KEY_FILE")
+          test -s "$KEY_FILE"
+
+          python3 - "$REQUESTED_VERSION" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$EXPECTED_ANDROID_CERT_SHA256" "$PINNED_ED25519_PUB_HEX" "$KEY_FILE" <<'PY'
+          import hashlib, json, pathlib, subprocess, sys, tempfile
+
+          req_ver, git_sha, run_id, cert_sha, pinned_pub, key_file = sys.argv[1:7]
+          meta = json.loads(subprocess.check_output([sys.executable, "scripts/compute_build_version.py", "--version", req_ver], text=True))
+          ver = meta["display_version"]
+          build_num = int(meta["build_number"])
+          tag = meta["release_tag"]
+          title = meta["release_title"]
+
+          spki_der = subprocess.check_output(["openssl", "pkey", "-in", key_file, "-pubout", "-outform", "DER"])
+          if spki_der != bytes.fromhex("302a300506032b6570032100" + pinned_pub):
+              raise SystemExit("Ed25519 public key mismatch against pinned key!")
+
+          staging = pathlib.Path("release-staging")
+          apk_p = staging / f"SteaMux-{ver}-android-arm64.apk"
+          ipa_p = staging / f"SteaMux-{ver}-ios-arm64.ipa"
+          sidestore_ipa_p = staging / "com.xinna.steamux.ipa"
+          alt_gh_p = staging / "altstore-source.json"
+          alt_cnb_p = staging / "altstore-source-cnb.json"
+          icon_p = staging / "icon.png"
+
+          def fmeta(p: pathlib.Path) -> dict:
+              b = p.read_bytes()
+              return {"name": p.name, "path": str(p), "size_bytes": len(b), "sha256": hashlib.sha256(b).hexdigest().lower()}
+
+          apk_m = fmeta(apk_p)
+          ipa_m = fmeta(ipa_p)
+
+          canonical_msg = f"SteaMuxManifestV1|{ver}|{build_num}|{tag}|{apk_m['name']}|{apk_m['size_bytes']}|{apk_m['sha256']}|{ipa_m['name']}|{ipa_m['size_bytes']}|{ipa_m['sha256']}".encode("utf-8")
+          with tempfile.TemporaryDirectory() as td:
+              td_p = pathlib.Path(td)
+              (td_p / "msg.bin").write_bytes(canonical_msg)
+              subprocess.check_call(["openssl", "pkey", "-in", key_file, "-pubout", "-out", str(td_p / "pub.pem")])
+              subprocess.check_call(["openssl", "pkeyutl", "-sign", "-inkey", key_file, "-rawin", "-in", str(td_p / "msg.bin"), "-out", str(td_p / "sig.bin")])
+              subprocess.check_call(["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", str(td_p / "pub.pem"), "-rawin", "-in", str(td_p / "msg.bin"), "-sigfile", str(td_p / "sig.bin")], stdout=subprocess.DEVNULL)
+              sig_hex = (td_p / "sig.bin").read_bytes().hex().lower()
+
+          manifest = {
+              "app": "SteaMux",
+              "bundle_id": "com.xinna.steamux",
+              "version": ver,
+              "build_number": build_num,
+              "release_tag": tag,
+              "git_sha": git_sha,
+              "run_id": run_id,
+              "apk_cert_sha256": cert_sha,
+              "manifest_sig_ed25519": sig_hex,
+              "assets": {
+                  "android_apk": {k: v for k, v in apk_m.items() if k != "path"},
+                  "ios_ipa": {k: v for k, v in ipa_m.items() if k != "path"},
+              },
+          }
+          manifest_p = staging / "release-manifest.json"
+          manifest_p.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+          all_files = [apk_p, ipa_p, sidestore_ipa_p, alt_gh_p, alt_cnb_p, icon_p, manifest_p]
+          sums_lines = [f"# SteaMux {ver} (build {build_num}, git {git_sha})"]
+          for p in all_files:
+              m = fmeta(p)
+              sums_lines.append(f"{m['sha256']}  {m['name']}")
+          sums_p = staging / "SHA256SUMS.txt"
+          sums_p.write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
+          all_files.append(sums_p)
+
+          plan = {
+              "release_tag": tag,
+              "title": title,
+              "target_git_sha": git_sha,
+              "is_prerelease": bool(meta["is_prerelease"]),
+              "upload_assets": [fmeta(p) for p in all_files],
+          }
+          (staging / "promotion-upload-plan.json").write_text(json.dumps(plan, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+          notes_lines = [
+              f"## {title}",
+              "",
+              "- **Apple iOS / iPadOS (arm64, 免越狱 SideStore / AltStore)**:",
+              f"  - 国内极速订阅源: `https://cnb.cool/xinna2001/steamux/-/releases/download/{tag}/altstore-source-cnb.json`",
+              f"  - GitHub 订阅源: `https://github.com/xinna2001/steamux/releases/download/{tag}/altstore-source.json`",
+              "- **Android (arm64, 多进程隔离 + 固定签名证书无缝覆盖升级)**:",
+              f"  - 国内极速直链: `https://cnb.cool/xinna2001/steamux/-/releases/download/{tag}/SteaMux-{ver}-android-arm64.apk`",
+              f"  - GitHub 直链: `https://github.com/xinna2001/steamux/releases/download/{tag}/SteaMux-{ver}-android-arm64.apk`",
+              "- **首发四款微定制适配器**: 《杀戮尖塔 2》(2868840) · 《星露谷物语》(413150) · 《卡牌生存：奇幻森林》(2868860) · 《饥荒联机版》(322330, Android 100% 完整电脑版直跑)。",
+              "- **零商业游戏版权资产声明**: 安装包已通过自动化扫描，不含任何商业游戏本体文件。",
+              "",
+          ]
+          pathlib.Path("/tmp/steamux-release-notes.md").write_text("\n".join(notes_lines), encoding="utf-8")
+          PY
+
+          python3 scripts/sync_cnb_release.py \
+            --mode publish \
+            --plan release-staging/promotion-upload-plan.json \
+            --notes /tmp/steamux-release-notes.md \
+            --repo-root .
+
+          eval "$(python3 - "release-staging/promotion-upload-plan.json" <<'PY'
+          import json, pathlib, shlex, sys
+          plan = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          print("TAG=" + shlex.quote(plan["release_tag"]))
+          print("TITLE=" + shlex.quote(plan["title"]))
+          print("TARGET_SHA=" + shlex.quote(plan["target_git_sha"]))
+          print("UPLOAD_PATHS=(" + " ".join(shlex.quote(a["path"]) for a in plan["upload_assets"]) + ")")
+          PY
+          )"
+
+          gh release create "$TAG" "${UPLOAD_PATHS[@]}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$TARGET_SHA" \
+            --title "$TITLE" \
+            --notes-file /tmp/steamux-release-notes.md
