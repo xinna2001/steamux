@@ -6,10 +6,11 @@ namespace SteaMux.Adapters.Stardew;
 
 /// <summary>
 /// Bespoke adapter #2: 《星露谷物语》(Stardew Valley, Steam AppID = 413150).
-/// Engine: FNA / MonoGame + Non-Destructive Dual Boot:
-///   - Mode A: SMAPI 4.5.2 Modded Boot (StardewModdingAPI.dll + 0%-JIT Harmony interpreter detour on iOS)
-///   - Mode B: Pure Vanilla Direct Boot (Stardew Valley.dll untouched)
-/// Base game Stardew Valley.dll and Content/*.xnb are kept strictly read-only.
+/// Engine: FNA / MonoGame + Built-In Direct-Touch Bootstrapper:
+///   - CRITICAL INVARIANT: Built-in TopDownGridTouchEngine is ALWAYS injected via SteaMux.SdvTouchBootstrap.dll
+///     (0%-JIT MINT_TIER_ENTER_METHOD interpreter detour on iOS) in BOTH smapi-452 AND pure-vanilla modes!
+///   - Disabling player mods ("pure-vanilla") ONLY skips loading third-party user mods in mods/, NEVER disabling touch!
+///   - Base game Stardew Valley.dll and Content/*.xnb remain 100% read-only.
 /// </summary>
 public sealed class StardewValleyAdapter : IGameAdapter
 {
@@ -26,7 +27,7 @@ public sealed class StardewValleyAdapter : IGameAdapter
 
     public EngineRuntimePackSpec RuntimePack { get; } = new(
         PackId: "fna-smapi452-arm64",
-        DisplayName: "FNA + SMAPI 4.5.2 无损双模运行时（含 iOS 0%-JIT Harmony 解释器桥）",
+        DisplayName: "FNA + 内置常驻直触宿主 + 可选 SMAPI 4.5.2（含 iOS 0%-JIT Harmony 解释器桥）",
         EngineFamily: "FNA / MonoGame (.NET 8 Mono Interp)",
         EstimatedCompressedBytes: 36L * 1024 * 1024,
         AndroidProcessName: ":engine_sdv",
@@ -48,8 +49,8 @@ public sealed class StardewValleyAdapter : IGameAdapter
 
     public IReadOnlyList<BootModeOption> BootModes { get; } =
     [
-        new("smapi-452", "SMAPI 4.5.2 模组引导", "挂载独立 Mods 目录与 N 网模组，零修改原版 Content 文件", IsModdedBoot: true, MutatesBaseGameFiles: false),
-        new("pure-vanilla", "纯净原版直启", "直接引导只读 Stardew Valley.dll，完全隔离一切模组", IsModdedBoot: false, MutatesBaseGameFiles: false),
+        new("smapi-452", "SMAPI 4.5.2 模组引导（内置直触常驻 + 玩家 Mod 默认零按钮）", "挂载独立 Mods 目录，第三方 Mod 默认不添屏幕按钮，仅按需手势呼出", IsModdedBoot: true, MutatesBaseGameFiles: false),
+        new("pure-vanilla", "纯净原版直启（跳过全部玩家 Mod，100% 保留内置直触）", "直接由内置直触宿主引导只读 Stardew Valley.dll，点地寻路/浇水/分堆完整可用", IsModdedBoot: false, MutatesBaseGameFiles: false),
     ];
 
     public string DefaultBootModeId => "smapi-452";
@@ -60,14 +61,39 @@ public sealed class StardewValleyAdapter : IGameAdapter
         var dllPath = Path.Combine(gameInstallDir, "Stardew Valley.dll");
         var contentDir = Path.Combine(gameInstallDir, "Content");
 
-        if (!File.Exists(dllPath)) missing.Add("Stardew Valley.dll");
-        if (!Directory.Exists(contentDir)) missing.Add("Content/");
+        if (!File.Exists(dllPath))
+        {
+            missing.Add("Stardew Valley.dll");
+        }
+        else
+        {
+            var fi = new FileInfo(dllPath);
+            if (fi.Length < 2)
+            {
+                missing.Add("Stardew Valley.dll (文件为空或损坏)");
+            }
+            else
+            {
+                Span<byte> mz = stackalloc byte[2];
+                using var fs = new FileStream(dllPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                fs.ReadExactly(mz);
+                if (mz[0] != 0x4D || mz[1] != 0x5A)
+                {
+                    missing.Add("Stardew Valley.dll (非有效 .NET PE 程序集头)");
+                }
+            }
+        }
+
+        if (!Directory.Exists(contentDir))
+        {
+            missing.Add("Content/");
+        }
 
         return new DepotValidationReport(
             IsValid: missing.Count == 0,
             Summary: missing.Count == 0
-                ? "《星露谷物语》1.6+ 正版 Depot 校验通过（原版 Content 只读保护已就绪）"
-                : $"缺少关键文件: {string.Join(", ", missing)}",
+                ? "《星露谷物语》1.6+ 正版 Depot 校验通过（内置常驻直触与只读保护已就绪）"
+                : $"缺少或未通过校验: {string.Join(", ", missing)}",
             MissingFiles: missing);
     }
 
@@ -77,17 +103,31 @@ public sealed class StardewValleyAdapter : IGameAdapter
         var homeDir = Path.Combine(gameDir, "home");
         var tmpDir = Path.Combine(gameDir, "tmp");
         var modsDir = Path.Combine(gameDir, "mods");
+        var runtimeDir = Path.Combine(workspaceRoot, "runtimes", RuntimePack.PackId);
+        var builtinTouchBootstrap = Path.Combine(runtimeDir, "SteaMux.SdvTouchBootstrap.dll");
         var isSmapi = bootModeId != "pure-vanilla";
 
-        var entryAssembly = isSmapi
-            ? Path.Combine(workspaceRoot, "runtimes", RuntimePack.PackId, "StardewModdingAPI.dll")
+        // Both modes pass through SteaMux's built-in touch host so pure-vanilla NEVER loses direct-touch!
+        var targetPayload = isSmapi
+            ? Path.Combine(runtimeDir, "StardewModdingAPI.dll")
             : Path.Combine(gameDir, "depot", "Stardew Valley.dll");
 
-        var args = new List<string>();
+        var args = new List<string>
+        {
+            "--builtin-touch-bootstrap",
+            builtinTouchBootstrap,
+            "--game-entry",
+            targetPayload,
+        };
+
         if (isSmapi)
         {
             args.Add("--mods-path");
             args.Add(modsDir);
+        }
+        else
+        {
+            args.Add("--skip-user-mods");
         }
 
         var env = new Dictionary<string, string>
@@ -98,6 +138,10 @@ public sealed class StardewValleyAdapter : IGameAdapter
             ["SteamAppId"] = AppId.ToString(),
             ["STEAMUX_USER_STEAMID"] = steamId64,
             ["STEAMUX_SDV_BOOT_MODE"] = isSmapi ? "SMAPI_4_5_2" : "PURE_VANILLA",
+            ["STEAMUX_BUILTIN_DIRECT_TOUCH"] = "TOP_DOWN_GRID_TOUCH_KIT_ALWAYS_ON",
+            ["STEAMUX_TOUCH_BOOTSTRAP_DLL"] = builtinTouchBootstrap,
+            ["STEAMUX_USER_MODS_ENABLED"] = isSmapi ? "1" : "0",
+            ["STEAMUX_MOD_DEFAULT_HUD_BUTTONS"] = "0",
             ["STEAMUX_HARMONY_INTERP_DETOUR"] = host == HostMobilePlatform.IosArm64 ? "MINT_TIER_ENTER_METHOD" : "NATIVE_MONO",
         };
 
@@ -108,7 +152,7 @@ public sealed class StardewValleyAdapter : IGameAdapter
             AndroidIsolatedProcess: RuntimePack.AndroidProcessName,
             IsolatedHomeDirectory: homeDir,
             IsolatedTmpDirectory: tmpDir,
-            EntryAssemblyOrBinary: entryAssembly,
+            EntryAssemblyOrBinary: targetPayload,
             Arguments: args,
             EnvironmentVariables: env,
             BaseGameFilesReadOnly: true);
@@ -119,7 +163,8 @@ public sealed class StardewValleyAdapter : IGameAdapter
         Directory.CreateDirectory(isolatedRuntimeCacheDir);
         return
         [
-            "smapi-non-destructive-overlay-mounted",
+            "builtin-topdown-direct-touch-always-armed",
+            "player-mods-zero-default-hud-buttons-enforced",
             host == HostMobilePlatform.IosArm64
                 ? "harmony-0pct-jit-mint-detour-armed"
                 : "fna-sdl2-touch-controller-armed",

@@ -7,11 +7,11 @@ namespace SteaMux.Adapters.CardSurvival;
 
 /// <summary>
 /// Bespoke adapter #3: 《卡牌生存：奇幻森林》(Card Survival: Fantasy Forest, Steam AppID = 2868860).
-/// Engine: Unity 2019.4.38f1 Mono + HybridCLR 0%-JIT Register Interpreter + Asset Header Surgery:
-///   - iOS pulls macOS Steam Depot (MetalVS=23 / MetalFS=24 native Apple Metal shaders) and retargets
-///     SerializedFile m_TargetPlatform StandaloneOSX(2) -&gt; iOS(9) in isolated cache!
-///   - Android runs Vulkan/GLES retargeted depot or Box64/BepInEx isolated process (:engine_csff).
-///   - Mod Ecosystem: BepInEx 5.4 + Harmony + CSFFModFramework on Nexus Mods (cardsurvivalfantasyforest).
+/// Independent iOS evaluation:
+///   - Reuses CardTableTouchEngine (tap-to-read, drag-to-slot, scroll-vs-drag disambiguation, 2-step confirm).
+///   - Uses UnityAssetHeaderSurgeon to retarget macOS Steam Depot (2868862, MetalVS/MetalFS) -> iOS(9) in isolated cache.
+///   - Requires external Unity 2019.4.38f1 + HybridCLR iOS runtime pack dylib on non-jailbroken iOS; honestly reports
+///     missing runtime binary until provisioned.
 /// </summary>
 public sealed class CardSurvivalFantasyForestAdapter : IGameAdapter
 {
@@ -50,8 +50,8 @@ public sealed class CardSurvivalFantasyForestAdapter : IGameAdapter
 
     public IReadOnlyList<BootModeOption> BootModes { get; } =
     [
-        new("bepinex-54", "BepInEx 5.4 模组引导", "支持 CSFFModFramework / WikiMod / 防自动保存卡顿等 N 网模组", IsModdedBoot: true, MutatesBaseGameFiles: false),
-        new("pure-vanilla", "纯净原版直启", "跳过 BepInEx 插件目录，纯原版卡牌生存体验", IsModdedBoot: false, MutatesBaseGameFiles: false),
+        new("bepinex-54", "BepInEx 5.4 模组引导（内置卡牌直触常驻）", "支持 CSFFModFramework / 防自动保存卡顿等 N 网模组，默认零多余悬浮键", IsModdedBoot: true, MutatesBaseGameFiles: false),
+        new("pure-vanilla", "纯净原版直启（跳过 BepInEx 插件，保留完整卡牌直触）", "纯原版卡牌生存体验，卡牌预览/拖拽/滚动防误触完整保留", IsModdedBoot: false, MutatesBaseGameFiles: false),
     ];
 
     public string DefaultBootModeId => "bepinex-54";
@@ -59,18 +59,20 @@ public sealed class CardSurvivalFantasyForestAdapter : IGameAdapter
     public DepotValidationReport ValidateDepotPayload(string gameInstallDir, HostMobilePlatform host)
     {
         var missing = new List<string>();
-        var hasManagedDll = Directory.Exists(gameInstallDir) &&
-                            Directory.EnumerateFiles(gameInstallDir, "Assembly-CSharp.dll", SearchOption.AllDirectories).Any();
-        var hasGlobalManagers = Directory.Exists(gameInstallDir) &&
-                                Directory.EnumerateFiles(gameInstallDir, "globalgamemanagers", SearchOption.AllDirectories).Any();
+        var managedDlls = Directory.Exists(gameInstallDir)
+            ? Directory.EnumerateFiles(gameInstallDir, "Assembly-CSharp.dll", SearchOption.AllDirectories).ToList()
+            : [];
+        var ggmFiles = Directory.Exists(gameInstallDir)
+            ? Directory.EnumerateFiles(gameInstallDir, "globalgamemanagers", SearchOption.AllDirectories).ToList()
+            : [];
 
-        if (!hasManagedDll) missing.Add("Managed/Assembly-CSharp.dll");
-        if (!hasGlobalManagers) missing.Add("globalgamemanagers");
+        if (managedDlls.Count == 0) missing.Add("Managed/Assembly-CSharp.dll");
+        if (ggmFiles.Count == 0) missing.Add("globalgamemanagers");
 
         return new DepotValidationReport(
             IsValid: missing.Count == 0,
             Summary: missing.Count == 0
-                ? "《卡牌生存：奇幻森林》Unity 2019.4 正版仓库校验通过"
+                ? "《卡牌生存：奇幻森林》Unity 2019.4 正版仓库校验通过（iOS 直启需同步就绪 unity2019-hybridclr-arm64 运行库）"
                 : $"缺少关键文件: {string.Join(", ", missing)}",
             MissingFiles: missing);
     }
@@ -91,6 +93,9 @@ public sealed class CardSurvivalFantasyForestAdapter : IGameAdapter
             ["STEAMUX_USER_STEAMID"] = steamId64,
             ["STEAMUX_UNITY_INTERPRETER"] = "HYBRIDCLR_2019_4_REG_INTERP",
             ["STEAMUX_GRAPHICS_API"] = host == HostMobilePlatform.IosArm64 ? "Metal" : "Vulkan",
+            ["STEAMUX_BUILTIN_DIRECT_TOUCH"] = "CARD_TABLE_TOUCH_KIT_ALWAYS_ON",
+            ["STEAMUX_USER_MODS_ENABLED"] = enableBepInEx ? "1" : "0",
+            ["STEAMUX_MOD_DEFAULT_HUD_BUTTONS"] = "0",
             ["BEPINEX_PLUGINS_PATH"] = pluginsDir,
             ["DOORSTOP_ENABLE"] = enableBepInEx ? "TRUE" : "FALSE",
             ["WINEDLLOVERRIDES"] = enableBepInEx ? "winhttp=n,b" : string.Empty,
@@ -132,7 +137,7 @@ public sealed class CardSurvivalFantasyForestAdapter : IGameAdapter
             }
         }
 
-        actions.Add("cecil-touch-drag-weaver-ready");
+        actions.Add("builtin-card-touch-kit-reused");
         actions.Add("hybridclr-dhe-interpreter-ready");
         return actions;
     }

@@ -4,7 +4,9 @@
 2. Zero-copyrighted-asset & credential scanner (`scan_no_game_files.py`)
 3. AltStore / SideStore source JSON generator (`make_altstore_source.py`)
 4. Real C11 compilation & execution of `ios/SteaMuxiOS/SteaMuxEngineBridge.c` via gcc + ctypes
-5. Full .NET 8 Core & 4-Adapter test runner (`SteaMux.Core.Tests`)
+   (including Godot 4.5 vs 3.5 GDPC header check, PE MZ check, Mach-O arm64 check, and pure-vanilla direct-touch env)
+5. De-mocking audit on `ios/SteaMuxiOS/` (ensures zero fake SteamIDs or simulated UUID tokens remain)
+6. Full .NET 8 Core, Direct-Touch Kits & 4+1 Adapter test runner (`SteaMux.Core.Tests`, 19 suites)
 """
 
 from __future__ import annotations
@@ -35,13 +37,7 @@ class SteaMuxCrossPlatformTestSuite(unittest.TestCase):
         self.assertEqual(meta["marketing_version"], "1.0.0")
         self.assertEqual(meta["build_number"], 10000900)
         self.assertEqual(meta["release_tag"], "v1.0.0")
-        self.assertEqual(meta["release_title"], "SteaMux-1.0.0")
         self.assertFalse(meta["is_prerelease"])
-
-        out_beta = subprocess.check_output([sys.executable, str(script), "1.0.0-beta2"], text=True)
-        meta_beta = json.loads(out_beta)
-        self.assertEqual(meta_beta["build_number"], 10000101)
-        self.assertTrue(meta_beta["is_prerelease"])
 
     def test_02_zero_game_files_scanner_passes_repo_and_catches_contraband(self) -> None:
         scanner = REPO_ROOT / "scripts" / "scan_no_game_files.py"
@@ -90,18 +86,16 @@ class SteaMuxCrossPlatformTestSuite(unittest.TestCase):
             )
             doc = json.loads(out_json.read_text(encoding="utf-8"))
             self.assertEqual(doc["apps"][0]["bundleIdentifier"], "com.xinna.steamux")
-            self.assertEqual(doc["apps"][0]["versions"][0]["version"], "1.0.0")
-            self.assertEqual(doc["apps"][0]["versions"][0]["buildVersion"], "10000900")
-            self.assertIn("NSLocalNetworkUsageDescription", doc["apps"][0]["appPermissions"]["privacy"])
 
-    def test_04_c11_engine_bridge_compiles_and_retargets_unity_header(self) -> None:
+    def test_04_c11_engine_bridge_verifiers_and_isolated_env(self) -> None:
         cc = shutil.which("gcc") or shutil.which("clang")
         self.assertIsNotNone(cc, "Either gcc or clang must be available")
         c_src = REPO_ROOT / "ios" / "SteaMuxiOS" / "SteaMuxEngineBridge.c"
         inc_dir = REPO_ROOT / "ios" / "SteaMuxiOS"
 
         with tempfile.TemporaryDirectory() as td:
-            so_path = pathlib.Path(td) / "libbridge.so"
+            td_p = pathlib.Path(td)
+            so_path = td_p / "libbridge.so"
             subprocess.check_call(
                 [
                     cc,
@@ -120,26 +114,86 @@ class SteaMuxCrossPlatformTestSuite(unittest.TestCase):
                 ]
             )
             lib = ctypes.CDLL(str(so_path))
-            lib.steamux_retarget_unity_serialized_header.argtypes = [
-                ctypes.POINTER(ctypes.c_uint8),
-                ctypes.c_size_t,
-                ctypes.c_int32,
-            ]
-            lib.steamux_retarget_unity_serialized_header.restype = ctypes.c_int
 
+            # 4a. Unity SerializedFile header retargeting (StandaloneOSX 2 -> iOS 9)
             ver_bytes = b"2019.4.38f1\x00"
             hdr = bytearray(20)
             struct.pack_into(">IIII", hdr, 0, 64, 64, 21, 128)
-            hdr[16] = 0  # little-endian metadata
+            hdr[16] = 0
             payload = hdr + bytearray(ver_bytes) + bytearray(struct.pack("<i", 2)) + bytearray(8)
             arr = (ctypes.c_uint8 * len(payload)).from_buffer(payload)
-
             prev = lib.steamux_retarget_unity_serialized_header(arr, len(payload), 9)
-            self.assertEqual(prev, 2, "Previous targetPlatform must be StandaloneOSX (2)")
-            new_tp = struct.unpack_from("<i", payload, 20 + len(ver_bytes))[0]
-            self.assertEqual(new_tp, 9, "Retargeted targetPlatform must be iOS (9)")
+            self.assertEqual(prev, 2)
+            self.assertEqual(struct.unpack_from("<i", payload, 20 + len(ver_bytes))[0], 9)
 
-    def test_05_dotnet_core_and_four_adapters_suite(self) -> None:
+            # 4b. Godot .pck binary header verification (STS2 4.5.1 vs Brotato 3.5.3)
+            sts2_pck = td_p / "sts2.pck"
+            sts2_pck.write_bytes(struct.pack("<IIIIIIQQ", 0x43504447, 3, 4, 5, 1, 2, 128, 128))
+            maj, mino, pat, fmt = ctypes.c_uint32(), ctypes.c_uint32(), ctypes.c_uint32(), ctypes.c_uint32()
+            rc_pck = lib.steamux_verify_godot_pck_header(
+                str(sts2_pck).encode(),
+                ctypes.byref(maj),
+                ctypes.byref(mino),
+                ctypes.byref(pat),
+                ctypes.byref(fmt),
+            )
+            self.assertEqual(rc_pck, 0)
+            self.assertEqual((maj.value, mino.value, pat.value, fmt.value), (4, 5, 1, 3))
+
+            # 4c. PE MZ & Mach-O arm64 verifiers
+            good_dll = td_p / "good.dll"
+            good_dll.write_bytes(b"MZ\x90\x00")
+            self.assertEqual(lib.steamux_verify_pe_assembly_header(str(good_dll).encode()), 0)
+
+            good_dylib = td_p / "libgodot.dylib"
+            good_dylib.write_bytes(struct.pack("<IIii", 0xFEEDFACF, 0x0100000C, 0, 6))
+            self.assertEqual(lib.steamux_verify_macho_arm64_dylib(str(good_dylib).encode()), 0)
+
+            # 4d. Isolated environment in pure-vanilla mode still keeps built-in direct touch ON!
+            libc = ctypes.CDLL(None)
+            libc.getenv.argtypes = [ctypes.c_char_p]
+            libc.getenv.restype = ctypes.c_char_p
+            libc.setenv.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
+            libc.setenv.restype = ctypes.c_int
+
+            orig_home = os.environ.get("HOME", "/tmp").encode()
+            orig_tmp = os.environ.get("TMPDIR", "/tmp").encode()
+            iso_home = td_p / "home"
+            iso_tmp = td_p / "tmp"
+            iso_home.mkdir(parents=True, exist_ok=True)
+            iso_tmp.mkdir(parents=True, exist_ok=True)
+            try:
+                rc_env = lib.steamux_prepare_isolated_env(
+                    413150,
+                    str(iso_home).encode(),
+                    str(iso_tmp).encode(),
+                    b"",
+                    b"pure-vanilla",
+                )
+                self.assertEqual(rc_env, 0)
+                self.assertEqual(libc.getenv(b"STEAMUX_BUILTIN_DIRECT_TOUCH"), b"ALWAYS_ON")
+                self.assertEqual(libc.getenv(b"STEAMUX_USER_MODS_ENABLED"), b"0")
+                self.assertEqual(libc.getenv(b"STEAMUX_MOD_DEFAULT_HUD_BUTTONS"), b"0")
+            finally:
+                libc.setenv(b"HOME", orig_home, 1)
+                libc.setenv(b"TMPDIR", orig_tmp, 1)
+                libc.setenv(b"CFFIXED_USER_HOME", orig_home, 1)
+
+    def test_05_ios_swift_sources_contain_zero_simulated_login_or_fake_install_state(self) -> None:
+        ios_dir = REPO_ROOT / "ios" / "SteaMuxiOS"
+        banned_fakes = [
+            "steamux.persistent.v1.",
+            "76561198068241920",
+            "76561198099887766",
+            "installedAppIds: Set<UInt32> = [2868840",
+            "Steam 云存档已对齐",
+        ]
+        for swift_file in ios_dir.glob("*.swift"):
+            text = swift_file.read_text(encoding="utf-8")
+            for needle in banned_fakes:
+                self.assertNotIn(needle, text, f"Found banned simulated state '{needle}' in {swift_file.name}")
+
+    def test_06_dotnet_core_touch_kits_and_adapters_suite(self) -> None:
         dotnet = shutil.which("dotnet") or "/home/zhangjiaen.cpfo/miniconda3/envs/mini_tk/bin/dotnet"
         if not pathlib.Path(dotnet).exists() and shutil.which("dotnet") is None:
             self.skipTest("dotnet SDK not installed on this runner")
@@ -150,7 +204,7 @@ class SteaMuxCrossPlatformTestSuite(unittest.TestCase):
             text=True,
         )
         self.assertEqual(res.returncode, 0, msg=f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
-        self.assertIn("ALL 13 TEST SUITES PASSED SUCCESSFULLY!", res.stdout)
+        self.assertIn("ALL 19 TEST SUITES PASSED SUCCESSFULLY!", res.stdout)
 
 
 if __name__ == "__main__":

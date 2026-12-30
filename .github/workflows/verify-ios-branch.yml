@@ -1,0 +1,57 @@
+name: Verify SteaMux iOS Native Build & Direct-Touch Suites
+
+"on":
+  push:
+    branches:
+      - 'feat/ios-*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dotnet-and-c11-verification:
+    name: .NET 8 (19 Suites), C11 Verifiers & De-Mock Audit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Run Full Cross-Language Verification Suite
+        run: python3 -m unittest discover -s tests -v
+
+  build-and-verify-ios-ipa:
+    name: Compile Native arm64 iOS IPA & Verify Mach-O + Zero Assets
+    runs-on: macos-15
+    needs: dotnet-and-c11-verification
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile SteaMuxiOS arm64 IPA & Audit Binary
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          OUT_IPA="artifacts/SteaMux-1.0.0-ios-arm64.ipa"
+          bash -x ios/build-ios-ipa.sh "$OUT_IPA"
+
+          AUDIT_TMP="$(mktemp -d)"
+          trap 'rm -rf "$AUDIT_TMP"' EXIT
+          unzip -q "$OUT_IPA" -d "$AUDIT_TMP/ipa"
+          BIN="$AUDIT_TMP/ipa/Payload/SteaMuxiOS.app/SteaMuxiOS"
+          ARCHS="$(lipo -archs "$BIN" | xargs)"
+          echo "[ios-audit] lipo -archs: $ARCHS"
+          test "$ARCHS" = "arm64"
+          codesign -dv "$AUDIT_TMP/ipa/Payload/SteaMuxiOS.app" 2>&1
+          python3 scripts/scan_no_game_files.py "$OUT_IPA"
+          ls -lh "$OUT_IPA"
+
+      - name: Upload Compiled iOS Branch IPA Artifact (Non-Release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: steamux-ios-branch-ipa
+          path: artifacts/SteaMux-1.0.0-ios-arm64.ipa
+          if-no-files-found: error
