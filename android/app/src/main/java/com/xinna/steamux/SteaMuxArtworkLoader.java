@@ -116,10 +116,12 @@ public final class SteaMuxArtworkLoader {
 
                 if (baseBmp != null) {
                     MEM_CACHE.put(rawKey, baseBmp);
-                    if (cropKeyPct > 0 && baseBmp.getHeight() > 32) {
-                        int yOff = Math.min(baseBmp.getHeight() / 3, Math.round(baseBmp.getHeight() * (cropKeyPct / 100f)));
-                        int side = Math.min(baseBmp.getWidth(), baseBmp.getHeight() - yOff);
-                        int xOff = Math.max(0, (baseBmp.getWidth() - side) / 2);
+                    if (cropKeyPct > 0 && baseBmp.getHeight() > 32 && baseBmp.getWidth() > 32) {
+                        int bw = baseBmp.getWidth();
+                        int bh = baseBmp.getHeight();
+                        int side = Math.max(16, Math.min(bh, Math.round(bw * 0.84f)));
+                        int xOff = Math.max(0, (bw - side) / 2);
+                        int yOff = Math.max(0, Math.min(bh - side, Math.round((bh - side) * 0.86f)));
                         result = Bitmap.createBitmap(baseBmp, xOff, yOff, side, side);
                     } else {
                         result = baseBmp;

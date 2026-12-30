@@ -362,10 +362,17 @@ public final class MainActivity extends Activity {
         col.setOrientation(LinearLayout.VERTICAL);
         col.setGravity(Gravity.CENTER);
         int tint = active ? C_CYAN : C_SUB;
-        col.addView(SteaMuxIcons.create(this, icon, tint, 20));
+        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        iconLp.gravity = Gravity.CENTER_HORIZONTAL;
+        col.addView(SteaMuxIcons.create(this, icon, tint, 20), iconLp);
         TextView tv = label(title, 11f, tint, active);
+        tv.setGravity(Gravity.CENTER);
         tv.setPadding(0, dp(3), 0, 0);
-        col.addView(tv);
+        LinearLayout.LayoutParams tvLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tvLp.gravity = Gravity.CENTER_HORIZONTAL;
+        col.addView(tv, tvLp);
         col.setOnClickListener(v -> onTap.run());
         return col;
     }
@@ -670,7 +677,9 @@ public final class MainActivity extends Activity {
         col.addView(t);
 
         if (game.androidExclusiveBadgeInGrid) {
-            col.addView(label("安卓专享", 10.5f, C_MUTED, false));
+            TextView ex = label("安卓专享", 10.5f, C_MUTED, false);
+            ex.setGravity(Gravity.CENTER);
+            col.addView(ex);
         }
         col.setOnClickListener(v -> openDetail(game.appId));
         return col;
@@ -1572,7 +1581,7 @@ public final class MainActivity extends Activity {
 
         String sts2Ver = store.getSts2EngineVersionName();
         aboutCard.addView(makeBorderlessDetailRow(SteaMuxIcons.Kind.INFO, "关于 SteaMux",
-                "v" + installedVer, false, true,
+                "", false, true,
                 () -> showInfoSheet("关于 SteaMux v" + installedVer,
                         "极简正版 Steam 独立游戏移动端启动器与隔离 Mod 平台。\n\n"
                                 + "安卓端完整支持 5 款旗舰独立游戏（《杀戮尖塔 2》《星露谷物语》《卡牌生存：奇幻森林》《土豆兄弟》多 DLC 合包、《饥荒联机版》），每款游戏均运行于独立进程与独立存档目录。"

@@ -82,13 +82,17 @@ def dump_ui_nodes() -> list[dict[str, object]]:
 def tap_by_label(substrings: list[str], *, prefer_bottom: bool = False) -> tuple[int, int] | None:
     nodes = dump_ui_nodes()
     matches: list[dict[str, object]] = []
-    for sub in substrings:
-        sub_low = sub.lower()
-        for n in nodes:
-            txt = str(n["text"]).lower()
-            dsc = str(n["desc"]).lower()
-            if sub_low in txt or sub_low in dsc:
-                matches.append(n)
+    for exact_pass in (True, False):
+        for sub in substrings:
+            sub_low = sub.lower()
+            for n in nodes:
+                txt = str(n["text"]).strip().lower()
+                dsc = str(n["desc"]).strip().lower()
+                hit = (txt == sub_low or dsc == sub_low) if exact_pass else (sub_low in txt or sub_low in dsc)
+                if hit:
+                    matches.append(n)
+            if matches:
+                break
         if matches:
             break
     if not matches:
@@ -181,13 +185,17 @@ def main() -> int:
     if tap_by_label(["土豆兄弟"]):
         time.sleep(1.2)
         shots.append(screencap(out_dir / "android-07-game-detail-brotato-dlc.png"))
-        adb_shell("input keyevent 4")
+        if not tap_by_label(["游戏库"]):
+            adb_shell("input keyevent 4")
         time.sleep(0.8)
 
-    if tap_by_label(["卡牌生存：奇幻森林", "奇幻森林", "卡牌生存"]):
+    adb_shell("input swipe 540 1800 540 650 320")
+    time.sleep(1.0)
+    if tap_by_label(["卡牌生存: 奇幻森林", "卡牌生存：奇幻森林", "奇幻森林"]):
         time.sleep(1.2)
         shots.append(screencap(out_dir / "android-08-game-detail-cardsurvival.png"))
-        adb_shell("input keyevent 4")
+        if not tap_by_label(["游戏库"]):
+            adb_shell("input keyevent 4")
         time.sleep(0.8)
 
     tap_by_label(["账号与设置"], prefer_bottom=True)
