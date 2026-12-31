@@ -1471,6 +1471,108 @@ public class AndroidFullRegressionRunner {
                 || !bundleEntries.contains("Mods/SteaMuxQA.Orchard/data/user.json")) {
             throw new AssertionError("Exported bundle missing depot or Mods entries: " + bundleEntries);
         }
+
+        // RC11: 64, 65, 70 batches + unreadable/corrupt ledger MUST NEVER delete Mod A installed in batch 1!
+        Context ctx70 = new Context(new File(base, "batch70_env"));
+        SteaMuxCatalogAndStore store70 = new SteaMuxCatalogAndStore(ctx70);
+        Map<String, byte[]> modAMap = new LinkedHashMap<>();
+        modAMap.put("ModA/manifest.json", "{\\"Name\\":\\"Mod A\\",\\"Version\\":\\"1.0.0\\",\\"UniqueID\\":\\"Keep.ModA\\",\\"EntryDll\\":\\"a.dll\\"}".getBytes(StandardCharsets.UTF_8));
+        modAMap.put("ModA/a.dll", new byte[]{1, 2, 3});
+        modAMap.put("ModA/config.json", "{\\"keep\\":true}".getBytes(StandardCharsets.UTF_8));
+        File modAZip = makeZip(new File(ctx70.getFilesDir(), "moda.zip"), modAMap);
+        store70.importModZipFile(app, modAZip, null, 0);
+
+        Map<String, byte[]> modBMap = new LinkedHashMap<>();
+        modBMap.put("ModB/manifest.json", "{\\"Name\\":\\"Mod B\\",\\"Version\\":\\"1.0.0\\",\\"UniqueID\\":\\"Loop.ModB\\",\\"EntryDll\\":\\"b.dll\\"}".getBytes(StandardCharsets.UTF_8));
+        modBMap.put("ModB/b.dll", new byte[]{4, 5, 6});
+        File modBZip = makeZip(new File(ctx70.getFilesDir(), "modb.zip"), modBMap);
+
+        File modADir = new File(store70.gameRoot(app), "mods/Keep.ModA");
+        File modACfg = new File(modADir, "config.json");
+        for (int batchNo = 2; batchNo <= 70; batchNo++) {
+            store70.importModZipFile(app, modBZip, null, 0);
+            if (batchNo == 64 || batchNo == 65 || batchNo == 70) {
+                List<SteaMuxCatalogAndStore.ModItem> listed = store70.listInstalledMods(app);
+                if (listed.size() != 2 || !modACfg.isFile()) {
+                    throw new AssertionError("RC11 Android lost Keep.ModA at batch " + batchNo + " (size=" + listed.size() + ")!");
+                }
+                File exp70 = store70.exportGameAndModsToZip(app);
+                if (exp70 == null || !exp70.isFile()) {
+                    throw new AssertionError("RC11 Android exportGameAndModsToZip null at batch " + batchNo);
+                }
+                if (store70.listInstalledMods(app).size() != 2 || !modACfg.isFile()) {
+                    throw new AssertionError("RC11 Android export deleted Keep.ModA at batch " + batchNo + "!");
+                }
+            }
+        }
+        // Corrupt / unreadable pending ledger directory must ALSO never delete installed mods!
+        File unreadablePending = new File(store70.gameRoot(app), "mods/.steamux-pending-tx.txt");
+        unreadablePending.mkdirs();
+        if (store70.listInstalledMods(app).size() != 2 || !modACfg.isFile()) {
+            throw new AssertionError("RC11 Android unreadable pending ledger deleted installed mod!");
+        }
+        unreadablePending.delete();
+
+        // Explicit pending transaction (STATE=PENDING) MUST roll back ONLY the matching in-flight batch (including half-copied CREATED folder)!
+        File orphanNew = new File(store70.gameRoot(app), "mods/Orphan.Pending");
+        orphanNew.mkdirs();
+        java.nio.file.Files.write(new File(orphanNew, "manifest.json").toPath(), "{\\"Name\\":\\"Orphan\\",\\"Version\\":\\"1.0.0\\",\\"UniqueID\\":\\"Orphan.Pending\\",\\"EntryDll\\":\\"o.dll\\"}".getBytes(StandardCharsets.UTF_8));
+        java.nio.file.Files.write(new File(orphanNew, "o.dll").toPath(), new byte[]{9});
+        java.nio.file.Files.write(new File(orphanNew, "steamux-mod.json").toPath(), "{\\"id\\":\\"Orphan.Pending\\",\\"batchId\\":\\"tx999\\"}".getBytes(StandardCharsets.UTF_8));
+        File halfCopy = new File(store70.gameRoot(app), "mods/Orphan.HalfCopy");
+        halfCopy.mkdirs();
+        java.nio.file.Files.write(new File(halfCopy, "o.dll").toPath(), new byte[]{7});
+        java.nio.file.Files.write(unreadablePending.toPath(), "STATE=PENDING\\nBATCH=tx999\\nCREATED=Orphan.Pending,Orphan.HalfCopy,Keep.ModA\\nUPGRADED=\\n".getBytes(StandardCharsets.UTF_8));
+        if (store70.listInstalledMods(app).size() != 2 || orphanNew.exists() || halfCopy.exists() || !modACfg.isFile()) {
+            throw new AssertionError("RC11 Android explicit pending tx did not isolate rollback to matching/incomplete CREATED!");
+        }
+
+        // RC11: Legitimate mod ID ending in .partial MUST NOT be deleted as a temp file!
+        Map<String, byte[]> partialIdMap = new LinkedHashMap<>();
+        partialIdMap.put("ModP/manifest.json", "{\\"Name\\":\\"Valid Partial\\",\\"Version\\":\\"1.0.0\\",\\"UniqueID\\":\\"Proof.Valid.partial\\",\\"EntryDll\\":\\"p.dll\\"}".getBytes(StandardCharsets.UTF_8));
+        partialIdMap.put("ModP/p.dll", new byte[]{5, 5});
+        store70.importModZipFile(app, makeZip(new File(ctx70.getFilesDir(), "partial_id.zip"), partialIdMap), null, 0);
+        if (store70.listInstalledMods(app).size() != 3 || !new File(store70.gameRoot(app), "mods/Proof.Valid.partial").isDirectory()) {
+            throw new AssertionError("RC11 Android deleted valid mod folder ending in .partial!");
+        }
+
+        // RC11: Zero-byte content.json ContentPackFor MUST be rejected without overwriting existing 123-byte content.json!
+        String validCpContent = "{\\"Format\\":\\"2.0.0\\",\\"Changes\\":[{\\"Action\\":\\"EditData\\",\\"Target\\":\\"Data/Objects\\",\\"Entries\\":{\\"QA\\":\\"KeepExisting123BytesPayload!\\"}}]}";
+        Map<String, byte[]> validCpMap = new LinkedHashMap<>();
+        validCpMap.put("Pack/manifest.json", "{\\"Name\\":\\"CP Pack\\",\\"Version\\":\\"1.0.1\\",\\"UniqueID\\":\\"QA.ZeroGuard\\",\\"ContentPackFor\\":{\\"UniqueID\\":\\"Pathoschild.ContentPatcher\\"}}".getBytes(StandardCharsets.UTF_8));
+        validCpMap.put("Pack/content.json", validCpContent.getBytes(StandardCharsets.UTF_8));
+        store70.importModZipFile(app, makeZip(new File(ctx70.getFilesDir(), "cp_good.zip"), validCpMap), null, 0);
+        File cpContentFile = new File(store70.gameRoot(app), "mods/QA.ZeroGuard/content.json");
+        long cpOrigLen = cpContentFile.length();
+        Map<String, byte[]> zeroCpMap = new LinkedHashMap<>();
+        zeroCpMap.put("Pack/manifest.json", "{\\"Name\\":\\"CP Pack\\",\\"Version\\":\\"1.0.2\\",\\"UniqueID\\":\\"QA.ZeroGuard\\",\\"ContentPackFor\\":{\\"UniqueID\\":\\"Pathoschild.ContentPatcher\\"}}".getBytes(StandardCharsets.UTF_8));
+        zeroCpMap.put("Pack/content.json", new byte[0]);
+        boolean zeroRejected = false;
+        try {
+            store70.importModZipFile(app, makeZip(new File(ctx70.getFilesDir(), "cp_zero.zip"), zeroCpMap), null, 0);
+        } catch (IOException expected) {
+            zeroRejected = true;
+        }
+        if (!zeroRejected || cpContentFile.length() != cpOrigLen) {
+            throw new AssertionError("RC11 Android accepted zero-byte content.json pack!");
+        }
+
+        // RC11: Mutual required dependency cycle (Cycle1 <-> Cycle2) MUST be disabled with cycle warning!
+        Map<String, byte[]> cyc1Map = new LinkedHashMap<>();
+        cyc1Map.put("C1/manifest.json", "{\\"Name\\":\\"C1\\",\\"Version\\":\\"1.0.0\\",\\"UniqueID\\":\\"Proof.Cycle1\\",\\"EntryDll\\":\\"c1.dll\\",\\"Dependencies\\":[{\\"UniqueID\\":\\"Proof.Cycle2\\"}]}".getBytes(StandardCharsets.UTF_8));
+        cyc1Map.put("C1/c1.dll", new byte[]{1});
+        Map<String, byte[]> cyc2Map = new LinkedHashMap<>();
+        cyc2Map.put("C2/manifest.json", "{\\"Name\\":\\"C2\\",\\"Version\\":\\"1.0.0\\",\\"UniqueID\\":\\"Proof.Cycle2\\",\\"EntryDll\\":\\"c2.dll\\",\\"Dependencies\\":[{\\"UniqueID\\":\\"Proof.Cycle1\\"}]}".getBytes(StandardCharsets.UTF_8));
+        cyc2Map.put("C2/c2.dll", new byte[]{2});
+        store70.importModZipFile(app, makeZip(new File(ctx70.getFilesDir(), "cyc1.zip"), cyc1Map), null, 0);
+        store70.importModZipFile(app, makeZip(new File(ctx70.getFilesDir(), "cyc2.zip"), cyc2Map), null, 0);
+        for (SteaMuxCatalogAndStore.ModItem mi : store70.listInstalledMods(app)) {
+            if ("Proof.Cycle1".equals(mi.id) || "Proof.Cycle2".equals(mi.id)) {
+                if (mi.enabled || mi.issueWarning == null || !mi.issueWarning.contains("循环")) {
+                    throw new AssertionError("RC11 Android failed to exclude dependency cycle for " + mi.id + ": enabled=" + mi.enabled + " warn=" + mi.issueWarning);
+                }
+            }
+        }
         System.out.println("smapi_deps_flatten_and_rollback=PASS");
     }
 }
@@ -1638,6 +1740,8 @@ public class AndroidFullRegressionRunner {
                 extract_cs_member("private const string ModRollbackPrefix"),
                 extract_cs_member("private const string ModRollbackSuffix"),
                 extract_cs_member("private const string SupportedSmapiApiVersion"),
+                extract_cs_member("private readonly object _modsTxGate"),
+                extract_cs_member("private int _activeModImportDepth"),
                 extract_cs_member("public bool IsModsMasterEnabled(uint appId)"),
                 extract_cs_member("public void SetModsMasterEnabled(uint appId, bool enabled)"),
                 extract_cs_member("public bool IsSingleModUserSelected(uint appId, string modId)"),
@@ -1647,12 +1751,16 @@ public class AndroidFullRegressionRunner {
                 extract_cs_member("public Dictionary<int, (bool Active, bool HasWarning)> ReadNexusModStates(uint appId)"),
                 extract_cs_member("public (bool Ok, string DisplayName) ImportModZip(uint appId, string archivePath)"),
                 extract_cs_member("public (bool Ok, string DisplayName) ImportModZip(uint appId, string archivePath, string? sourceOverride, int? nexusModId = null)"),
+                extract_cs_member("private const string PendingModTxFile"),
                 extract_cs_member("private sealed record MultiGameWorkshopRecord"),
                 extract_cs_member("private sealed class MultiGameModsState"),
                 extract_cs_member("private MultiGameModsState LoadModsSettings(uint appId)"),
                 extract_cs_member("private void SaveModsSettings(uint appId, MultiGameModsState state)"),
+                extract_cs_member("private static void WritePendingModTxAtomically("),
+                extract_cs_member("private static (string? BatchId, List<string> Created, List<string> Upgraded) TryReadExplicitPendingModTx(string pendingTxPath)"),
                 extract_cs_member("private void RecoverInterruptedModsSwap(uint appId, string modsFolder)"),
-                extract_cs_member("private static (string? BatchId, bool? HadExisting) ReadModBatchInfo(string modDir)"),
+                extract_cs_member("private static bool AllPeersCompleteWithBatch(string modsFolder, string batchId, IReadOnlyList<string> peers)"),
+                extract_cs_member("private static (string? BatchId, IReadOnlyList<string> Peers) ReadModBatchInfo(string modDir)"),
                 extract_cs_member("private static bool IsCompleteModDirectory(string modDir)"),
                 extract_cs_member("private static bool IsManifestOrDocFilename(string fileName)"),
                 extract_cs_member("private static void RestoreRollbackFolder(string rollbackDir, string livePath)"),
@@ -2300,6 +2408,117 @@ try
                 && entryNames.Contains("Mods/Bouhm.NPCMapLocations/config.json")
                 && entryNames.Contains("Mods/Bouhm.NPCMapLocations/data/user.json");
         }
+
+        // RC11: 64, 65, 70 batches + missing/corrupt/unreadable ledger & settings MUST NEVER delete Mod A installed in batch 1!
+        string b70Dir = Path.Combine(tmp.FullName, "z7_batch70");
+        Directory.CreateDirectory(b70Dir);
+        var b70Mgr = new SteaMuxMultiGameManager(b70Dir) { CurrentAccountKey = acct };
+        string modAZip = Path.Combine(b70Dir, "moda.zip");
+        using (var z = ZipFile.Open(modAZip, ZipArchiveMode.Create))
+        {
+            using (var w = new StreamWriter(z.CreateEntry("ModA/manifest.json").Open()))
+                w.Write("{\\"Name\\":\\"Mod A\\",\\"Version\\":\\"1.0.0\\",\\"UniqueID\\":\\"Keep.ModA\\",\\"EntryDll\\":\\"a.dll\\"}");
+            using (var s = z.CreateEntry("ModA/a.dll").Open()) s.Write([1, 2, 3]);
+            using (var w2 = new StreamWriter(z.CreateEntry("ModA/config.json").Open())) w2.Write("{\\"keep\\":true}");
+        }
+        string modBZip = Path.Combine(b70Dir, "modb.zip");
+        using (var z = ZipFile.Open(modBZip, ZipArchiveMode.Create))
+        {
+            using (var w = new StreamWriter(z.CreateEntry("ModB/manifest.json").Open()))
+                w.Write("{\\"Name\\":\\"Mod B\\",\\"Version\\":\\"1.0.0\\",\\"UniqueID\\":\\"Loop.ModB\\",\\"EntryDll\\":\\"b.dll\\"}");
+            using (var s = z.CreateEntry("ModB/b.dll").Open()) s.Write([4, 5, 6]);
+        }
+        b70Mgr.ImportModZip(413150u, modAZip);
+        string modACfg = Path.Combine(b70Mgr.GetModsFolder(413150u), "Keep.ModA", "config.json");
+        for (int batchNo = 2; batchNo <= 70; batchNo++)
+        {
+            b70Mgr.ImportModZip(413150u, modBZip);
+            if (batchNo is 64 or 65 or 70)
+            {
+                z7Ok &= b70Mgr.ReadMods(413150u).TotalCount == 2 && File.Exists(modACfg);
+                string exp70 = b70Mgr.ExportMergedDepotArchive(new SteaMuxGameEntry(413150u, "Stardew Valley"), CancellationToken.None);
+                using var ez70 = ZipFile.OpenRead(exp70);
+                z7Ok &= ez70.Entries.Any(e => e.FullName.Equals("Mods/Keep.ModA/config.json", StringComparison.OrdinalIgnoreCase))
+                    && b70Mgr.ReadMods(413150u).TotalCount == 2 && File.Exists(modACfg);
+            }
+        }
+        // Corrupt / unreadable mods-settings.json AND unreadable pending-tx directory MUST NOT delete Mod A or Mod B!
+        string b70Settings = Path.Combine(b70Mgr.GetGameRoot(413150u), "mods-settings.json");
+        File.WriteAllText(b70Settings, "{{{corrupt");
+        string pendingPath = Path.Combine(b70Mgr.GetModsFolder(413150u), ".steamux-pending-tx.txt");
+        Directory.CreateDirectory(pendingPath);
+        z7Ok &= b70Mgr.ReadMods(413150u).TotalCount == 2 && File.Exists(modACfg);
+        Directory.Delete(pendingPath, recursive: true);
+
+        // Explicit pending transaction (STATE=PENDING) MUST roll back ONLY the matching in-flight batchId (including half-copied CREATED folder)!
+        string orphanDir = Path.Combine(b70Mgr.GetModsFolder(413150u), "Orphan.Pending");
+        Directory.CreateDirectory(orphanDir);
+        File.WriteAllText(Path.Combine(orphanDir, "manifest.json"), "{\\"Name\\":\\"Orphan\\",\\"Version\\":\\"1.0.0\\",\\"UniqueID\\":\\"Orphan.Pending\\",\\"EntryDll\\":\\"o.dll\\"}");
+        File.WriteAllBytes(Path.Combine(orphanDir, "o.dll"), [9]);
+        File.WriteAllText(Path.Combine(orphanDir, ".steamux-mod.json"), "{\\"name\\":\\"Orphan\\",\\"batchId\\":\\"tx999\\"}");
+        string halfCopyDir = Path.Combine(b70Mgr.GetModsFolder(413150u), "Orphan.HalfCopy");
+        Directory.CreateDirectory(halfCopyDir);
+        File.WriteAllBytes(Path.Combine(halfCopyDir, "o.dll"), [7]);
+        File.WriteAllText(pendingPath, "STATE=PENDING\\nBATCH=tx999\\nCREATED=Orphan.Pending,Orphan.HalfCopy,Keep.ModA\\nUPGRADED=\\n");
+        z7Ok &= b70Mgr.ReadMods(413150u).TotalCount == 2 && !Directory.Exists(orphanDir) && !Directory.Exists(halfCopyDir) && File.Exists(modACfg);
+
+        // RC11: Legitimate mod ID ending in .partial MUST NOT be deleted as a temp file!
+        string partialIdZip = Path.Combine(b70Dir, "partial_id.zip");
+        using (var z = ZipFile.Open(partialIdZip, ZipArchiveMode.Create))
+        {
+            using (var w = new StreamWriter(z.CreateEntry("ModP/manifest.json").Open()))
+                w.Write("{\\"Name\\":\\"Valid Partial\\",\\"Version\\":\\"1.0.0\\",\\"UniqueID\\":\\"Proof.Valid.partial\\",\\"EntryDll\\":\\"p.dll\\"}");
+            using (var s = z.CreateEntry("ModP/p.dll").Open()) s.Write([5, 5]);
+        }
+        b70Mgr.ImportModZip(413150u, partialIdZip);
+        z7Ok &= b70Mgr.ReadMods(413150u).TotalCount == 3 && Directory.Exists(Path.Combine(b70Mgr.GetModsFolder(413150u), "Proof.Valid.partial"));
+
+        // RC11: Zero-byte content.json ContentPackFor MUST be rejected without overwriting existing content.json!
+        string cpGoodZip = Path.Combine(b70Dir, "cp_good.zip");
+        string cpValidBody = "{\\"Format\\":\\"2.0.0\\",\\"Changes\\":[{\\"Action\\":\\"EditData\\",\\"Target\\":\\"Data/Objects\\",\\"Entries\\":{\\"QA\\":\\"KeepExisting123BytesPayload!\\"}}]}";
+        using (var z = ZipFile.Open(cpGoodZip, ZipArchiveMode.Create))
+        {
+            using (var w = new StreamWriter(z.CreateEntry("Pack/manifest.json").Open()))
+                w.Write("{\\"Name\\":\\"CP Pack\\",\\"Version\\":\\"1.0.1\\",\\"UniqueID\\":\\"QA.ZeroGuard\\",\\"ContentPackFor\\":{\\"UniqueID\\":\\"Pathoschild.ContentPatcher\\"}}");
+            using (var w2 = new StreamWriter(z.CreateEntry("Pack/content.json").Open()))
+                w2.Write(cpValidBody);
+        }
+        b70Mgr.ImportModZip(413150u, cpGoodZip);
+        string cpInstalledFile = Path.Combine(b70Mgr.GetModsFolder(413150u), "QA.ZeroGuard", "content.json");
+        long cpInstalledLen = new FileInfo(cpInstalledFile).Length;
+        string cpZeroZip = Path.Combine(b70Dir, "cp_zero.zip");
+        using (var z = ZipFile.Open(cpZeroZip, ZipArchiveMode.Create))
+        {
+            using (var w = new StreamWriter(z.CreateEntry("Pack/manifest.json").Open()))
+                w.Write("{\\"Name\\":\\"CP Pack\\",\\"Version\\":\\"1.0.2\\",\\"UniqueID\\":\\"QA.ZeroGuard\\",\\"ContentPackFor\\":{\\"UniqueID\\":\\"Pathoschild.ContentPatcher\\"}}");
+            z.CreateEntry("Pack/content.json");
+        }
+        bool cpZeroRejected = false;
+        try { b70Mgr.ImportModZip(413150u, cpZeroZip); } catch (InvalidDataException) { cpZeroRejected = true; }
+        z7Ok &= cpZeroRejected && new FileInfo(cpInstalledFile).Length == cpInstalledLen;
+
+        // RC11: Mutual required dependency cycle (Cycle1 <-> Cycle2) MUST be disabled with cycle warning!
+        string cyc1Zip = Path.Combine(b70Dir, "cyc1.zip");
+        using (var z = ZipFile.Open(cyc1Zip, ZipArchiveMode.Create))
+        {
+            using (var w = new StreamWriter(z.CreateEntry("C1/manifest.json").Open()))
+                w.Write("{\\"Name\\":\\"C1\\",\\"Version\\":\\"1.0.0\\",\\"UniqueID\\":\\"Proof.Cycle1\\",\\"EntryDll\\":\\"c1.dll\\",\\"Dependencies\\":[{\\"UniqueID\\":\\"Proof.Cycle2\\"}]}");
+            using (var s = z.CreateEntry("C1/c1.dll").Open()) s.Write([1]);
+        }
+        string cyc2Zip = Path.Combine(b70Dir, "cyc2.zip");
+        using (var z = ZipFile.Open(cyc2Zip, ZipArchiveMode.Create))
+        {
+            using (var w = new StreamWriter(z.CreateEntry("C2/manifest.json").Open()))
+                w.Write("{\\"Name\\":\\"C2\\",\\"Version\\":\\"1.0.0\\",\\"UniqueID\\":\\"Proof.Cycle2\\",\\"EntryDll\\":\\"c2.dll\\",\\"Dependencies\\":[{\\"UniqueID\\":\\"Proof.Cycle1\\"}]}");
+            using (var s = z.CreateEntry("C2/c2.dll").Open()) s.Write([2]);
+        }
+        b70Mgr.ImportModZip(413150u, cyc1Zip);
+        b70Mgr.ImportModZip(413150u, cyc2Zip);
+        var cycRead = b70Mgr.ReadMods(413150u).Items;
+        var cyc1Item = cycRead.Single(x => x.Id == "Proof.Cycle1");
+        var cyc2Item = cycRead.Single(x => x.Id == "Proof.Cycle2");
+        z7Ok &= !cyc1Item.On && cyc1Item.IssueWarning != null && cyc1Item.IssueWarning.Contains("循环")
+            && !cyc2Item.On && cyc2Item.IssueWarning != null && cyc2Item.IssueWarning.Contains("循环");
 
         // RC9 Z8-B: SteaMuxNexusClient SSO rejects 'vortex' & survives > 900ms (1150ms) idle wait without ClientWebSocket Aborted!
         bool vortexRejected = false;

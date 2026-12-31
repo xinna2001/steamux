@@ -1523,10 +1523,16 @@ public final class SteaMuxCatalogAndStore {
         }
     }
 
+    private final Object modsTxLock = new Object();
+    private int activeModImportDepth = 0;
+
     public List<ModItem> listInstalledMods(int appId) {
+        synchronized (modsTxLock) {
         List<ModItem> out = new ArrayList<>();
         File modsDir = new File(gameRoot(appId), "mods");
-        recoverInterruptedModSwaps(modsDir);
+        if (activeModImportDepth == 0) {
+            recoverInterruptedModSwaps(modsDir);
+        }
         File[] children = modsDir.listFiles();
         if (children == null) return out;
         Arrays.sort(children, Comparator.comparing(File::getName));
@@ -1649,12 +1655,39 @@ public final class SteaMuxCatalogAndStore {
             }
         }
 
+        // Exclude mutual/cyclic required dependency loops via bottom-up topological grounding (Kahn least fixed point)
+        Set<String> groundedIds = new HashSet<>();
+        boolean groundedProgress = true;
+        while (groundedProgress) {
+            groundedProgress = false;
+            java.util.Map<String, String> groundedVersions = new java.util.HashMap<>();
+            for (RawMod r : rawList) {
+                if (!groundedIds.contains(r.id)) continue;
+                groundedVersions.put(r.id.toLowerCase(Locale.US), r.cleanSemVer);
+                if (r.uniqueId != null && !r.uniqueId.isEmpty()) {
+                    groundedVersions.put(r.uniqueId.toLowerCase(Locale.US), r.cleanSemVer);
+                }
+            }
+            for (RawMod r : rawList) {
+                if (groundedIds.contains(r.id) || !Boolean.TRUE.equals(depReadyById.get(r.id))) continue;
+                if (computeModIssueWarning(r.minApiVer, r.reqDeps, groundedVersions) == null) {
+                    groundedIds.add(r.id);
+                    groundedProgress = true;
+                }
+            }
+        }
+
         for (RawMod r : rawList) {
+            if (Boolean.TRUE.equals(depReadyById.get(r.id)) && !groundedIds.contains(r.id)) {
+                depReadyById.put(r.id, false);
+                warnById.put(r.id, "存在循环前置依赖，无法加载");
+            }
             boolean effectiveOn = masterOn && Boolean.TRUE.equals(depReadyById.get(r.id));
             String warn = warnById.get(r.id);
             out.add(new ModItem(r.id, r.name, r.ver, r.src, r.reqFw, effectiveOn, warn, r.nexusModId));
         }
         return out;
+        }
     }
 
     public boolean isSingleModSelected(int appId, String modId) {
@@ -1726,6 +1759,7 @@ public final class SteaMuxCatalogAndStore {
     }
 
     private String importModZipInternal(int appId, Uri uri, String sourceOverride, int nexusModId) throws Exception {
+        synchronized (modsTxLock) {
         String fallbackId = "mod_" + (System.currentTimeMillis() % 100000);
         String rawLast = uri.getLastPathSegment();
         if (rawLast != null) {
@@ -1736,7 +1770,9 @@ public final class SteaMuxCatalogAndStore {
 
         File modsRoot = new File(gameRoot(appId), "mods");
         modsRoot.mkdirs();
-        recoverInterruptedModSwaps(modsRoot);
+        if (activeModImportDepth == 0) {
+            recoverInterruptedModSwaps(modsRoot);
+        }
 
         File rawUnpackDir = new File(modsRoot, MOD_STAGING_PREFIX + "unpack_" + System.nanoTime() + MOD_STAGING_SUFFIX);
         deleteRecursive(rawUnpackDir);
@@ -1818,7 +1854,18 @@ public final class SteaMuxCatalogAndStore {
                             throw new java.io.IOException("无效的星露谷模组压缩包：manifest.json 必须声明 EntryDll 或有效的 ContentPackFor");
                         }
                         if (countSubstantiveModPayloadFiles(modSrcDir) <= 0) {
-                            throw new java.io.IOException("无效的星露谷内容包：缺少模组内容文件");
+                            throw new java.io.IOException("无效的星露谷内容包：缺少非空模组内容文件");
+                        }
+                        File contentJson = findCaseInsensitiveRelativeFile(modSrcDir, "content.json");
+                        if (contentJson != null) {
+                            if (!contentJson.isFile() || contentJson.length() <= 0) {
+                                throw new java.io.IOException("无效的星露谷内容包：content.json 为空文件");
+                            }
+                            try {
+                                parseLenientJsonObject(readFileString(contentJson));
+                            } catch (Exception badContentJson) {
+                                throw new java.io.IOException("无效的星露谷内容包：content.json 格式损坏");
+                            }
                         }
                     }
 
@@ -1861,7 +1908,6 @@ public final class SteaMuxCatalogAndStore {
                     meta.put("requiredFramework", "SMAPI 4.5.2");
                     meta.put("requiredDepsCsv", depCsv.toString());
                     meta.put("batchId", batchId);
-                    meta.put("hadExisting", String.valueOf(hadExisting));
                     if (minApi != null && !minApi.isEmpty()) {
                         meta.put("minimumApiVersion", minApi);
                     }
@@ -1874,6 +1920,20 @@ public final class SteaMuxCatalogAndStore {
                     boolean prevHadKey = prefs.contains(prefKey);
                     boolean prevUserOn = prefs.getBoolean(prefKey, true);
                     stagedUnits.add(new StagedModUnit(unitId, unitName, unitStage, targetDir, rollbackDir, hadExisting, prevHadKey, prevUserOn));
+                }
+                if (stagedUnits.size() > 1) {
+                    StringBuilder peersSb = new StringBuilder();
+                    for (int i = 0; i < stagedUnits.size(); i++) {
+                        if (i > 0) peersSb.append(',');
+                        peersSb.append(stagedUnits.get(i).modId);
+                    }
+                    String peersCsv = peersSb.toString();
+                    for (StagedModUnit u : stagedUnits) {
+                        File mfMeta = new File(u.stagingDir, "steamux-mod.json");
+                        JSONObject metaObj = new JSONObject(readFileString(mfMeta));
+                        metaObj.put("batchPeersCsv", peersCsv);
+                        writeFileStringAtomically(mfMeta, metaObj.toString(2));
+                    }
                 }
             } else {
                 String modId = fallbackId;
@@ -1957,7 +2017,6 @@ public final class SteaMuxCatalogAndStore {
                 meta.put("requiredFramework", requiredFramework);
                 meta.put("requiredDepsCsv", "");
                 meta.put("batchId", batchId);
-                meta.put("hadExisting", String.valueOf(hadExisting));
                 if (nexusModId > 0) {
                     meta.put("nexusModId", String.valueOf(nexusModId));
                 }
@@ -1978,8 +2037,24 @@ public final class SteaMuxCatalogAndStore {
             deleteRecursive(rawUnpackDir);
         }
 
-        // Atomic batch commit: keep .steamux-rb-<id>.rollback until ALL directory swaps AND batch commit ledger succeed!
+        // Atomic batch commit: record explicit in-flight pending tx, swap all units, then clear pending tx BEFORE deleting .rollback!
+        File pendingTxFile = new File(modsRoot, ".steamux-pending-tx.txt");
+        activeModImportDepth++;
         try {
+            StringBuilder createdCsv = new StringBuilder();
+            StringBuilder upgradedCsv = new StringBuilder();
+            for (StagedModUnit u : stagedUnits) {
+                if (u.hadExisting) {
+                    if (upgradedCsv.length() > 0) upgradedCsv.append(',');
+                    upgradedCsv.append(u.modId);
+                } else {
+                    if (createdCsv.length() > 0) createdCsv.append(',');
+                    createdCsv.append(u.modId);
+                }
+            }
+            writeFileStringAtomically(pendingTxFile,
+                    "STATE=PENDING\nBATCH=" + batchId + "\nCREATED=" + createdCsv + "\nUPGRADED=" + upgradedCsv + "\n");
+
             for (StagedModUnit u : stagedUnits) {
                 if (u.hadExisting && u.targetDir.exists()) {
                     moveDirectoryWithStagingFallback(modsRoot, u.targetDir, u.rollbackDir);
@@ -2002,8 +2077,10 @@ public final class SteaMuxCatalogAndStore {
                 stageDstModOverridesLua();
             }
 
-            // Single atomic batch commit point on disk!
-            recordCommittedModBatch(modsRoot, batchId);
+            // Single atomic commit point: clear explicit pending-tx marker!
+            if (pendingTxFile.exists() && !pendingTxFile.delete()) {
+                throw new java.io.IOException("无法完成模组事务提交标记清理");
+            }
         } catch (Exception swapErr) {
             for (StagedModUnit u : stagedUnits) {
                 deleteRecursive(u.stagingDir);
@@ -2029,12 +2106,15 @@ public final class SteaMuxCatalogAndStore {
                     }
                 }
             }
+            deleteRecursive(pendingTxFile);
             if (appId == APP_CARD_SURVIVAL) {
                 try { syncCsffBepInExPlugins(); } catch (Exception ignored) {}
             } else if (appId == APP_DST) {
                 try { stageDstModOverridesLua(); } catch (Exception ignored) {}
             }
             throw swapErr;
+        } finally {
+            activeModImportDepth--;
         }
 
         for (StagedModUnit u : stagedUnits) {
@@ -2044,6 +2124,7 @@ public final class SteaMuxCatalogAndStore {
         return stagedUnits.size() == 1
                 ? stagedUnits.get(0).displayName
                 : (stagedUnits.get(0).displayName + " 等 " + stagedUnits.size() + " 项");
+        }
     }
 
     private static void moveDirectoryWithStagingFallback(File modsRoot, File src, File dst) throws Exception {
@@ -2066,42 +2147,22 @@ public final class SteaMuxCatalogAndStore {
         }
     }
 
-    private static Set<String> loadCommittedModBatches(File modsDir) {
-        Set<String> set = new java.util.LinkedHashSet<>();
-        if (modsDir == null) return set;
-        File ledger = new File(modsDir, ".steamux-committed-batches.txt");
-        if (!ledger.isFile()) return set;
-        try {
-            String raw = readFileString(ledger);
-            for (String line : raw.split("\\r?\\n")) {
-                String trimmed = line.trim();
-                if (!trimmed.isEmpty()) set.add(trimmed);
-            }
-        } catch (Exception ignored) {}
-        return set;
-    }
-
-    private static void recordCommittedModBatch(File modsDir, String batchId) throws Exception {
-        Set<String> all = loadCommittedModBatches(modsDir);
-        all.add(batchId);
-        List<String> list = new ArrayList<>(all);
-        int start = Math.max(0, list.size() - 64);
-        StringBuilder sb = new StringBuilder();
-        for (int i = start; i < list.size(); i++) {
-            sb.append(list.get(i)).append('\n');
-        }
-        writeFileStringAtomically(new File(modsDir, ".steamux-committed-batches.txt"), sb.toString());
-    }
-
     private static void writeFileStringAtomically(File dst, String content) throws Exception {
         if (dst.getParentFile() != null) dst.getParentFile().mkdirs();
         File partial = new File(dst.getParentFile(), dst.getName() + ".partial");
         try {
             writeFileString(partial, content);
-            if (dst.exists()) dst.delete();
-            if (!partial.renameTo(dst)) {
-                copyFile(partial, dst);
-                partial.delete();
+            try {
+                java.nio.file.Files.move(
+                        partial.toPath(),
+                        dst.toPath(),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                        java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+            } catch (Exception moveEx) {
+                java.nio.file.Files.move(
+                        partial.toPath(),
+                        dst.toPath(),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
             }
         } catch (Exception e) {
             deleteRecursive(partial);
@@ -2109,21 +2170,81 @@ public final class SteaMuxCatalogAndStore {
         }
     }
 
+    private static String[] tryReadExplicitPendingModTx(File pendingTxFile) {
+        if (pendingTxFile == null || !pendingTxFile.isFile()) return null;
+        try {
+            String raw = readFileString(pendingTxFile);
+            boolean isPending = false;
+            String batchId = "";
+            String created = "";
+            String upgraded = "";
+            for (String rawLine : raw.split("\\r?\\n")) {
+                String line = rawLine.trim();
+                if ("STATE=PENDING".equals(line)) {
+                    isPending = true;
+                } else if (line.startsWith("BATCH=")) {
+                    batchId = line.substring("BATCH=".length()).trim();
+                } else if (line.startsWith("CREATED=")) {
+                    created = line.substring("CREATED=".length()).trim();
+                } else if (line.startsWith("UPGRADED=")) {
+                    upgraded = line.substring("UPGRADED=".length()).trim();
+                }
+            }
+            return (isPending && !batchId.isEmpty()) ? new String[]{batchId, created, upgraded} : null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     private static void recoverInterruptedModSwaps(File modsDir) {
         File[] children = modsDir != null ? modsDir.listFiles() : null;
         if (children == null) return;
-        Set<String> committedBatches = loadCommittedModBatches(modsDir);
 
-        // 1. Clean abandoned staging directories & partial files
+        // 1. Clean abandoned staging directories & partial temp files (never delete legitimate mod folders ending in .partial!)
         for (File f : children) {
             String nm = f.getName();
             if ((nm.startsWith(MOD_STAGING_PREFIX) && nm.endsWith(MOD_STAGING_SUFFIX))
-                    || nm.endsWith(".partial")) {
+                    || (f.isFile() && nm.endsWith(".partial"))
+                    || ".steamux-committed-batches.txt".equals(nm)) {
                 deleteRecursive(f);
             }
         }
 
-        // 2. Resolve .steamux-rb-<id>.rollback and legacy <id>.rollback backups with whole-batch & completeness awareness
+        // 2. Roll back ONLY an explicit, verified in-flight pending transaction (.steamux-pending-tx.txt).
+        // Never infer "uncommitted" from missing/evicted/unreadable ledgers!
+        File pendingTxFile = new File(modsDir, ".steamux-pending-tx.txt");
+        String[] pendingTx = tryReadExplicitPendingModTx(pendingTxFile);
+        if (pendingTx != null) {
+            String txBatchId = pendingTx[0];
+            if (!pendingTx[2].isEmpty()) {
+                for (String rawId : pendingTx[2].split(",")) {
+                    String safeId = new File(rawId.trim()).getName();
+                    if (safeId.isEmpty()) continue;
+                    File rb = new File(modsDir, MOD_ROLLBACK_PREFIX + safeId + MOD_ROLLBACK_SUFFIX);
+                    File live = new File(modsDir, safeId);
+                    if (isCompleteModDirectory(rb)) {
+                        restoreRollbackDirectory(rb, live);
+                    } else if (isCompleteModDirectory(live) && rb.exists()) {
+                        deleteRecursive(rb);
+                    }
+                }
+            }
+            if (!pendingTx[1].isEmpty()) {
+                for (String rawId : pendingTx[1].split(",")) {
+                    String safeId = new File(rawId.trim()).getName();
+                    if (safeId.isEmpty() || safeId.startsWith(".")) continue;
+                    File live = new File(modsDir, safeId);
+                    if (!live.exists()) continue;
+                    String[] liveInfo = readModBatchInfo(live);
+                    if (txBatchId.equals(liveInfo[0]) || !isCompleteModDirectory(live)) {
+                        deleteRecursive(live);
+                    }
+                }
+            }
+            deleteRecursive(pendingTxFile);
+        }
+
+        // 3. Resolve remaining .steamux-rb-<id>.rollback and legacy <id>.rollback backups with completeness & peer-coherence checks
         File[] secondPass = modsDir.listFiles();
         if (secondPass == null) return;
         for (File f : secondPass) {
@@ -2134,16 +2255,18 @@ public final class SteaMuxCatalogAndStore {
                 File live = new File(modsDir, liveName);
                 boolean rbComplete = isCompleteModDirectory(f);
                 boolean liveComplete = isCompleteModDirectory(live);
-                String[] liveBatch = readModBatchInfo(live);
 
-                if (liveComplete && liveBatch[0] != null && committedBatches.contains(liveBatch[0])) {
-                    // Batch already durably committed; leftover .rollback is from an interrupted post-commit cleanup -> roll forward!
-                    deleteRecursive(f);
-                } else if (rbComplete) {
-                    restoreRollbackDirectory(f, live);
-                } else if (liveComplete) {
-                    // Incomplete .rollback coexisting with intact live mod -> discard incomplete backup and preserve live!
-                    deleteRecursive(f);
+                if (liveComplete) {
+                    String[] liveBatch = readModBatchInfo(live);
+                    if (!rbComplete) {
+                        // Incomplete .rollback coexisting with intact live mod -> discard incomplete backup and preserve live!
+                        deleteRecursive(f);
+                    } else if (liveBatch[0] != null && allPeersCompleteWithBatch(modsDir, liveBatch[0], liveBatch[1])) {
+                        // No pending tx exists and all batch peers completed at liveBatch[0] -> leftover post-commit .rollback, roll forward!
+                        deleteRecursive(f);
+                    } else {
+                        restoreRollbackDirectory(f, live);
+                    }
                 } else {
                     restoreRollbackDirectory(f, live);
                 }
@@ -2165,17 +2288,19 @@ public final class SteaMuxCatalogAndStore {
                 }
             }
         }
+    }
 
-        // 3. Remove newly created mod folders from an uncommitted interrupted batch (where hadExisting == false)
-        File[] thirdPass = modsDir.listFiles();
-        if (thirdPass == null) return;
-        for (File f : thirdPass) {
-            if (!f.isDirectory() || f.getName().startsWith(".")) continue;
-            String[] batch = readModBatchInfo(f);
-            if (batch[0] != null && !committedBatches.contains(batch[0]) && "false".equalsIgnoreCase(batch[1])) {
-                deleteRecursive(f);
-            }
+    private static boolean allPeersCompleteWithBatch(File modsDir, String batchId, String peersCsv) {
+        if (peersCsv == null || peersCsv.trim().isEmpty()) return true;
+        for (String rawPeer : peersCsv.split(",")) {
+            String peerId = rawPeer.trim();
+            if (peerId.isEmpty()) continue;
+            File peerDir = new File(modsDir, peerId);
+            if (!isCompleteModDirectory(peerDir)) return false;
+            String[] peerBatch = readModBatchInfo(peerDir);
+            if (!batchId.equals(peerBatch[0])) return false;
         }
+        return true;
     }
 
     private static String[] readModBatchInfo(File modDir) {
@@ -2184,8 +2309,8 @@ public final class SteaMuxCatalogAndStore {
         try {
             JSONObject obj = new JSONObject(readFileString(meta));
             String bid = obj.optString("batchId", "").trim();
-            String had = obj.optString("hadExisting", "").trim();
-            return new String[]{bid.isEmpty() ? null : bid, had.isEmpty() ? null : had};
+            String peers = obj.optString("batchPeersCsv", "").trim();
+            return new String[]{bid.isEmpty() ? null : bid, peers.isEmpty() ? null : peers};
         } catch (Exception e) {
             return new String[]{null, null};
         }
@@ -2234,7 +2359,7 @@ public final class SteaMuxCatalogAndStore {
         for (File k : kids) {
             if (k.isDirectory()) {
                 count += countSubstantiveModPayloadFiles(k);
-            } else if (!isManifestOrDocFilename(k.getName())) {
+            } else if (k.isFile() && k.length() > 0 && !isManifestOrDocFilename(k.getName())) {
                 count++;
             }
         }

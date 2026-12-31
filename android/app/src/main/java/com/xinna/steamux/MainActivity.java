@@ -2864,6 +2864,7 @@ public final class MainActivity extends Activity {
 
         final boolean[] busy = new boolean[]{false};
         final boolean[] sheetDismissed = new boolean[]{false};
+        final int[] precheckSeq = new int[]{0};
         final SteaMuxAndroidSteamAuth.RouteProbe[] latestHealthyProbe = new SteaMuxAndroidSteamAuth.RouteProbe[]{null};
         final SteaMuxAndroidSteamAuth.AuthOutcome[] pendingGuardState = new SteaMuxAndroidSteamAuth.AuthOutcome[]{null};
         final ConnectivityManager[] loginCmRef = new ConnectivityManager[]{null};
@@ -2889,6 +2890,7 @@ public final class MainActivity extends Activity {
         submitBtn.setBackground(box(C_EMERALD, 14, 0, 0));
 
         Runnable runRoutePrecheck = () -> {
+            final int mySeq = ++precheckSeq[0];
             if (forceOfflinePreview) {
                 latestHealthyProbe[0] = null;
                 noticeTv.setText("连不上 Steam，请检查网络");
@@ -2898,20 +2900,28 @@ public final class MainActivity extends Activity {
             bgPool.execute(() -> {
                 final SteaMuxAndroidSteamAuth.RouteProbe probe = SteaMuxAndroidSteamAuth.probeOfficialRoutes(this);
                 uiHandler.post(() -> {
+                    if (mySeq < precheckSeq[0]) return;
                     if (sheetDismissed[0] || !d.isShowing() || busy[0]) return;
+                    if (latestHealthyProbe[0] != null && probe.probedAtMs < latestHealthyProbe[0].probedAtMs) return;
                     if (!probe.reachable) {
                         latestHealthyProbe[0] = null;
                         noticeTv.setText(probe.userHint);
                         noticeBar.setVisibility(View.VISIBLE);
                     } else {
                         latestHealthyProbe[0] = probe;
-                        if (pendingGuardState[0] == null) {
-                            if (probe.userHint != null && !probe.userHint.isEmpty()) {
-                                noticeTv.setText(probe.userHint);
+                        if (pendingGuardState[0] != null) {
+                            String guardPrompt = pendingGuardState[0].guardPrompt;
+                            if (guardPrompt != null && !guardPrompt.isEmpty()) {
+                                noticeTv.setText(guardPrompt);
                                 noticeBar.setVisibility(View.VISIBLE);
                             } else {
                                 noticeBar.setVisibility(View.GONE);
                             }
+                        } else if (probe.userHint != null && !probe.userHint.isEmpty()) {
+                            noticeTv.setText(probe.userHint);
+                            noticeBar.setVisibility(View.VISIBLE);
+                        } else {
+                            noticeBar.setVisibility(View.GONE);
                         }
                     }
                 });
@@ -2994,7 +3004,11 @@ public final class MainActivity extends Activity {
                                     || outcome.status == SteaMuxAndroidSteamAuth.AuthOutcome.STATUS_NETWORK_ERROR)) {
                         // Keep active Guard session intact so next tap retries ONLY the Guard code without re-sending password!
                         pendingGuardState[0] = guardSnap;
+                        if (outcome.message != null && outcome.message.contains("不正确")) {
+                            guardInput.setText("");
+                        }
                         guardWrap.setVisibility(View.VISIBLE);
+                        guardInput.requestFocus();
                         noticeTv.setText(outcome.message);
                         noticeBar.setVisibility(View.VISIBLE);
                         submitBtn.setText("验证并登录");

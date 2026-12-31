@@ -164,7 +164,7 @@ public final class SteaMuxAndroidSteamAuth {
 
     /**
      * Probes official Steam directory / WebAPI reachability strictly BEFORE any credential submission.
-     * Only reports the backup official auth origin when its own IAuthenticationService endpoint responds HTTP 2xx!
+     * Disables auto-redirects and verifies authentic Valve WebAPI JSON payload before reporting healthy!
      */
     public static RouteProbe probeOfficialRoutes(Context context) {
         if (!hasActiveNetwork(context)) {
@@ -175,22 +175,29 @@ public final class SteaMuxAndroidSteamAuth {
         long bestMs = Long.MAX_VALUE;
         String healthyOrigin = null;
         int lastHttpCode = 0;
+        boolean sawPortalOrHtml = false;
         for (String origin : OFFICIAL_API_ORIGINS) {
             long t0 = System.currentTimeMillis();
             HttpURLConnection conn = null;
             try {
                 URL url = new URL(origin + "/ISteamDirectory/GetCMListForConnect/v1/?cmtype=websockets&maxcount=6&format=json");
                 conn = (HttpURLConnection) url.openConnection();
+                conn.setInstanceFollowRedirects(false);
                 conn.setConnectTimeout(3200);
                 conn.setReadTimeout(3800);
                 conn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.1");
                 int code = conn.getResponseCode();
                 lastHttpCode = code;
-                if (code >= 200 && code < 300) {
-                    long dt = Math.max(1L, System.currentTimeMillis() - t0);
-                    if (dt < bestMs) {
-                        bestMs = dt;
-                        healthyOrigin = origin;
+                if (code == 200) {
+                    String body = readProbeStreamSnippet(conn.getInputStream());
+                    if (isValidSteamDirectoryPayload(body)) {
+                        long dt = Math.max(1L, System.currentTimeMillis() - t0);
+                        if (dt < bestMs) {
+                            bestMs = dt;
+                            healthyOrigin = origin;
+                        }
+                    } else {
+                        sawPortalOrHtml = true;
                     }
                 }
             } catch (Throwable ignored) {
@@ -203,6 +210,9 @@ public final class SteaMuxAndroidSteamAuth {
             return new RouteProbe(true, bestMs, healthyOrigin, "", netKey, System.currentTimeMillis());
         }
 
+        if (sawPortalOrHtml) {
+            return new RouteProbe(false, -1L, null, "当前网络被重定向或需要门户认证，请检查网络", netKey, System.currentTimeMillis());
+        }
         if (lastHttpCode == 403) {
             return new RouteProbe(false, -1L, null, "当前网络访问 Steam 登录接口受限 (HTTP 403)，请切换网络后重试", netKey, System.currentTimeMillis());
         }
@@ -215,21 +225,28 @@ public final class SteaMuxAndroidSteamAuth {
         if (lastHttpCode >= 400 && lastHttpCode < 500) {
             return new RouteProbe(false, -1L, null, "Steam 登录服务接口异常 (HTTP " + lastHttpCode + ")，请稍后点重试", netKey, System.currentTimeMillis());
         }
+        if (lastHttpCode == 204 || (lastHttpCode > 0 && lastHttpCode < 300)) {
+            return new RouteProbe(false, -1L, null, "Steam 登录服务响应异常，请检查网络后重试", netKey, System.currentTimeMillis());
+        }
 
         // Only when primary WebAPI timed out or returned 5xx: directly verify the backup official auth service
-        // via HTTP BEFORE ever reporting it reachable or switching away from primary!
+        // via HTTP 200 + authentic RSA JSON payload BEFORE ever reporting it reachable or switching away from primary!
         HttpURLConnection backupConn = null;
         try {
             long t1 = System.currentTimeMillis();
             URL backupUrl = new URL(OFFICIAL_BACKUP_AUTH_ORIGIN + "/IAuthenticationService/GetPasswordRSAPublicKey/v1/?account_name=steam");
             backupConn = (HttpURLConnection) backupUrl.openConnection();
+            backupConn.setInstanceFollowRedirects(false);
             backupConn.setConnectTimeout(3200);
             backupConn.setReadTimeout(3800);
             backupConn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.1");
             int backupCode = backupConn.getResponseCode();
-            if (backupCode >= 200 && backupCode < 300) {
-                long backupDt = Math.max(1L, System.currentTimeMillis() - t1);
-                return new RouteProbe(true, backupDt, OFFICIAL_BACKUP_AUTH_ORIGIN, "主线路繁忙，已验证并切换 Steam 官方备用登录线路", netKey, System.currentTimeMillis());
+            if (backupCode == 200) {
+                String backupBody = readProbeStreamSnippet(backupConn.getInputStream());
+                if (isValidSteamRsaKeyPayload(backupBody)) {
+                    long backupDt = Math.max(1L, System.currentTimeMillis() - t1);
+                    return new RouteProbe(true, backupDt, OFFICIAL_BACKUP_AUTH_ORIGIN, "主线路繁忙，已验证并切换 Steam 官方备用登录线路", netKey, System.currentTimeMillis());
+                }
             }
         } catch (Throwable ignored) {
         } finally {
@@ -240,6 +257,44 @@ public final class SteaMuxAndroidSteamAuth {
                 ? ("Steam 登录服务暂时繁忙 (HTTP " + lastHttpCode + ")，请稍后点重试")
                 : "连不上 Steam，请检查网络";
         return new RouteProbe(false, -1L, null, failMsg, netKey, System.currentTimeMillis());
+    }
+
+    private static String readProbeStreamSnippet(java.io.InputStream in) throws Exception {
+        if (in == null) return "";
+        try {
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int total = 0;
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                total += n;
+                if (total > 32768) break;
+                bos.write(buf, 0, n);
+            }
+            return new String(bos.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+        } finally {
+            try { in.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private static String readProbeStreamSnippet(CharSequence cs) {
+        return cs != null ? cs.toString() : "";
+    }
+
+    private static boolean isValidSteamDirectoryPayload(String raw) {
+        if (raw == null) return false;
+        String s = raw.trim();
+        return s.startsWith("{") && s.contains("\"response\"") && s.contains("\"serverlist\"");
+    }
+
+    private static boolean isValidSteamRsaKeyPayload(String raw) {
+        if (raw == null) return false;
+        String s = raw.trim();
+        return s.startsWith("{") && s.contains("\"response\"") && s.contains("\"publickey_mod\"");
+    }
+
+    private static boolean isTrustedNetworkKey(String key) {
+        return key != null && !key.isEmpty() && !"default".equals(key) && !"none".equals(key);
     }
 
     public static String activeNetworkKey(Object context) {
@@ -288,6 +343,7 @@ public final class SteaMuxAndroidSteamAuth {
                 && preverifiedProbe.reachable
                 && OFFICIAL_API_ORIGINS[0].equals(preverifiedProbe.activeApiOrigin)
                 && hasActiveNetwork(context)
+                && isTrustedNetworkKey(preverifiedProbe.networkKey)
                 && activeNetworkKey(context).equals(preverifiedProbe.networkKey)
                 && (System.currentTimeMillis() - preverifiedProbe.probedAtMs) <= 8000L)
                 ? preverifiedProbe

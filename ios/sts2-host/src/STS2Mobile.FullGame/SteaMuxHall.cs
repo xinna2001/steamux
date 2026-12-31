@@ -3032,6 +3032,11 @@ public sealed partial class SteaMuxHall : Control
     {
         if (_authGuardBox != null && GodotObject.IsInstanceValid(_authGuardBox))
             _authGuardBox.Visible = true;
+        if (hint.Contains("不正确", StringComparison.Ordinal) || hint.Contains("错误", StringComparison.Ordinal))
+        {
+            if (_authGuardEdit != null && GodotObject.IsInstanceValid(_authGuardEdit))
+                _authGuardEdit.Text = "";
+        }
         UpdateAuthSheetStatus(hint, spinning: false);
         _authGuardEdit?.GrabFocus();
     }

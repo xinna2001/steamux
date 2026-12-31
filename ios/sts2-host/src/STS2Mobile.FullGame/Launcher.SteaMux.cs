@@ -968,13 +968,14 @@ public partial class Launcher
         }
         catch (Exception error)
         {
+            if (!ReferenceEquals(_hallAuthCts, cts) || authGen != Volatile.Read(ref _hallAuthGeneration))
+                return;
             _hallGuardCodeWait = null;
-            if (authGen == Volatile.Read(ref _hallAuthGeneration))
-                _hall?.UpdateAuthSheetStatus(
-                    SignInFailure.DescribeZh(error, "手机"),
-                    spinning: false,
-                    isError: true,
-                    showRetry: error is TimeoutException or System.Net.Http.HttpRequestException);
+            _hall?.UpdateAuthSheetStatus(
+                SignInFailure.DescribeZh(error, "手机"),
+                spinning: false,
+                isError: true,
+                showRetry: error is TimeoutException or System.Net.Http.HttpRequestException);
         }
         finally
         {
@@ -989,8 +990,18 @@ public partial class Launcher
     internal void HallSubmitGuardCode(string code)
     {
         var waiter = _hallGuardCodeWait;
-        if (waiter == null || waiter.Task.IsCompleted)
+        if (waiter == null)
         {
+            _hall?.UpdateAuthSheetStatus("本次登录确认已过期，请重新登录。", spinning: false, isError: true);
+            return;
+        }
+        if (waiter.Task.IsCompleted)
+        {
+            if (_hallAuthCts != null)
+            {
+                _hall?.UpdateAuthSheetStatus("正在向 Steam 核验安全令...", spinning: true);
+                return;
+            }
             _hall?.UpdateAuthSheetStatus("本次登录确认已过期，请重新登录。", spinning: false, isError: true);
             return;
         }

@@ -124,6 +124,8 @@ public sealed class PolicyServerListProvider : IServerListProvider
         string netFp = GetActiveNetworkFingerprint();
         if (!forceRefresh &&
             _lastProbe is { ReachableCount: > 0 } cached &&
+            netFp.Length > 0 &&
+            !string.Equals(netFp, "unknown", StringComparison.Ordinal) &&
             string.Equals(netFp, _lastNetworkFingerprint, StringComparison.Ordinal) &&
             (DateTime.UtcNow - _lastProbeUtc) < TimeSpan.FromSeconds(2))
         {

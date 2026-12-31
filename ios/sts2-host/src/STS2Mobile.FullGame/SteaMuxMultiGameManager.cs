@@ -1383,6 +1383,8 @@ public sealed class SteaMuxMultiGameManager
     private const string ModRollbackPrefix = ".steamux-rb-";
     private const string ModRollbackSuffix = ".rollback";
     private const string SupportedSmapiApiVersion = "4.5.2";
+    private readonly object _modsTxGate = new();
+    private int _activeModImportDepth;
 
     public bool IsModsMasterEnabled(uint appId) => LoadModsSettings(appId).MasterEnabled;
 
@@ -1395,8 +1397,10 @@ public sealed class SteaMuxMultiGameManager
 
     public (int EnabledCount, int TotalCount, IReadOnlyList<SteaMuxUnifiedModItem> Items, HashSet<ulong> WorkshopIds) ReadMods(uint appId)
     {
+        lock (_modsTxGate)
+        {
         string modsDir = GetModsFolder(appId);
-        if (System.IO.Directory.Exists(modsDir))
+        if (System.IO.Directory.Exists(modsDir) && _activeModImportDepth == 0)
         {
             RecoverInterruptedModsSwap(appId, modsDir);
         }
@@ -1458,8 +1462,39 @@ public sealed class SteaMuxMultiGameManager
                 }
             }
 
+            // Exclude mutual/cyclic required dependency loops via bottom-up topological grounding (Kahn least fixed point)
+            var groundedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            bool groundedProgress = true;
+            while (groundedProgress)
+            {
+                groundedProgress = false;
+                var groundedVersions = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var m in rawMods)
+                {
+                    if (!groundedIds.Contains(m.Id)) continue;
+                    groundedVersions[m.Id] = m.CleanSemVer;
+                    if (!string.IsNullOrWhiteSpace(m.UniqueId))
+                        groundedVersions[m.UniqueId] = m.CleanSemVer;
+                }
+
+                foreach (var m in rawMods)
+                {
+                    if (groundedIds.Contains(m.Id) || !depReadyByModId[m.Id]) continue;
+                    if (ComputeModIssueWarning(m.MinApiVer, m.RequiredDeps, groundedVersions) == null)
+                    {
+                        groundedIds.Add(m.Id);
+                        groundedProgress = true;
+                    }
+                }
+            }
+
             foreach (var m in rawMods)
             {
+                if (depReadyByModId[m.Id] && !groundedIds.Contains(m.Id))
+                {
+                    depReadyByModId[m.Id] = false;
+                    warningsByModId[m.Id] = "存在循环前置依赖，无法加载";
+                }
                 string? warn = warningsByModId[m.Id];
                 bool effectiveOn = state.MasterEnabled && depReadyByModId[m.Id];
                 items.Add(new SteaMuxUnifiedModItem(m.Id, m.Name, m.Source, m.Version, effectiveOn, warn, m.WsId, m.NxId));
@@ -1468,6 +1503,7 @@ public sealed class SteaMuxMultiGameManager
 
         int enabledCount = items.Count(i => i.On);
         return (enabledCount, items.Count, items, wsIds);
+        }
     }
 
     public bool IsSingleModUserSelected(uint appId, string modId) =>
@@ -1530,9 +1566,12 @@ public sealed class SteaMuxMultiGameManager
 
     public (bool Ok, string DisplayName) ImportModZip(uint appId, string archivePath, string? sourceOverride, int? nexusModId = null)
     {
+        lock (_modsTxGate)
+        {
         EnsureIsolatedFolders(appId);
         string modsFolder = GetModsFolder(appId);
-        RecoverInterruptedModsSwap(appId, modsFolder);
+        if (_activeModImportDepth == 0)
+            RecoverInterruptedModsSwap(appId, modsFolder);
 
         using var zip = ZipFile.OpenRead(archivePath);
         var entries = zip.Entries
@@ -1679,13 +1718,13 @@ public sealed class SteaMuxMultiGameManager
                     System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(dest)!);
                     entry.ExtractToFile(dest, overwrite: true);
                     extractedFiles++;
-                    if (!IsManifestOrDocFilename(System.IO.Path.GetFileName(rel)))
+                    if (!IsManifestOrDocFilename(System.IO.Path.GetFileName(rel)) && new System.IO.FileInfo(dest).Length > 0)
                         substantiveContentFiles++;
                 }
                 if (extractedFiles == 0)
                     throw new System.IO.InvalidDataException("Mod 压缩包内没有可解压文件。");
 
-                // Verify SMAPI package type (EntryDll OR ContentPackFor + payload) BEFORE touching any existing installed mod!
+                // Verify SMAPI package type (EntryDll OR ContentPackFor + non-empty payload) BEFORE touching any existing installed mod!
                 if (!string.IsNullOrEmpty(declaredEntryDll))
                 {
                     if (declaredEntryDll.Contains("..", StringComparison.Ordinal) || declaredEntryDll.Contains(':'))
@@ -1699,7 +1738,31 @@ public sealed class SteaMuxMultiGameManager
                     if (!hasValidContentPackFor)
                         throw new System.IO.InvalidDataException("无效的星露谷模组压缩包：manifest.json 必须声明 EntryDll 或有效的 ContentPackFor。");
                     if (substantiveContentFiles <= 0)
-                        throw new System.IO.InvalidDataException("无效的星露谷内容包：缺少模组内容文件。");
+                        throw new System.IO.InvalidDataException("无效的星露谷内容包：缺少非空模组内容文件。");
+                    string? contentJsonPath = FindCaseInsensitiveRelativeFile(staging, "content.json");
+                    if (contentJsonPath != null)
+                    {
+                        if (new System.IO.FileInfo(contentJsonPath).Length <= 0)
+                            throw new System.IO.InvalidDataException("无效的星露谷内容包：content.json 为空文件。");
+                        try
+                        {
+                            using var cjDoc = JsonDocument.Parse(System.IO.File.ReadAllText(contentJsonPath), new JsonDocumentOptions
+                            {
+                                CommentHandling = JsonCommentHandling.Skip,
+                                AllowTrailingCommas = true,
+                            });
+                            if (cjDoc.RootElement.ValueKind != JsonValueKind.Object)
+                                throw new System.IO.InvalidDataException("无效的星露谷内容包：content.json 必须为 JSON 对象。");
+                        }
+                        catch (System.IO.InvalidDataException)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex)
+                        {
+                            throw new System.IO.InvalidDataException("无效的星露谷内容包：content.json 格式已损坏。", ex);
+                        }
+                    }
                 }
 
                 bool hadExisting = System.IO.Directory.Exists(destDir);
@@ -1718,7 +1781,6 @@ public sealed class SteaMuxMultiGameManager
                     ["uniqueId"] = rawUniqueId,
                     ["requiredDependencies"] = depsArr,
                     ["batchId"] = batchId,
-                    ["hadExisting"] = hadExisting,
                 };
                 if (!string.IsNullOrEmpty(minApiVersion))
                     metaObj["minimumApiVersion"] = minApiVersion;
@@ -1727,6 +1789,18 @@ public sealed class SteaMuxMultiGameManager
                 WriteJsonAtomically(System.IO.Path.Combine(staging, ".steamux-mod.json"), metaObj);
 
                 stagedBatch.Add((modId, modName, destDir, staging, rollback, hadExisting));
+            }
+
+            if (stagedBatch.Count > 1)
+            {
+                string peersCsv = string.Join(",", stagedBatch.Select(s => s.ModId));
+                foreach (var item in stagedBatch)
+                {
+                    string metaPath = System.IO.Path.Combine(item.StagingDir, ".steamux-mod.json");
+                    var node = JsonNode.Parse(System.IO.File.ReadAllText(metaPath))!.AsObject();
+                    node["batchPeersCsv"] = peersCsv;
+                    WriteJsonAtomically(metaPath, node);
+                }
             }
         }
         catch
@@ -1749,9 +1823,17 @@ public sealed class SteaMuxMultiGameManager
         var state = LoadModsSettings(appId);
         var movedToRollback = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var movedToLive = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        string pendingTxPath = System.IO.Path.Combine(modsFolder, PendingModTxFile);
 
+        _activeModImportDepth++;
         try
         {
+            WritePendingModTxAtomically(
+                pendingTxPath,
+                batchId,
+                stagedBatch.Where(i => !i.HadExisting).Select(i => i.ModId),
+                stagedBatch.Where(i => i.HadExisting).Select(i => i.ModId));
+
             foreach (var item in stagedBatch)
             {
                 if (item.HadExisting && System.IO.Directory.Exists(item.DestDir))
@@ -1770,9 +1852,10 @@ public sealed class SteaMuxMultiGameManager
                 }
             }
 
-            // Single atomic commit point: persist settings + batchId BEFORE deleting rollback backups!
-            state.CommittedBatches.Add(batchId);
+            // Persist settings BEFORE clearing the explicit pending-tx marker and deleting rollback backups!
             SaveModsSettings(appId, state);
+            if (System.IO.File.Exists(pendingTxPath))
+                System.IO.File.Delete(pendingTxPath);
         }
         catch
         {
@@ -1792,8 +1875,13 @@ public sealed class SteaMuxMultiGameManager
                     try { System.IO.Directory.Move(item.RollbackDir, item.DestDir); } catch { }
                 }
             }
+            try { if (System.IO.File.Exists(pendingTxPath)) System.IO.File.Delete(pendingTxPath); } catch { }
             RestoreRawFileIfChanged(settingsPath, prevSettingsBytes);
             throw;
+        }
+        finally
+        {
+            _activeModImportDepth--;
         }
 
         foreach (var item in stagedBatch)
@@ -1810,6 +1898,7 @@ public sealed class SteaMuxMultiGameManager
             ? stagedBatch[0].ModName
             : $"{stagedBatch[0].ModName} 等 {stagedBatch.Count} 项";
         return (true, summaryName);
+        }
     }
 
     public async Task<IReadOnlyList<string>> InstallWorkshopModAsync(
@@ -2297,12 +2386,13 @@ public sealed class SteaMuxMultiGameManager
 
     private sealed record MultiGameWorkshopRecord(ulong ItemId, ulong ManifestId, uint TimeUpdated);
 
+    private const string PendingModTxFile = ".steamux-pending-tx.txt";
+
     private sealed class MultiGameModsState
     {
         public bool MasterEnabled { get; set; } = true;
         public HashSet<string> DisabledIds { get; } = new(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, MultiGameWorkshopRecord> WorkshopRecords { get; } = new(StringComparer.OrdinalIgnoreCase);
-        public HashSet<string> CommittedBatches { get; } = new(StringComparer.OrdinalIgnoreCase);
     }
 
     private MultiGameModsState LoadModsSettings(uint appId)
@@ -2332,11 +2422,6 @@ public sealed class SteaMuxMultiGameManager
                     if (item > 0) state.WorkshopRecords[prop.Name] = new MultiGameWorkshopRecord(item, man, tu);
                 }
             }
-            if (r.TryGetProperty("committedBatches", out var cb) && cb.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var el in cb.EnumerateArray())
-                    if (el.GetString() is { Length: > 0 } bid) state.CommittedBatches.Add(bid);
-            }
         }
         catch { }
         return state;
@@ -2359,25 +2444,90 @@ public sealed class SteaMuxMultiGameManager
             };
         }
 
-        var cbArr = new JsonArray();
-        foreach (string bid in state.CommittedBatches.TakeLast(64)) cbArr.Add(bid);
-
         var obj = new JsonObject
         {
             ["masterEnabled"] = state.MasterEnabled,
             ["disabledIds"] = disArr,
             ["workshop"] = wsObj,
-            ["committedBatches"] = cbArr,
         };
         WriteJsonAtomically(System.IO.Path.Combine(GetGameRoot(appId), ModsSettingsFile), obj);
     }
 
+    private static void WritePendingModTxAtomically(
+        string pendingTxPath,
+        string batchId,
+        IEnumerable<string> createdIds,
+        IEnumerable<string> upgradedIds)
+    {
+        string? dir = System.IO.Path.GetDirectoryName(pendingTxPath);
+        if (!string.IsNullOrEmpty(dir)) System.IO.Directory.CreateDirectory(dir);
+        string tmp = pendingTxPath + ".partial";
+        string payload =
+            "STATE=PENDING\n" +
+            $"BATCH={batchId}\n" +
+            $"CREATED={string.Join(",", createdIds)}\n" +
+            $"UPGRADED={string.Join(",", upgradedIds)}\n";
+        try
+        {
+            System.IO.File.WriteAllText(tmp, payload);
+            System.IO.File.Move(tmp, pendingTxPath, overwrite: true);
+        }
+        catch
+        {
+            try { if (System.IO.File.Exists(tmp)) System.IO.File.Delete(tmp); } catch { }
+            throw;
+        }
+    }
+
+    private static (string? BatchId, List<string> Created, List<string> Upgraded) TryReadExplicitPendingModTx(string pendingTxPath)
+    {
+        if (!System.IO.File.Exists(pendingTxPath)) return (null, [], []);
+        try
+        {
+            bool isPending = false;
+            string? batchId = null;
+            var created = new List<string>();
+            var upgraded = new List<string>();
+            foreach (string rawLine in System.IO.File.ReadAllLines(pendingTxPath))
+            {
+                string line = rawLine.Trim();
+                if (line.Equals("STATE=PENDING", StringComparison.Ordinal))
+                {
+                    isPending = true;
+                }
+                else if (line.StartsWith("BATCH=", StringComparison.Ordinal))
+                {
+                    string v = line["BATCH=".Length..].Trim();
+                    if (v.Length > 0) batchId = v;
+                }
+                else if (line.StartsWith("CREATED=", StringComparison.Ordinal))
+                {
+                    foreach (string p in line["CREATED=".Length..].Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                        created.Add(p);
+                }
+                else if (line.StartsWith("UPGRADED=", StringComparison.Ordinal))
+                {
+                    foreach (string p in line["UPGRADED=".Length..].Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                        upgraded.Add(p);
+                }
+            }
+            return isPending && !string.IsNullOrEmpty(batchId)
+                ? (batchId, created, upgraded)
+                : (null, [], []);
+        }
+        catch
+        {
+            return (null, [], []);
+        }
+    }
+
     private void RecoverInterruptedModsSwap(uint appId, string modsFolder)
     {
+        _ = appId;
+        if (_activeModImportDepth > 0) return;
         if (!System.IO.Directory.Exists(modsFolder)) return;
-        var state = LoadModsSettings(appId);
 
-        // 1. Clean abandoned staging directories & partial files
+        // 1. Clean abandoned staging directories & partial temp files
         foreach (string dir in System.IO.Directory.EnumerateDirectories(modsFolder).ToList())
         {
             string name = System.IO.Path.GetFileName(dir);
@@ -2387,8 +2537,50 @@ public sealed class SteaMuxMultiGameManager
                 try { System.IO.Directory.Delete(dir, recursive: true); } catch { }
             }
         }
+        foreach (string file in System.IO.Directory.EnumerateFiles(modsFolder, "*.partial").ToList())
+        {
+            try { System.IO.File.Delete(file); } catch { }
+        }
 
-        // 2. Resolve .steamux-rb-<id>.rollback and legacy <id>.rollback backups with whole-batch & completeness awareness
+        // 2. Roll back ONLY an explicit, verified in-flight pending transaction (.steamux-pending-tx.txt).
+        // Never infer "uncommitted" from missing/evicted/unreadable settings or ledgers!
+        string pendingTxPath = System.IO.Path.Combine(modsFolder, PendingModTxFile);
+        var (pendingBatchId, pendingCreated, pendingUpgraded) = TryReadExplicitPendingModTx(pendingTxPath);
+        if (pendingBatchId != null)
+        {
+            foreach (string upgId in pendingUpgraded)
+            {
+                string safeId = System.IO.Path.GetFileName(upgId);
+                if (string.IsNullOrEmpty(safeId)) continue;
+                string rbDir = System.IO.Path.Combine(modsFolder, ModRollbackPrefix + safeId + ModRollbackSuffix);
+                string liveDir = System.IO.Path.Combine(modsFolder, safeId);
+                if (IsCompleteModDirectory(rbDir))
+                {
+                    RestoreRollbackFolder(rbDir, liveDir);
+                }
+                else if (IsCompleteModDirectory(liveDir) && System.IO.Directory.Exists(rbDir))
+                {
+                    try { System.IO.Directory.Delete(rbDir, recursive: true); } catch { }
+                }
+            }
+
+            foreach (string newId in pendingCreated)
+            {
+                string safeId = System.IO.Path.GetFileName(newId);
+                if (string.IsNullOrEmpty(safeId) || safeId.StartsWith('.')) continue;
+                string liveDir = System.IO.Path.Combine(modsFolder, safeId);
+                if (!System.IO.Directory.Exists(liveDir)) continue;
+                var (liveBid, _) = ReadModBatchInfo(liveDir);
+                if (string.Equals(liveBid, pendingBatchId, StringComparison.Ordinal) || !IsCompleteModDirectory(liveDir))
+                {
+                    try { System.IO.Directory.Delete(liveDir, recursive: true); } catch { }
+                }
+            }
+
+            try { if (System.IO.File.Exists(pendingTxPath)) System.IO.File.Delete(pendingTxPath); } catch { }
+        }
+
+        // 3. Resolve any remaining .steamux-rb-<id>.rollback and legacy <id>.rollback backups with completeness & peer-coherence checks
         foreach (string dir in System.IO.Directory.EnumerateDirectories(modsFolder).ToList())
         {
             if (!System.IO.Directory.Exists(dir)) continue;
@@ -2400,21 +2592,24 @@ public sealed class SteaMuxMultiGameManager
                 string livePath = System.IO.Path.Combine(modsFolder, liveName);
                 bool rbComplete = IsCompleteModDirectory(dir);
                 bool liveComplete = IsCompleteModDirectory(livePath);
-                var (liveBatchId, _) = ReadModBatchInfo(livePath);
 
-                if (liveComplete && liveBatchId != null && state.CommittedBatches.Contains(liveBatchId))
+                if (liveComplete)
                 {
-                    // Batch already durably committed; leftover .rollback is from an interrupted post-commit cleanup -> roll forward!
-                    try { System.IO.Directory.Delete(dir, recursive: true); } catch { }
-                }
-                else if (rbComplete)
-                {
-                    RestoreRollbackFolder(dir, livePath);
-                }
-                else if (liveComplete)
-                {
-                    // Corrupted / incomplete .rollback coexisting with intact live mod -> discard incomplete backup and preserve live!
-                    try { System.IO.Directory.Delete(dir, recursive: true); } catch { }
+                    var (liveBatchId, livePeers) = ReadModBatchInfo(livePath);
+                    if (!rbComplete)
+                    {
+                        // Incomplete .rollback coexisting with intact live mod -> discard incomplete backup and preserve live!
+                        try { System.IO.Directory.Delete(dir, recursive: true); } catch { }
+                    }
+                    else if (liveBatchId != null && AllPeersCompleteWithBatch(modsFolder, liveBatchId, livePeers))
+                    {
+                        // No pending tx exists and all batch peers completed at liveBatchId -> leftover post-commit .rollback, roll forward!
+                        try { System.IO.Directory.Delete(dir, recursive: true); } catch { }
+                    }
+                    else
+                    {
+                        RestoreRollbackFolder(dir, livePath);
+                    }
                 }
                 else
                 {
@@ -2441,37 +2636,41 @@ public sealed class SteaMuxMultiGameManager
                 }
             }
         }
-
-        // 3. Remove any newly created mod folders from an uncommitted interrupted batch (where hadExisting == false)
-        foreach (string dir in System.IO.Directory.EnumerateDirectories(modsFolder).ToList())
-        {
-            string name = System.IO.Path.GetFileName(dir);
-            if (string.IsNullOrEmpty(name) || name.StartsWith('.')) continue;
-            var (batchId, hadExisting) = ReadModBatchInfo(dir);
-            if (batchId != null && !state.CommittedBatches.Contains(batchId) && hadExisting == false)
-            {
-                try { System.IO.Directory.Delete(dir, recursive: true); } catch { }
-            }
-        }
     }
 
-    private static (string? BatchId, bool? HadExisting) ReadModBatchInfo(string modDir)
+    private static bool AllPeersCompleteWithBatch(string modsFolder, string batchId, IReadOnlyList<string> peers)
+    {
+        if (peers.Count == 0) return true;
+        foreach (string peerId in peers)
+        {
+            string peerDir = System.IO.Path.Combine(modsFolder, peerId);
+            if (!IsCompleteModDirectory(peerDir)) return false;
+            var (peerBatch, _) = ReadModBatchInfo(peerDir);
+            if (!string.Equals(peerBatch, batchId, StringComparison.Ordinal)) return false;
+        }
+        return true;
+    }
+
+    private static (string? BatchId, IReadOnlyList<string> Peers) ReadModBatchInfo(string modDir)
     {
         string metaPath = System.IO.Path.Combine(modDir, ".steamux-mod.json");
-        if (!System.IO.File.Exists(metaPath)) return (null, null);
+        if (!System.IO.File.Exists(metaPath)) return (null, []);
         try
         {
             using var doc = JsonDocument.Parse(System.IO.File.ReadAllText(metaPath));
             var r = doc.RootElement;
             string? bid = r.TryGetProperty("batchId", out var b) && b.GetString() is { Length: > 0 } bs ? bs : null;
-            bool? hadEx = r.TryGetProperty("hadExisting", out var h) && h.ValueKind is JsonValueKind.True or JsonValueKind.False
-                ? h.GetBoolean()
-                : null;
-            return (bid, hadEx);
+            var peers = new List<string>();
+            if (r.TryGetProperty("batchPeersCsv", out var p) && p.GetString() is { Length: > 0 } csv)
+            {
+                foreach (string item in csv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                    peers.Add(item);
+            }
+            return (bid, peers);
         }
         catch
         {
-            return (null, null);
+            return (null, []);
         }
     }
 
