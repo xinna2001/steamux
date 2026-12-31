@@ -468,6 +468,7 @@ static void dismiss_nexus_web_sheet(bool markCancelledIfOpen) {
 }
 
 - (void)presentationControllerDidDismiss:(UIPresentationController *)presentationController {
+	(void)presentationController;
 	gNexusWebSheetVC = nil;
 	dismiss_nexus_web_sheet(true);
 }
@@ -511,6 +512,7 @@ static void dismiss_nexus_web_sheet(bool markCancelledIfOpen) {
 }
 
 - (void)webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
+	(void)webView;
 	NSURL *url = navigationAction.request.URL;
 	NSString *scheme = url.scheme.lowercaseString;
 	if ([scheme isEqualToString:@"nxm"]) {
@@ -529,6 +531,7 @@ static void dismiss_nexus_web_sheet(bool markCancelledIfOpen) {
 }
 
 - (void)webView:(WKWebView *)webView decidePolicyForNavigationResponse:(WKNavigationResponse *)navigationResponse decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler {
+	(void)webView;
 	NSString *mime = navigationResponse.response.MIMEType.lowercaseString ?: @"";
 	NSURL *url = navigationResponse.response.URL;
 	NSString *pathLow = url.path.lowercaseString ?: @"";
@@ -587,8 +590,8 @@ extern "C" __attribute__((used, visibility("default"))) int sts2_nexus_web_open(
 	[closeBtn addTarget:gNexusCoordinator action:@selector(closeTapped) forControlEvents:UIControlEventTouchUpInside];
 	[bar addSubview:closeBtn];
 
-	id wkCfg = [[wkCfgClass alloc] init];
-	WKWebView *wv = [[wkClass alloc] initWithFrame:CGRectZero configuration:wkCfg];
+	WKWebViewConfiguration *wkCfg = (WKWebViewConfiguration *)[[wkCfgClass alloc] init];
+	WKWebView *wv = [(WKWebView *)[wkClass alloc] initWithFrame:CGRectZero configuration:wkCfg];
 	wv.translatesAutoresizingMaskIntoConstraints = NO;
 	wv.opaque = NO;
 	wv.backgroundColor = sheetVC.view.backgroundColor;

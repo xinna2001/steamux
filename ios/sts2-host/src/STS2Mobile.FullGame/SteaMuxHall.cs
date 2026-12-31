@@ -3123,11 +3123,11 @@ public sealed partial class SteaMuxHall : Control
             UpdateSheetKeyboardLayout(force: true);
 
             // 04c: Steam Network Pre-check Unreachable Warning Proof
-            Environment.SetEnvironmentVariable("STEAMUX_TEST_FORCE_ROUTE_STATE", "unreachable");
+            System.Environment.SetEnvironmentVariable("STEAMUX_TEST_FORCE_ROUTE_STATE", "unreachable");
             OpenSteamLoginPromptSheet(2868840);
             await _launcher.HallPrecheckSteamRoutesAsync();
             await CaptureAsync("04c-steam-login-route-warning.png");
-            Environment.SetEnvironmentVariable("STEAMUX_TEST_FORCE_ROUTE_STATE", null);
+            System.Environment.SetEnvironmentVariable("STEAMUX_TEST_FORCE_ROUTE_STATE", null);
             CloseSheet();
 
             // 05: In-Place Download Progress Card (68%)
