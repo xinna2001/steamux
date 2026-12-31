@@ -270,18 +270,35 @@ public sealed class SteaMuxNexusClient
         }
         else
         {
+            var openTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             try
             {
                 Godot.Callable.From(() =>
                 {
-                    opened = AppAbout.OpenNexusWebFlow(authUrl, "登录并授权 SteaMux");
+                    try { openTcs.TrySetResult(AppAbout.OpenNexusWebFlow(authUrl, "登录并授权 SteaMux")); }
+                    catch { openTcs.TrySetResult(false); }
                 }).CallDeferred();
+                var completed = await Task.WhenAny(openTcs.Task, Task.Delay(800, ct)).ConfigureAwait(false);
+                opened = completed == openTcs.Task && await openTcs.Task.ConfigureAwait(false);
             }
             catch
             {
                 opened = false;
             }
-            await Task.Delay(200, ct).ConfigureAwait(false);
+        }
+
+        if (!opened)
+        {
+            try
+            {
+                if (ws.State == WebSocketState.Open)
+                {
+                    using var closeCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+                    await ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "web-not-opened", closeCts.Token).ConfigureAwait(false);
+                }
+            }
+            catch { }
+            throw new InvalidOperationException("无法打开 Nexus 授权页面，请重试或手动粘贴 API Key。");
         }
 
         onStatus?.Invoke("请在授权页面确认授权 SteaMux...");

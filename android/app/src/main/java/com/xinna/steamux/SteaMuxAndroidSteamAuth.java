@@ -41,6 +41,8 @@ public final class SteaMuxAndroidSteamAuth {
             "https://api.steampowered.com"
     };
 
+    private static final String OFFICIAL_BACKUP_AUTH_ORIGIN = "https://login.steampowered.com";
+
     // Official Valve Hong Kong / Tokyo / Singapore WebSocket CM gateways for mainland reachability check
     private static final String[][] OFFICIAL_CM_SEEDS = new String[][]{
             {"cmp1-hkg1.steamserver.net", "27019"},
@@ -53,12 +55,20 @@ public final class SteaMuxAndroidSteamAuth {
         public final long bestRttMs;
         public final String activeApiOrigin;
         public final String userHint;
+        public final String networkKey;
+        public final long probedAtMs;
 
         public RouteProbe(boolean reachable, long bestRttMs, String activeApiOrigin, String userHint) {
+            this(reachable, bestRttMs, activeApiOrigin, userHint, "default", System.currentTimeMillis());
+        }
+
+        public RouteProbe(boolean reachable, long bestRttMs, String activeApiOrigin, String userHint, String networkKey, long probedAtMs) {
             this.reachable = reachable;
             this.bestRttMs = bestRttMs;
             this.activeApiOrigin = activeApiOrigin;
             this.userHint = userHint;
+            this.networkKey = networkKey != null ? networkKey : "default";
+            this.probedAtMs = probedAtMs;
         }
     }
 
@@ -154,12 +164,14 @@ public final class SteaMuxAndroidSteamAuth {
 
     /**
      * Probes official Steam directory / WebAPI reachability strictly BEFORE any credential submission.
+     * Only reports the backup official auth origin when its own IAuthenticationService endpoint responds HTTP 2xx!
      */
     public static RouteProbe probeOfficialRoutes(Context context) {
         if (!hasActiveNetwork(context)) {
-            return new RouteProbe(false, -1L, null, "连不上 Steam，请检查网络");
+            return new RouteProbe(false, -1L, null, "连不上 Steam，请检查网络", "none", System.currentTimeMillis());
         }
 
+        String netKey = activeNetworkKey(context);
         long bestMs = Long.MAX_VALUE;
         String healthyOrigin = null;
         int lastHttpCode = 0;
@@ -188,26 +200,60 @@ public final class SteaMuxAndroidSteamAuth {
         }
 
         if (healthyOrigin != null) {
-            return new RouteProbe(true, bestMs, healthyOrigin, "");
+            return new RouteProbe(true, bestMs, healthyOrigin, "", netKey, System.currentTimeMillis());
         }
 
         if (lastHttpCode == 403) {
-            return new RouteProbe(false, -1L, null, "当前网络访问 Steam 登录接口受限 (HTTP 403)，请切换网络后重试");
+            return new RouteProbe(false, -1L, null, "当前网络访问 Steam 登录接口受限 (HTTP 403)，请切换网络后重试", netKey, System.currentTimeMillis());
         }
         if (lastHttpCode == 429) {
-            return new RouteProbe(false, -1L, null, "Steam 请求过于频繁 (HTTP 429)，请稍后再试");
+            return new RouteProbe(false, -1L, null, "Steam 请求过于频繁 (HTTP 429)，请稍后再试", netKey, System.currentTimeMillis());
         }
         if (lastHttpCode >= 300 && lastHttpCode < 400) {
-            return new RouteProbe(false, -1L, null, "当前网络被重定向或需要门户认证，请检查网络");
+            return new RouteProbe(false, -1L, null, "当前网络被重定向或需要门户认证，请检查网络", netKey, System.currentTimeMillis());
+        }
+        if (lastHttpCode >= 400 && lastHttpCode < 500) {
+            return new RouteProbe(false, -1L, null, "Steam 登录服务接口异常 (HTTP " + lastHttpCode + ")，请稍后点重试", netKey, System.currentTimeMillis());
         }
 
-        // When WebAPI directory returned 5xx or timed out, check if official HK/APAC Steam CM gateways are reachable
-        // and switch to Valve's official login.steampowered.com endpoint!
-        long cmRtt = probeFastestCmTcpSeed();
-        if (cmRtt > 0) {
-            return new RouteProbe(true, cmRtt, "https://login.steampowered.com", "已自动切换 Steam 官方备用登录线路");
+        // Only when primary WebAPI timed out or returned 5xx: directly verify the backup official auth service
+        // via HTTP BEFORE ever reporting it reachable or switching away from primary!
+        HttpURLConnection backupConn = null;
+        try {
+            long t1 = System.currentTimeMillis();
+            URL backupUrl = new URL(OFFICIAL_BACKUP_AUTH_ORIGIN + "/IAuthenticationService/GetPasswordRSAPublicKey/v1/?account_name=steam");
+            backupConn = (HttpURLConnection) backupUrl.openConnection();
+            backupConn.setConnectTimeout(3200);
+            backupConn.setReadTimeout(3800);
+            backupConn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.1");
+            int backupCode = backupConn.getResponseCode();
+            if (backupCode >= 200 && backupCode < 300) {
+                long backupDt = Math.max(1L, System.currentTimeMillis() - t1);
+                return new RouteProbe(true, backupDt, OFFICIAL_BACKUP_AUTH_ORIGIN, "主线路繁忙，已验证并切换 Steam 官方备用登录线路", netKey, System.currentTimeMillis());
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (backupConn != null) backupConn.disconnect();
         }
-        return new RouteProbe(false, -1L, null, "连不上 Steam，请检查网络");
+
+        String failMsg = lastHttpCode >= 500
+                ? ("Steam 登录服务暂时繁忙 (HTTP " + lastHttpCode + ")，请稍后点重试")
+                : "连不上 Steam，请检查网络";
+        return new RouteProbe(false, -1L, null, failMsg, netKey, System.currentTimeMillis());
+    }
+
+    public static String activeNetworkKey(Object context) {
+        if (context == null) return "default";
+        try {
+            Object cm = context.getClass().getMethod("getSystemService", String.class).invoke(context, "connectivity");
+            if (cm == null) return "none";
+            Object active = cm.getClass().getMethod("getActiveNetwork").invoke(cm);
+            if (active == null) return "none";
+            Object handle = active.getClass().getMethod("getNetworkHandle").invoke(active);
+            return handle != null ? String.valueOf(handle) : "default";
+        } catch (Throwable ignored) {
+            return "default";
+        }
     }
 
     private static long probeFastestCmTcpSeed() {
@@ -238,7 +284,12 @@ public final class SteaMuxAndroidSteamAuth {
             return AuthOutcome.authError("请输入 Steam 账号和密码");
         }
 
-        RouteProbe probe = (preverifiedProbe != null && preverifiedProbe.reachable && preverifiedProbe.activeApiOrigin != null && hasActiveNetwork(context))
+        RouteProbe probe = (preverifiedProbe != null
+                && preverifiedProbe.reachable
+                && OFFICIAL_API_ORIGINS[0].equals(preverifiedProbe.activeApiOrigin)
+                && hasActiveNetwork(context)
+                && activeNetworkKey(context).equals(preverifiedProbe.networkKey)
+                && (System.currentTimeMillis() - preverifiedProbe.probedAtMs) <= 8000L)
                 ? preverifiedProbe
                 : probeOfficialRoutes(context);
         if (!probe.reachable || probe.activeApiOrigin == null) {
@@ -320,7 +371,11 @@ public final class SteaMuxAndroidSteamAuth {
                 return AuthOutcome.needsGuard(origin, clientId, requestId, steamId, chosenGuardType, guardHint, account);
             }
 
-            return pollForTokens(origin, clientId, requestId, steamId, account);
+            AuthOutcome initialPoll = pollForTokens(origin, clientId, requestId, steamId, account);
+            if (initialPoll.status == AuthOutcome.STATUS_GUARD_RETRYABLE) {
+                return AuthOutcome.needsGuard(origin, clientId, requestId, steamId, 3, "请在手机 Steam 令牌确认，或输入 5 位安全令验证码", account);
+            }
+            return initialPoll;
         } catch (java.io.IOException netEx) {
             return AuthOutcome.networkError("连不上 Steam，请检查网络");
         } catch (Throwable t) {
@@ -392,7 +447,7 @@ public final class SteaMuxAndroidSteamAuth {
             }
             Thread.sleep(700L);
         }
-        return AuthOutcome.authError("正在等待 Steam 令牌确认，请输入验证码后重试");
+        return AuthOutcome.guardRetryableError("正在等待 Steam 令牌确认，请检查验证码后点击「验证并登录」重试");
     }
 
     public static String extractSubFromJwt(String jwt) {

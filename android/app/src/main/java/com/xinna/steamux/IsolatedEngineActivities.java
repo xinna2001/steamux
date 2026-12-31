@@ -66,7 +66,7 @@ public final class IsolatedEngineActivities {
                 if (externalRunner == null) {
                     blockerTitle = missingSmapiForMods ? "未检测到安卓 SMAPI 模组运行器" : "未检测到对应的安卓运行器";
                     blockerReason = expectedRunnerHint()
-                            + "\n受 Android 应用专属存储隔离保护，外部运行器如需读取游戏或模组文件，请先在「导入与设置」导出整理好的目录或存档包。";
+                            + "\n受 Android 应用专属存储隔离保护，外部运行器如需读取游戏或模组文件，请先在「导入与设置 → 导出游戏与模组目录」或「导出存档」导出压缩包。";
                 } else {
                     try {
                         externalRunner.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);

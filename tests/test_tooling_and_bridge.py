@@ -293,6 +293,7 @@ package android.content;
 import java.util.*;
 public class SharedPreferences {
     public final Map<String, Object> map = new HashMap<>();
+    public boolean contains(String k) { return map.containsKey(k); }
     public boolean getBoolean(String k, boolean d) { Object v = map.get(k); return v instanceof Boolean ? (Boolean) v : d; }
     public int getInt(String k, int d) { Object v = map.get(k); return v instanceof Integer ? (Integer) v : d; }
     public long getLong(String k, long d) { Object v = map.get(k); return v instanceof Long ? (Long) v : d; }
@@ -1306,6 +1307,7 @@ public class AndroidFullRegressionRunner {
                 + "  \\"Name\\": \\"NPC Map Locations\\",\\n"
                 + "  \\"Version\\": \\"3.3.1\\",\\n"
                 + "  \\"UniqueID\\": \\"Bouhm.NPCMapLocations\\",\\n"
+                + "  \\"EntryDll\\": \\"NPCMapLocations.dll\\",\\n"
                 + "  \\"Dependencies\\": [\\n"
                 + "    { \\"UniqueID\\": \\"Pathoschild.ContentPatcher\\" },\\n"
                 + "    { \\"UniqueID\\": \\"Optional.Helper\\", \\"IsRequired\\": false },\\n"
@@ -1363,26 +1365,62 @@ public class AndroidFullRegressionRunner {
 
         // RC9 Z8 Android: config.json & disabled-toggle preservation on upgrade, missing EntryDll rejection,
         // multi-manifest registration, .staging/.rollback suffix survival, MinimumVersion & partial-copy rollback!
-        File orchardCfg = new File(new File(store.gameRoot(app), "mods/SteaMuxQA.Orchard"), "config.json");
+        File orchardDir = new File(store.gameRoot(app), "mods/SteaMuxQA.Orchard");
+        File orchardCfg = new File(orchardDir, "config.json");
         Map<String, byte[]> orc1 = new LinkedHashMap<>();
         orc1.put("QAOrchard/manifest.json", "{\\"Name\\":\\"QA Orchard\\",\\"Version\\":\\"1.0.1\\",\\"UniqueID\\":\\"SteaMuxQA.Orchard\\",\\"ContentPackFor\\":{\\"UniqueID\\":\\"Pathoschild.ContentPatcher\\"}}".getBytes(StandardCharsets.UTF_8));
         orc1.put("QAOrchard/content.json", "{\\"Format\\":\\"2.0.0\\"}".getBytes(StandardCharsets.UTF_8));
         orc1.put("QAOrchard/config.json", "{\\"Mode\\":\\"Winter\\"}".getBytes(StandardCharsets.UTF_8));
         store.importModZipFile(app, makeZip(new File(ctx.getFilesDir(), "orc1.zip"), orc1), null, 0);
+        File userJson = new File(orchardDir, "data/user.json");
+        File nestedUserJson = new File(orchardDir, "nested/data/only-mine.json");
+        userJson.getParentFile().mkdirs();
+        nestedUserJson.getParentFile().mkdirs();
+        java.nio.file.Files.write(userJson.toPath(), "{\\"theme\\":\\"orchard\\"}".getBytes(StandardCharsets.UTF_8));
+        java.nio.file.Files.write(nestedUserJson.toPath(), "player".getBytes(StandardCharsets.UTF_8));
         store.setSingleModEnabled(app, "SteaMuxQA.Orchard", false);
         store.setModsMasterEnabled(app, false);
 
+        // RC10: Upgrade archive carrying same-path default data/user.json MUST preserve player's data/user.json & nested/data/only-mine.json!
         Map<String, byte[]> orc2 = new LinkedHashMap<>();
         orc2.put("QAOrchard/manifest.json", "{\\"Name\\":\\"QA Orchard\\",\\"Version\\":\\"1.0.2\\",\\"UniqueID\\":\\"SteaMuxQA.Orchard\\",\\"ContentPackFor\\":{\\"UniqueID\\":\\"Pathoschild.ContentPatcher\\"}}".getBytes(StandardCharsets.UTF_8));
         orc2.put("QAOrchard/content.json", "{\\"Format\\":\\"2.0.0\\"}".getBytes(StandardCharsets.UTF_8));
+        orc2.put("QAOrchard/data/user.json", "{\\"theme\\":\\"factory\\"}".getBytes(StandardCharsets.UTF_8));
         store.importModZipFile(app, makeZip(new File(ctx.getFilesDir(), "orc2.zip"), orc2), null, 0);
         if (!orchardCfg.isFile() || !"{\\"Mode\\":\\"Winter\\"}".equals(new String(java.nio.file.Files.readAllBytes(orchardCfg.toPath()), StandardCharsets.UTF_8))) {
-            throw new AssertionError("RC9 Android upgrade lost user config.json!");
+            throw new AssertionError("RC10 Android upgrade lost user config.json!");
+        }
+        if (!userJson.isFile() || !"{\\"theme\\":\\"orchard\\"}".equals(new String(java.nio.file.Files.readAllBytes(userJson.toPath()), StandardCharsets.UTF_8))
+                || !nestedUserJson.isFile() || !"player".equals(new String(java.nio.file.Files.readAllBytes(nestedUserJson.toPath()), StandardCharsets.UTF_8))) {
+            throw new AssertionError("RC10 Android upgrade overwrote player data/user.json or lost nested/data/only-mine.json!");
         }
         if (store.isModsMasterEnabled(app) || store.isSingleModSelected(app, "SteaMuxQA.Orchard")) {
-            throw new AssertionError("RC9 Android upgrade overwrote user disabled toggle or Master switch!");
+            throw new AssertionError("RC10 Android upgrade overwrote user disabled toggle or Master switch!");
+        }
+        for (SteaMuxCatalogAndStore.ModItem m : store.listInstalledMods(app)) {
+            if ("Bouhm.NPCMapLocations".equals(m.id) && (m.enabled || m.issueWarning != null)) {
+                throw new AssertionError("Master OFF falsely reported warning on ready mod: " + m.issueWarning);
+            }
         }
         store.setModsMasterEnabled(app, true);
+
+        // RC10: Shell archive with ONLY manifest.json + README.txt (neither EntryDll nor ContentPackFor) MUST be rejected!
+        Map<String, byte[]> shellMap = new LinkedHashMap<>();
+        shellMap.put("QAOrchard/manifest.json", "{\\"Name\\":\\"QA Orchard\\",\\"Version\\":\\"9.9.9\\",\\"UniqueID\\":\\"SteaMuxQA.Orchard\\"}".getBytes(StandardCharsets.UTF_8));
+        shellMap.put("QAOrchard/README.txt", "readme only".getBytes(StandardCharsets.UTF_8));
+        boolean shellRejected = false;
+        try {
+            store.importModZipFile(app, makeZip(new File(ctx.getFilesDir(), "shell.zip"), shellMap), null, 0);
+        } catch (IOException expected) {
+            shellRejected = true;
+        }
+        if (!shellRejected || !new File(orchardDir, "content.json").isFile()) {
+            throw new AssertionError("RC10 shell archive (manifest + README without EntryDll/ContentPackFor) was NOT rejected!");
+        }
+
+        if (SteaMuxCatalogAndStore.compareModSemVer("2.0.0-beta.1", "2.0.0") >= 0) {
+            throw new AssertionError("SemVer pre-release 2.0.0-beta.1 should be < 2.0.0!");
+        }
 
         // Missing EntryDll must be rejected without touching existing mod!
         Map<String, byte[]> incMap = new LinkedHashMap<>();
@@ -1412,6 +1450,26 @@ public class AndroidFullRegressionRunner {
         }
         if (!foundOne || !foundStaging) {
             throw new AssertionError("Multi-manifest or .staging suffix mod failed: one=" + foundOne + " staging=" + foundStaging);
+        }
+
+        // RC10: Game + Mods directory export includes both depot files AND Mods/<ModId>/...
+        File depotDir = store.gameDepotDir(app);
+        depotDir.mkdirs();
+        java.nio.file.Files.write(new File(depotDir, "depot-marker.txt").toPath(), "marker".getBytes(StandardCharsets.UTF_8));
+        File exportedBundle = store.exportGameAndModsToZip(app);
+        if (exportedBundle == null || !exportedBundle.isFile()) {
+            throw new AssertionError("exportGameAndModsToZip returned null!");
+        }
+        Set<String> bundleEntries = new HashSet<>();
+        try (ZipFile zf = new ZipFile(exportedBundle)) {
+            Enumeration<? extends ZipEntry> en = zf.entries();
+            while (en.hasMoreElements()) bundleEntries.add(en.nextElement().getName());
+        }
+        if (!bundleEntries.contains("depot-marker.txt")
+                || !bundleEntries.contains("Mods/SteaMuxQA.Orchard/manifest.json")
+                || !bundleEntries.contains("Mods/SteaMuxQA.Orchard/config.json")
+                || !bundleEntries.contains("Mods/SteaMuxQA.Orchard/data/user.json")) {
+            throw new AssertionError("Exported bundle missing depot or Mods entries: " + bundleEntries);
         }
         System.out.println("smapi_deps_flatten_and_rollback=PASS");
     }
@@ -1558,6 +1616,8 @@ public class AndroidFullRegressionRunner {
                 extract_cs_member("private static ValidatedMultiSaveArchive ParseAndValidateMultiGameSaveZip(uint appId, ZipArchive zip, CancellationToken ct)"),
                 extract_cs_member("private static bool IsMultiSaveConfigSidecar(string innerRel)"),
                 extract_cs_member("private static void ValidateAndDryRunMultiSaveEntry(uint appId, ZipArchiveEntry entry, string innerRel, long maxScopeBytes, ref long scopeBytes)"),
+                extract_cs_member("public string DescribeExportableGameOrMods(uint appId)"),
+                extract_cs_member("public string ExportMergedDepotArchive(SteaMuxGameEntry entry, CancellationToken ct)"),
                 extract_cs_member("public string? ExportSavesZip(SteaMuxGameEntry entry)"),
                 extract_cs_member("public IReadOnlyList<SteaMuxBackupSlot> ListBackups(uint appId)"),
                 extract_cs_member("public SteaMuxBackupSlot? CreateBackup(uint appId, bool manual)"),
@@ -1580,6 +1640,7 @@ public class AndroidFullRegressionRunner {
                 extract_cs_member("private const string SupportedSmapiApiVersion"),
                 extract_cs_member("public bool IsModsMasterEnabled(uint appId)"),
                 extract_cs_member("public void SetModsMasterEnabled(uint appId, bool enabled)"),
+                extract_cs_member("public bool IsSingleModUserSelected(uint appId, string modId)"),
                 extract_cs_member("public void ToggleSingleMod(uint appId, string modId)"),
                 extract_cs_member("public (int EnabledCount, int TotalCount, IReadOnlyList<SteaMuxUnifiedModItem> Items, HashSet<ulong> WorkshopIds) ReadMods(uint appId)"),
                 extract_cs_member("public HashSet<int> ReadInstalledNexusIds(uint appId)"),
@@ -1590,7 +1651,10 @@ public class AndroidFullRegressionRunner {
                 extract_cs_member("private sealed class MultiGameModsState"),
                 extract_cs_member("private MultiGameModsState LoadModsSettings(uint appId)"),
                 extract_cs_member("private void SaveModsSettings(uint appId, MultiGameModsState state)"),
-                extract_cs_member("private static void RecoverInterruptedModsSwap(string modsFolder)"),
+                extract_cs_member("private void RecoverInterruptedModsSwap(uint appId, string modsFolder)"),
+                extract_cs_member("private static (string? BatchId, bool? HadExisting) ReadModBatchInfo(string modDir)"),
+                extract_cs_member("private static bool IsCompleteModDirectory(string modDir)"),
+                extract_cs_member("private static bool IsManifestOrDocFilename(string fileName)"),
                 extract_cs_member("private static void RestoreRollbackFolder(string rollbackDir, string livePath)"),
                 extract_cs_member("private static string? ReadManifestUniqueIdOrNull(string modDir)"),
                 extract_cs_member("private static string? FindCaseInsensitiveRelativeFile(string rootDir, string relSlashPath)"),
@@ -1636,6 +1700,7 @@ public class AndroidFullRegressionRunner {
                 "using System.Threading;\nusing System.Text.Json;\nusing System.Text.Json.Nodes;\n"
                 "using STS2Mobile.Platform;\n"
                 "namespace STS2Mobile.FullGame;\n"
+                "public static class DepotDownload { public const string PartialSuffix = \".partial\"; }\n"
                 "public static class SteaMuxCatalog { public const uint AppSlayTheSpire2 = 2868840; }\n"
                 "public sealed record SteaMuxGameEntry(uint AppId, string TitleEn);\n"
                 "public sealed class FakePrefs {\n"
@@ -2131,7 +2196,7 @@ try
         {
             using (var w = new StreamWriter(z.CreateEntry("NPCMapLocations/manifest.json").Open()))
             {
-                w.Write("// SMAPI comment\\n{\\n  \\"Name\\": \\"NPC Map Locations\\",\\n  \\"Version\\": \\"3.3.1\\",\\n  \\"UniqueID\\": \\"Bouhm.NPCMapLocations\\",\\n  \\"Dependencies\\": [{ \\"UniqueID\\": \\"Pathoschild.ContentPatcher\\" }, { \\"UniqueID\\": \\"Optional.Mod\\", \\"IsRequired\\": false }],\\n}\\n");
+                w.Write("// SMAPI comment\\n{\\n  \\"Name\\": \\"NPC Map Locations\\",\\n  \\"Version\\": \\"3.3.1\\",\\n  \\"UniqueID\\": \\"Bouhm.NPCMapLocations\\",\\n  \\"EntryDll\\": \\"NPCMapLocations.dll\\",\\n  \\"Dependencies\\": [{ \\"UniqueID\\": \\"Pathoschild.ContentPatcher\\" }, { \\"UniqueID\\": \\"Optional.Mod\\", \\"IsRequired\\": false }],\\n}\\n");
             }
             using (var s = z.CreateEntry("NPCMapLocations/NPCMapLocations.dll").Open()) s.Write([0x4D, 0x5A, 1, 2]);
         }
@@ -2168,8 +2233,14 @@ try
 
         // RC9 Z8-A: Upgrade config.json preservation + mods-settings.json.partial write failure rollback + .staging/.rollback IDs!
         string npcCfg = Path.Combine(z7Mgr.GetModsFolder(413150u), "Bouhm.NPCMapLocations", "config.json");
+        string npcUserData = Path.Combine(z7Mgr.GetModsFolder(413150u), "Bouhm.NPCMapLocations", "data", "user.json");
+        string npcNestedData = Path.Combine(z7Mgr.GetModsFolder(413150u), "Bouhm.NPCMapLocations", "nested", "data", "only-mine.json");
         string npcDll = Path.Combine(z7Mgr.GetModsFolder(413150u), "Bouhm.NPCMapLocations", "NPCMapLocations.dll");
         File.WriteAllText(npcCfg, "{\\"ShowMinimap\\":true}");
+        Directory.CreateDirectory(Path.GetDirectoryName(npcUserData)!);
+        Directory.CreateDirectory(Path.GetDirectoryName(npcNestedData)!);
+        File.WriteAllText(npcUserData, "{\\"theme\\":\\"orchard\\"}");
+        File.WriteAllText(npcNestedData, "player");
         z7Mgr.ToggleSingleMod(413150u, "Bouhm.NPCMapLocations");
         z7Ok &= !z7Mgr.ReadInstalledNexusIds(413150u).Contains(239);
 
@@ -2183,6 +2254,8 @@ try
                 w.Write("{\\"Name\\":\\"NPC Map Locations\\",\\"Version\\":\\"3.4.0\\",\\"UniqueID\\":\\"Bouhm.NPCMapLocations\\",\\"EntryDll\\":\\"NPCMapLocations.dll\\"}");
             using (var s = z.CreateEntry("NPCMapLocations/NPCMapLocations.dll").Open())
                 s.Write([0x4D, 0x5A, 9, 9, 9]);
+            using (var w2 = new StreamWriter(z.CreateEntry("NPCMapLocations/data/user.json").Open()))
+                w2.Write("{\\"theme\\":\\"factory\\"}");
         }
         bool partialFailCaught = false;
         try { z7Mgr.ImportModZip(413150u, npcV2Zip, "Nexus Mods", 239); } catch { partialFailCaught = true; }
@@ -2190,13 +2263,43 @@ try
         z7Ok &= partialFailCaught
             && File.ReadAllBytes(npcDll).SequenceEqual(new byte[] { 0x4D, 0x5A, 1, 2 })
             && File.Exists(npcCfg) && File.ReadAllText(npcCfg) == "{\\"ShowMinimap\\":true}"
+            && File.Exists(npcUserData) && File.ReadAllText(npcUserData) == "{\\"theme\\":\\"orchard\\"}"
             && !Directory.EnumerateDirectories(z7Mgr.GetModsFolder(413150u), "*rollback*").Any();
 
-        // Normal upgrade after clearing blocker: MUST upgrade DLL to v2 while preserving config.json AND disabled toggle!
+        // Normal upgrade after clearing blocker: MUST upgrade DLL to v2 while preserving config.json, data/user.json, nested/data/only-mine.json AND disabled toggle!
         z7Mgr.ImportModZip(413150u, npcV2Zip, "Nexus Mods", 239);
         z7Ok &= File.ReadAllBytes(npcDll).SequenceEqual(new byte[] { 0x4D, 0x5A, 9, 9, 9 })
             && File.Exists(npcCfg) && File.ReadAllText(npcCfg) == "{\\"ShowMinimap\\":true}"
+            && File.Exists(npcUserData) && File.ReadAllText(npcUserData) == "{\\"theme\\":\\"orchard\\"}"
+            && File.Exists(npcNestedData) && File.ReadAllText(npcNestedData) == "player"
             && !z7Mgr.ReadMods(413150u).Items.Single(x => x.Id == "Bouhm.NPCMapLocations").On;
+
+        // RC10: Shell archive with ONLY manifest.json + README.txt (no EntryDll, no ContentPackFor) MUST be rejected without overwriting!
+        string shellZip = Path.Combine(z7Dir, "shell.zip");
+        using (var z = ZipFile.Open(shellZip, ZipArchiveMode.Create))
+        {
+            using (var w = new StreamWriter(z.CreateEntry("NPCMapLocations/manifest.json").Open()))
+                w.Write("{\\"Name\\":\\"NPC Map Locations\\",\\"Version\\":\\"9.9.9\\",\\"UniqueID\\":\\"Bouhm.NPCMapLocations\\"}");
+            using (var w2 = new StreamWriter(z.CreateEntry("NPCMapLocations/README.txt").Open()))
+                w2.Write("shell");
+        }
+        bool shellRejected = false;
+        try { z7Mgr.ImportModZip(413150u, shellZip, "Nexus Mods", 239); } catch (InvalidDataException) { shellRejected = true; }
+        z7Ok &= shellRejected && File.ReadAllBytes(npcDll).SequenceEqual(new byte[] { 0x4D, 0x5A, 9, 9, 9 });
+
+        // RC10: ExportMergedDepotArchive includes BOTH depot files AND Mods/<ModId>/...
+        string depotDir = z7Mgr.GetDepotFolder(413150u);
+        Directory.CreateDirectory(depotDir);
+        File.WriteAllText(Path.Combine(depotDir, "depot-marker.txt"), "marker");
+        string exportedZip = z7Mgr.ExportMergedDepotArchive(new SteaMuxGameEntry(413150u, "Stardew Valley"), CancellationToken.None);
+        using (var ez = ZipFile.OpenRead(exportedZip))
+        {
+            var entryNames = ez.Entries.Select(e => e.FullName).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            z7Ok &= entryNames.Contains("depot-marker.txt")
+                && entryNames.Contains("Mods/Bouhm.NPCMapLocations/manifest.json")
+                && entryNames.Contains("Mods/Bouhm.NPCMapLocations/config.json")
+                && entryNames.Contains("Mods/Bouhm.NPCMapLocations/data/user.json");
+        }
 
         // RC9 Z8-B: SteaMuxNexusClient SSO rejects 'vortex' & survives > 900ms (1150ms) idle wait without ClientWebSocket Aborted!
         bool vortexRejected = false;

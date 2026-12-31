@@ -1622,6 +1622,14 @@ public sealed partial class SteaMuxHall : Control
             rightPillText: null,
             mutedNoChevron: false,
             () => _launcher.HallExportSavesAsync(game.AppId).FireAndForget("Export saves")));
+        localRows.AddChild(MakeHairline());
+        localRows.AddChild(MakeMonolineActionRow(
+            SteaMuxIconKind.FolderOpen,
+            game.AppId == 2868840 ? "导出模组目录" : "导出游戏与模组目录",
+            _launcher.HallDescribeExportableDirectory(game.AppId),
+            rightPillText: null,
+            mutedNoChevron: false,
+            () => _launcher.HallExportMergedDepotAsync(game.AppId).FireAndForget("Export game and mods")));
         localCard.AddChild(localRows);
         body.AddChild(localCard);
 
@@ -1688,7 +1696,7 @@ public sealed partial class SteaMuxHall : Control
         masterCol.AddThemeConstantOverride("separation", 6);
         masterCol.AddChild(MakeLabel("启用 Mod", 38, InkPrimary, bold: true));
         string loaderHint = game.AppId == 413150
-            ? "按 SMAPI 规范校验清单、前置依赖与目录（iOS 暂不支持本机运行《星露谷物语》，可在「导入与设置」导出整理好的目录）"
+            ? "按 SMAPI 规范校验清单、前置依赖与目录（iOS 暂不支持本机运行《星露谷物语》，可在「导入与设置 → 导出游戏与模组目录」一键导出）"
             : "开启后使用独立 Mod 存档槽，关闭后切回原版存档";
         masterCol.AddChild(MakeLabel(loaderHint, 28, InkSecondary, wrap: true));
         masterRow.AddChild(masterCol);
@@ -1808,7 +1816,10 @@ public sealed partial class SteaMuxHall : Control
         var textCol = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill, SizeFlagsVertical = SizeFlags.ShrinkCenter };
         textCol.AddThemeConstantOverride("separation", 6);
         textCol.AddChild(MakeLabel(item.Name, 35, InkPrimary, bold: true));
-        string sub = item.IssueWarning ?? $"{item.SourceLabel}  ·  {item.VersionLabel}";
+        bool userSelected = _launcher.HallIsSingleModUserSelected(appId, item.Id);
+        string sub = item.IssueWarning ?? (!userSelected
+            ? $"已手动关闭  ·  {item.SourceLabel}  ·  {item.VersionLabel}"
+            : $"{item.SourceLabel}  ·  {item.VersionLabel}");
         textCol.AddChild(MakeLabel(sub, 28, item.IssueWarning != null ? Amber : InkSecondary, wrap: true));
         row.AddChild(textCol);
 
@@ -2959,10 +2970,16 @@ public sealed partial class SteaMuxHall : Control
 
         void SubmitAction()
         {
-            if (_authGuardBox != null && _authGuardBox.Visible && _authGuardEdit != null && _authGuardEdit.Text.Trim().Length > 0)
+            if (_authGuardBox != null && _authGuardBox.Visible)
             {
+                string code = _authGuardEdit != null ? _authGuardEdit.Text.Trim() : "";
+                if (code.Length == 0)
+                {
+                    UpdateAuthSheetStatus("请输入 Steam 令牌验证码", spinning: false, isError: true);
+                    return;
+                }
                 DisplayServer.VirtualKeyboardHide();
-                _launcher.HallSubmitGuardCode(_authGuardEdit.Text);
+                _launcher.HallSubmitGuardCode(code);
                 return;
             }
             string u = userEdit.Text.Trim(), p = passEdit.Text;
@@ -2992,6 +3009,13 @@ public sealed partial class SteaMuxHall : Control
     public void UpdateAuthSheetStatus(string text, bool spinning, bool isError = false, bool showRetry = false)
     {
         if (_authStatusLabel == null || !GodotObject.IsInstanceValid(_authStatusLabel)) return;
+        if (isError && !spinning && text != "请输入 Steam 令牌验证码")
+        {
+            if (_authGuardEdit != null && GodotObject.IsInstanceValid(_authGuardEdit))
+                _authGuardEdit.Text = "";
+            if (_authGuardBox != null && GodotObject.IsInstanceValid(_authGuardBox))
+                _authGuardBox.Visible = false;
+        }
         _authStatusLabel.Text = text;
         _authStatusLabel.AddThemeColorOverride("font_color", isError ? Amber : (spinning ? Cyan : Amber));
         bool visible = text.Length > 0;

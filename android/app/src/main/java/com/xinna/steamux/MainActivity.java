@@ -413,10 +413,10 @@ public final class MainActivity extends Activity {
                 }
                 final String installedName = store.importModZipFile(appId, zip, "Nexus Mods", modId);
                 zip.delete();
-                final String depWarn = findModIssueWarning(appId, installedName);
+                final String msg = formatModInstalledToast(appId, installedName);
                 uiHandler.post(() -> {
                     rebuild();
-                    toast(depWarn != null ? ("已安装并启用 " + installedName + "（" + depWarn + "）") : ("已安装并启用：" + installedName));
+                    toast(msg);
                 });
             } catch (Exception e) {
                 uiHandler.post(() -> toast("模组安装未完成：" + e.getMessage()));
@@ -424,13 +424,29 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private String findModIssueWarning(int appId, String displayName) {
-        for (SteaMuxCatalogAndStore.ModItem m : store.listInstalledMods(appId)) {
-            if (m.name.equals(displayName) && m.issueWarning != null) {
-                return m.issueWarning;
+    private String formatModInstalledToast(int appId, String displayName) {
+        boolean masterOn = store.isModsMasterEnabled(appId);
+        List<SteaMuxCatalogAndStore.ModItem> mods = store.listInstalledMods(appId);
+        String warn = null;
+        boolean foundAny = false;
+        boolean anyEnabled = false;
+        for (SteaMuxCatalogAndStore.ModItem m : mods) {
+            if (m.name.equals(displayName)) {
+                foundAny = true;
+                if (m.enabled) anyEnabled = true;
+                if (warn == null && m.issueWarning != null) warn = m.issueWarning;
             }
         }
-        return null;
+        if (!masterOn) {
+            return "已安装 Mod：" + displayName + "（当前总开关已关闭，开启后生效）";
+        }
+        if (warn != null) {
+            return "已安装 Mod：" + displayName + "（" + warn + "）";
+        }
+        if (foundAny && !anyEnabled) {
+            return "已更新 Mod：" + displayName + "（保持未启用状态）";
+        }
+        return "已安装并启用：" + displayName;
     }
 
     private boolean isActiveNetworkCellular() {
@@ -1452,6 +1468,9 @@ public final class MainActivity extends Activity {
         phoneCard.addView(hairline());
         phoneCard.addView(makeBorderlessDetailRow(SteaMuxIcons.Kind.DOC_DOWN, "导出存档",
                 hasSaves ? "打包为 ZIP" : "暂无可导出存档", false, true, () -> exportSavesFlow(game)));
+        phoneCard.addView(hairline());
+        phoneCard.addView(makeBorderlessDetailRow(SteaMuxIcons.Kind.FOLDER_IMPORT, "导出游戏与模组目录",
+                store.describeExportableGameAndMods(game.appId), false, true, () -> exportGameAndModsFlow(game)));
         if (store.isSteamSignedIn() && store.hasUnassignedLocalSaves(game.appId)) {
             phoneCard.addView(hairline());
             phoneCard.addView(makeBorderlessDetailRow(SteaMuxIcons.Kind.TRAY_IMPORT, "认领未登录本机存档",
@@ -1616,8 +1635,14 @@ public final class MainActivity extends Activity {
 
                 boolean userSelected = store.isSingleModSelected(game.appId, m.id);
                 row.addView(makeSwitchWidget(m.enabled, () -> {
-                    store.setSingleModEnabled(game.appId, m.id, !userSelected);
+                    boolean nextSel = !userSelected;
+                    store.setSingleModEnabled(game.appId, m.id, nextSel);
                     rebuild();
+                    if (nextSel && !masterOn) {
+                        toast("已记录启用选择，开启上方「启用 Mod」总开关后生效");
+                    } else if (nextSel && m.issueWarning != null) {
+                        toast("已记录启用选择（" + m.issueWarning + "）");
+                    }
                 }));
                 myCard.addView(row);
             }
@@ -2841,8 +2866,13 @@ public final class MainActivity extends Activity {
         final boolean[] sheetDismissed = new boolean[]{false};
         final SteaMuxAndroidSteamAuth.RouteProbe[] latestHealthyProbe = new SteaMuxAndroidSteamAuth.RouteProbe[]{null};
         final SteaMuxAndroidSteamAuth.AuthOutcome[] pendingGuardState = new SteaMuxAndroidSteamAuth.AuthOutcome[]{null};
+        final ConnectivityManager[] loginCmRef = new ConnectivityManager[]{null};
+        final ConnectivityManager.NetworkCallback[] loginNetCbRef = new ConnectivityManager.NetworkCallback[]{null};
         d.setOnDismissListener(dlg -> {
             sheetDismissed[0] = true;
+            if (loginCmRef[0] != null && loginNetCbRef[0] != null) {
+                try { loginCmRef[0].unregisterNetworkCallback(loginNetCbRef[0]); } catch (Throwable ignored) {}
+            }
             if (activeModalDialog == dlg) {
                 activeModalDialog = null;
             }
@@ -2989,6 +3019,24 @@ public final class MainActivity extends Activity {
         disableHapticsTree(c);
         d.show();
         runRoutePrecheck.run();
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm != null) {
+                ConnectivityManager.NetworkCallback cb = new ConnectivityManager.NetworkCallback() {
+                    @Override
+                    public void onAvailable(Network network) {
+                        uiHandler.post(runRoutePrecheck);
+                    }
+                    @Override
+                    public void onLost(Network network) {
+                        uiHandler.post(runRoutePrecheck);
+                    }
+                };
+                cm.registerDefaultNetworkCallback(cb);
+                loginCmRef[0] = cm;
+                loginNetCbRef[0] = cb;
+            }
+        } catch (Throwable ignored) {}
     }
 
     /** 18: 当前账号未拥有这款游戏 Centered Sheet */
@@ -3151,12 +3199,10 @@ public final class MainActivity extends Activity {
                     if (zip != null) {
                         final String installedName = store.importModZipFile(game.appId, zip, "Nexus Mods", item.modId);
                         zip.delete();
-                        final String depWarn = findModIssueWarning(game.appId, installedName);
+                        final String msg = formatModInstalledToast(game.appId, installedName);
                         uiHandler.post(() -> {
                             rebuild();
-                            toast(depWarn != null
-                                    ? ("已安装并启用 " + installedName + "（" + depWarn + "）")
-                                    : ("已安装并启用：" + installedName));
+                            toast(msg);
                         });
                         return;
                     }
@@ -3227,13 +3273,11 @@ public final class MainActivity extends Activity {
                             if (zip == null) throw new java.io.IOException("无法解析下载链接");
                             final String installedName = store.importModZipFile(game.appId, zip, "Nexus Mods", item.modId);
                             zip.delete();
-                            final String depWarn = findModIssueWarning(game.appId, installedName);
+                            final String msg = formatModInstalledToast(game.appId, installedName);
                             uiHandler.post(() -> {
                                 if (d.isShowing()) d.dismiss();
                                 rebuild();
-                                toast(depWarn != null
-                                        ? ("已安装并启用 " + installedName + "（" + depWarn + "）")
-                                        : ("已安装并启用：" + installedName));
+                                toast(msg);
                             });
                         } catch (Exception e) {
                             uiHandler.post(() -> {
@@ -3266,13 +3310,11 @@ public final class MainActivity extends Activity {
                     File zip = nexusClient.downloadZipStreamToTemp(url, cookies, userAgent, "nexus_" + item.modId + ".zip");
                     final String installedName = store.importModZipFile(game.appId, zip, "Nexus Mods", item.modId);
                     zip.delete();
-                    final String depWarn = findModIssueWarning(game.appId, installedName);
+                    final String msg = formatModInstalledToast(game.appId, installedName);
                     uiHandler.post(() -> {
                         if (d.isShowing()) d.dismiss();
                         rebuild();
-                        toast(depWarn != null
-                                ? ("已安装并启用 " + installedName + "（" + depWarn + "）")
-                                : ("已安装并启用：" + installedName));
+                        toast(msg);
                     });
                 } catch (Exception e) {
                     uiHandler.post(() -> {
@@ -3427,6 +3469,28 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private void exportGameAndModsFlow(SteaMuxCatalogAndStore.GameSpec game) {
+        bgPool.execute(() -> {
+            try {
+                File zip = store.exportGameAndModsToZip(game.appId);
+                uiHandler.post(() -> {
+                    if (zip == null) {
+                        toast("当前还没有可导出的游戏或模组目录");
+                        return;
+                    }
+                    Uri uri = SteaMuxApkFileProvider.uriForFile(this, zip);
+                    Intent share = new Intent(Intent.ACTION_SEND);
+                    share.setType("application/zip");
+                    share.putExtra(Intent.EXTRA_STREAM, uri);
+                    share.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    startActivity(Intent.createChooser(share, "导出游戏与模组目录"));
+                });
+            } catch (Exception e) {
+                uiHandler.post(() -> toast("导出目录失败：" + e.getMessage()));
+            }
+        });
+    }
+
     private void exportLegacyBackupsFlow(SteaMuxCatalogAndStore.GameSpec game) {
         bgPool.execute(() -> {
             try {
@@ -3467,9 +3531,10 @@ public final class MainActivity extends Activity {
             bgPool.execute(() -> {
                 try {
                     String name = store.importModZip(targetAppId, uri);
+                    final String msg = formatModInstalledToast(targetAppId, name);
                     uiHandler.post(() -> {
                         rebuild();
-                        toast("已导入 Mod：" + name);
+                        toast(msg);
                     });
                 } catch (Exception e) {
                     uiHandler.post(() -> toast("导入 Mod 失败：" + e.getMessage()));

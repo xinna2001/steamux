@@ -676,12 +676,30 @@ public partial class Launcher
         }
     }
 
+    internal bool HallIsSingleModUserSelected(uint appId, string id)
+    {
+        if (appId != 2868840)
+            return MultiGames.IsSingleModUserSelected(appId, id);
+        try { return ModSelectionSettings.Read(ActiveLauncherFolder).IsEnabled(id); }
+        catch { return true; }
+    }
+
     internal async Task HallToggleSingleModAsync(uint appId, string id)
     {
         if (appId != 2868840)
         {
             MultiGames.ToggleSingleMod(appId, id);
-            RefreshHall();
+            bool nowSelected = MultiGames.IsSingleModUserSelected(appId, id);
+            bool masterOn = MultiGames.IsModsMasterEnabled(appId);
+            string? warn = MultiGames.ReadMods(appId).Items.FirstOrDefault(x => string.Equals(x.Id, id, StringComparison.OrdinalIgnoreCase))?.IssueWarning;
+            if (!nowSelected)
+                RefreshHall("已关闭该 Mod");
+            else if (!masterOn)
+                RefreshHall("已记录启用选择，开启上方「启用 Mod」总开关后生效");
+            else if (warn != null)
+                RefreshHall($"已记录启用选择（{warn}）");
+            else
+                RefreshHall();
             return;
         }
 
@@ -816,6 +834,18 @@ public partial class Launcher
             HallRunDownloadMultiGameAsync(appId).FireAndForget("Hall multi-game download");
     }
 
+    internal string HallDescribeExportableDirectory(uint appId)
+    {
+        if (appId != 2868840)
+            return MultiGames.DescribeExportableGameOrMods(appId);
+
+        int count = System.IO.Directory.Exists(ActiveModInputs)
+            ? System.IO.Directory.EnumerateDirectories(ActiveModInputs)
+                .Count(d => System.IO.Path.GetFileName(d) is { Length: > 0 } nm && !nm.StartsWith('.'))
+            : 0;
+        return count > 0 ? $"已整理 {count} 个 Mod" : "暂无可导出 Mod";
+    }
+
     internal async Task HallExportMergedDepotAsync(uint appId)
     {
         var entry = SteaMuxCatalog.Find(appId);
@@ -825,11 +855,46 @@ public partial class Launcher
         try
         {
             _hall?.CloseSheet();
-            _hall?.SetBusyOverlay($"正在打包《{entry.TitleZh}》已合包正版目录...");
-            string zipPath = await Task.Run(() => MultiGames.ExportMergedDepotArchive(entry, cts.Token), cts.Token);
+            _hall?.SetBusyOverlay($"正在打包《{entry.TitleZh}》目录...");
+            string zipPath = await Task.Run(() =>
+            {
+                if (appId != 2868840)
+                    return MultiGames.ExportMergedDepotArchive(entry, cts.Token);
+
+                string inputs = ActiveModInputs;
+                ModPackageImport.Recover(inputs);
+                var dirs = System.IO.Directory.Exists(inputs)
+                    ? System.IO.Directory.EnumerateDirectories(inputs)
+                        .Where(d => System.IO.Path.GetFileName(d) is { Length: > 0 } nm && !nm.StartsWith('.'))
+                        .OrderBy(d => System.IO.Path.GetFileName(d), StringComparer.OrdinalIgnoreCase)
+                        .ToList()
+                    : [];
+                if (dirs.Count == 0)
+                    throw new System.IO.DirectoryNotFoundException("当前还没有可导出的模组目录。");
+                string outDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "steamux-exported-games");
+                System.IO.Directory.CreateDirectory(outDir);
+                string outZip = System.IO.Path.Combine(outDir, $"Slay-the-Spire-2-2868840-Mods.zip");
+                string partial = outZip + ".partial";
+                if (System.IO.File.Exists(partial)) System.IO.File.Delete(partial);
+                using (var z = System.IO.Compression.ZipFile.Open(partial, System.IO.Compression.ZipArchiveMode.Create))
+                {
+                    foreach (string d in dirs)
+                    {
+                        string id = System.IO.Path.GetFileName(d);
+                        foreach (string f in System.IO.Directory.EnumerateFiles(d, "*", System.IO.SearchOption.AllDirectories))
+                        {
+                            cts.Token.ThrowIfCancellationRequested();
+                            string rel = System.IO.Path.GetRelativePath(d, f).Replace('\\', '/');
+                            z.CreateEntryFromFile(f, $"Mods/{id}/{rel}", System.IO.Compression.CompressionLevel.Fastest);
+                        }
+                    }
+                }
+                System.IO.File.Move(partial, outZip, overwrite: true);
+                return outZip;
+            }, cts.Token);
             _hall?.SetBusyOverlay(null);
             if (!ShareSheet.Open(zipPath))
-                RefreshHall($"已生成合包文件：{System.IO.Path.GetFileName(zipPath)}", isError: false);
+                RefreshHall($"已生成导出文件：{System.IO.Path.GetFileName(zipPath)}", isError: false);
         }
         catch (OperationCanceledException)
         {
@@ -838,7 +903,7 @@ public partial class Launcher
         catch (Exception error)
         {
             _hall?.SetBusyOverlay(null);
-            RefreshHall("导出合包目录失败：" + error.Message, isError: true);
+            RefreshHall("导出目录失败：" + error.Message, isError: true);
         }
         finally { _hallOp = null; }
     }
@@ -903,6 +968,7 @@ public partial class Launcher
         }
         catch (Exception error)
         {
+            _hallGuardCodeWait = null;
             if (authGen == Volatile.Read(ref _hallAuthGeneration))
                 _hall?.UpdateAuthSheetStatus(
                     SignInFailure.DescribeZh(error, "手机"),
@@ -922,7 +988,13 @@ public partial class Launcher
 
     internal void HallSubmitGuardCode(string code)
     {
-        _hallGuardCodeWait?.TrySetResult(code.Trim().ToUpperInvariant());
+        var waiter = _hallGuardCodeWait;
+        if (waiter == null || waiter.Task.IsCompleted)
+        {
+            _hall?.UpdateAuthSheetStatus("本次登录确认已过期，请重新登录。", spinning: false, isError: true);
+            return;
+        }
+        waiter.TrySetResult(code.Trim().ToUpperInvariant());
         _hall?.UpdateAuthSheetStatus("正在向 Steam 核验安全令...", spinning: true);
     }
 
@@ -1735,7 +1807,7 @@ public partial class Launcher
                 var (_, modName) = await Task.Run(() => MultiGames.ImportModZip(appId, archivePath));
                 _hall?.SetBusyOverlay(null);
                 InvalidateHallDiskCaches();
-                RefreshHall($"已导入 Mod：{modName}");
+                RefreshHall(FormatMultiModPostInstallMessage(appId, modName, null));
             }
             catch (Exception error)
             {
@@ -2323,6 +2395,23 @@ public partial class Launcher
         }
     }
 
+    private string FormatMultiModPostInstallMessage(uint appId, string displayName, int? nexusModId)
+    {
+        var (_, _, items, _) = MultiGames.ReadMods(appId);
+        bool masterOn = MultiGames.IsModsMasterEnabled(appId);
+        var matched = nexusModId is > 0 and int nx
+            ? items.Where(i => i.NexusModId == nx).ToList()
+            : items.Where(i => string.Equals(i.Name, displayName, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (!masterOn)
+            return $"已安装 Mod：{displayName}（当前总开关已关闭，开启后生效）";
+        string? firstWarn = matched.FirstOrDefault(m => m.IssueWarning != null)?.IssueWarning;
+        if (firstWarn != null)
+            return $"已安装 Mod：{displayName}（{firstWarn}）";
+        if (matched.Count > 0 && matched.All(m => !m.On))
+            return $"已更新 Mod：{displayName}（保持未启用状态）";
+        return $"已安装并启用：{displayName}";
+    }
+
     internal async Task HallInstallNexusModAsync(uint appId, SteaMuxNexusModEntry mod)
     {
         if (_hallOp != null) return;
@@ -2342,7 +2431,7 @@ public partial class Launcher
             InvalidateHallDiskCaches();
             var installedNexus = MultiGames.ReadInstalledNexusIds(appId);
             _hall?.MarkNexusInstalledIds(appId, HallAccountKey, installedNexus);
-            RefreshHall($"已安装并启用：{displayName}");
+            RefreshHall(FormatMultiModPostInstallMessage(appId, displayName, mod.ModId));
         }
         catch (OperationCanceledException)
         {

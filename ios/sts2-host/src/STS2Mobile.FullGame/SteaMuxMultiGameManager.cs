@@ -613,30 +613,111 @@ public sealed class SteaMuxMultiGameManager
         return (true, msg, mergedSummary);
     }
 
+    public string DescribeExportableGameOrMods(uint appId)
+    {
+        string depotFolder = GetDepotFolder(appId);
+        string modsFolder = GetModsFolder(appId);
+        RecoverInterruptedModsSwap(appId, modsFolder);
+
+        bool hasDepot = System.IO.Directory.Exists(depotFolder) &&
+                        System.IO.Directory.EnumerateFiles(depotFolder, "*", System.IO.SearchOption.AllDirectories)
+                            .Any(f => !f.EndsWith(DepotDownload.PartialSuffix, StringComparison.OrdinalIgnoreCase));
+        int modCount = System.IO.Directory.Exists(modsFolder)
+            ? System.IO.Directory.EnumerateDirectories(modsFolder)
+                .Count(d => System.IO.Path.GetFileName(d) is { Length: > 0 } nm && !nm.StartsWith('.'))
+            : 0;
+
+        if (hasDepot && modCount > 0) return $"含游戏与 {modCount} 个 Mod";
+        if (hasDepot) return "含游戏目录";
+        if (modCount > 0) return $"已整理 {modCount} 个 Mod";
+        return "暂无可导出目录";
+    }
+
     /// <summary>
-    /// Packages the verified &amp; DLC-merged depot directory into a shareable archive for iOS Files / AirDrop.
+    /// Packages the verified &amp; DLC-merged depot directory AND/OR organized Mods directory into a shareable archive for iOS Files / AirDrop.
     /// </summary>
     public string ExportMergedDepotArchive(SteaMuxGameEntry entry, CancellationToken ct)
     {
         string depotFolder = GetDepotFolder(entry.AppId);
-        if (!System.IO.Directory.Exists(depotFolder))
-            throw new System.IO.DirectoryNotFoundException("尚未找到已下载的游戏目录。");
+        string modsFolder = GetModsFolder(entry.AppId);
+        RecoverInterruptedModsSwap(entry.AppId, modsFolder);
+
+        var depotFiles = System.IO.Directory.Exists(depotFolder)
+            ? System.IO.Directory.EnumerateFiles(depotFolder, "*", System.IO.SearchOption.AllDirectories)
+                .Where(f => !f.EndsWith(DepotDownload.PartialSuffix, StringComparison.OrdinalIgnoreCase))
+                .ToList()
+            : [];
+
+        var modDirs = System.IO.Directory.Exists(modsFolder)
+            ? System.IO.Directory.EnumerateDirectories(modsFolder)
+                .Where(d => System.IO.Path.GetFileName(d) is { Length: > 0 } nm && !nm.StartsWith('.'))
+                .OrderBy(d => System.IO.Path.GetFileName(d), StringComparer.OrdinalIgnoreCase)
+                .ToList()
+            : [];
+
+        if (depotFiles.Count == 0 && modDirs.Count == 0)
+            throw new System.IO.DirectoryNotFoundException("尚未找到可导出的游戏或模组目录。");
 
         string outDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "steamux-exported-games");
         System.IO.Directory.CreateDirectory(outDir);
         string safeTitle = entry.TitleEn.Replace(' ', '-');
-        string outZip = System.IO.Path.Combine(outDir, $"{safeTitle}-{entry.AppId}-Merged.zip");
-        if (System.IO.File.Exists(outZip)) System.IO.File.Delete(outZip);
+        string suffix = depotFiles.Count > 0 ? "Merged" : "Mods";
+        string outZip = System.IO.Path.Combine(outDir, $"{safeTitle}-{entry.AppId}-{suffix}.zip");
+        string partialZip = outZip + ".partial";
+        if (System.IO.File.Exists(partialZip)) System.IO.File.Delete(partialZip);
 
-        using var archive = ZipFile.Open(outZip, ZipArchiveMode.Create);
-        foreach (string file in System.IO.Directory.EnumerateFiles(depotFolder, "*", System.IO.SearchOption.AllDirectories))
+        int writtenCount = 0;
+        var seenEntryPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
         {
-            ct.ThrowIfCancellationRequested();
-            if (file.EndsWith(DepotDownload.PartialSuffix, StringComparison.OrdinalIgnoreCase)) continue;
-            string rel = System.IO.Path.GetRelativePath(depotFolder, file).Replace('\\', '/');
-            archive.CreateEntryFromFile(file, rel, CompressionLevel.Fastest);
+            using (var archive = ZipFile.Open(partialZip, ZipArchiveMode.Create))
+            {
+                foreach (string modDir in modDirs)
+                {
+                    string modId = System.IO.Path.GetFileName(modDir);
+                    foreach (string file in System.IO.Directory.EnumerateFiles(modDir, "*", System.IO.SearchOption.AllDirectories))
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        string fileName = System.IO.Path.GetFileName(file);
+                        if (fileName.Equals(".steamux-mod.json", StringComparison.OrdinalIgnoreCase) ||
+                            fileName.EndsWith(".partial", StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        string relInMod = System.IO.Path.GetRelativePath(modDir, file).Replace('\\', '/');
+                        string zipEntryPath = $"Mods/{modId}/{relInMod}";
+                        if (seenEntryPaths.Add(zipEntryPath))
+                        {
+                            archive.CreateEntryFromFile(file, zipEntryPath, CompressionLevel.Fastest);
+                            writtenCount++;
+                        }
+                    }
+                }
+
+                foreach (string file in depotFiles)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    string rel = System.IO.Path.GetRelativePath(depotFolder, file).Replace('\\', '/');
+                    if (seenEntryPaths.Add(rel))
+                    {
+                        archive.CreateEntryFromFile(file, rel, CompressionLevel.Fastest);
+                        writtenCount++;
+                    }
+                }
+            }
+
+            if (writtenCount == 0)
+            {
+                if (System.IO.File.Exists(partialZip)) System.IO.File.Delete(partialZip);
+                throw new System.IO.DirectoryNotFoundException("尚未找到可导出的游戏或模组文件。");
+            }
+
+            System.IO.File.Move(partialZip, outZip, overwrite: true);
+            return outZip;
         }
-        return outZip;
+        catch
+        {
+            try { if (System.IO.File.Exists(partialZip)) System.IO.File.Delete(partialZip); } catch { }
+            throw;
+        }
     }
 
     // =========================================================================
@@ -1314,14 +1395,18 @@ public sealed class SteaMuxMultiGameManager
 
     public (int EnabledCount, int TotalCount, IReadOnlyList<SteaMuxUnifiedModItem> Items, HashSet<ulong> WorkshopIds) ReadMods(uint appId)
     {
-        var state = LoadModsSettings(appId);
         string modsDir = GetModsFolder(appId);
+        if (System.IO.Directory.Exists(modsDir))
+        {
+            RecoverInterruptedModsSwap(appId, modsDir);
+        }
+
+        var state = LoadModsSettings(appId);
         var items = new List<SteaMuxUnifiedModItem>();
         var wsIds = new HashSet<ulong>();
 
         if (System.IO.Directory.Exists(modsDir))
         {
-            RecoverInterruptedModsSwap(modsDir);
             var rawMods = new List<(string Id, string Name, string Version, string CleanSemVer, string Source, ulong? WsId, int? NxId, string UniqueId, string? MinApiVer, IReadOnlyList<string> RequiredDeps, bool UserOn)>();
 
             foreach (string subDir in System.IO.Directory.EnumerateDirectories(modsDir).Order(StringComparer.OrdinalIgnoreCase))
@@ -1337,13 +1422,13 @@ public sealed class SteaMuxMultiGameManager
                 rawMods.Add((id, name, version, cleanVer, source, wsId, nxId, uniqueId, minApiVer, reqDeps, userOn));
             }
 
-            // Fixed-point readiness propagation: a mod missing its own dependencies or exceeding SMAPI API version
-            // is NOT effectively active and cannot satisfy downstream mods' required dependencies!
-            var readyByModId = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+            // Evaluate dependency readiness from per-mod user selection independent of MasterEnabled,
+            // so turning Master OFF disables effective loading WITHOUT falsely reporting missing dependencies!
+            var depReadyByModId = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
             var warningsByModId = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
             foreach (var m in rawMods)
             {
-                readyByModId[m.Id] = state.MasterEnabled && m.UserOn;
+                depReadyByModId[m.Id] = m.UserOn;
                 warningsByModId[m.Id] = null;
             }
 
@@ -1354,7 +1439,7 @@ public sealed class SteaMuxMultiGameManager
                 var activeVersions = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var m in rawMods)
                 {
-                    if (!readyByModId[m.Id]) continue;
+                    if (!depReadyByModId[m.Id]) continue;
                     activeVersions[m.Id] = m.CleanSemVer;
                     if (!string.IsNullOrWhiteSpace(m.UniqueId))
                         activeVersions[m.UniqueId] = m.CleanSemVer;
@@ -1364,10 +1449,10 @@ public sealed class SteaMuxMultiGameManager
                 {
                     string? warn = ComputeModIssueWarning(m.MinApiVer, m.RequiredDeps, activeVersions);
                     warningsByModId[m.Id] = warn;
-                    bool shouldBeReady = state.MasterEnabled && m.UserOn && warn == null;
-                    if (readyByModId[m.Id] != shouldBeReady)
+                    bool shouldBeReady = m.UserOn && warn == null;
+                    if (depReadyByModId[m.Id] != shouldBeReady)
                     {
-                        readyByModId[m.Id] = shouldBeReady;
+                        depReadyByModId[m.Id] = shouldBeReady;
                         changed = true;
                     }
                 }
@@ -1376,7 +1461,7 @@ public sealed class SteaMuxMultiGameManager
             foreach (var m in rawMods)
             {
                 string? warn = warningsByModId[m.Id];
-                bool effectiveOn = readyByModId[m.Id];
+                bool effectiveOn = state.MasterEnabled && depReadyByModId[m.Id];
                 items.Add(new SteaMuxUnifiedModItem(m.Id, m.Name, m.Source, m.Version, effectiveOn, warn, m.WsId, m.NxId));
             }
         }
@@ -1384,6 +1469,9 @@ public sealed class SteaMuxMultiGameManager
         int enabledCount = items.Count(i => i.On);
         return (enabledCount, items.Count, items, wsIds);
     }
+
+    public bool IsSingleModUserSelected(uint appId, string modId) =>
+        !LoadModsSettings(appId).DisabledIds.Contains(modId);
 
     /// <summary>
     /// Returns Nexus Mod IDs that are currently installed, enabled (including Master switch), and dependency-ready.
@@ -1444,7 +1532,7 @@ public sealed class SteaMuxMultiGameManager
     {
         EnsureIsolatedFolders(appId);
         string modsFolder = GetModsFolder(appId);
-        RecoverInterruptedModsSwap(modsFolder);
+        RecoverInterruptedModsSwap(appId, modsFolder);
 
         using var zip = ZipFile.OpenRead(archivePath);
         var entries = zip.Entries
@@ -1491,6 +1579,7 @@ public sealed class SteaMuxMultiGameManager
 
         string fallbackName = System.IO.Path.GetFileNameWithoutExtension(archivePath);
         string effectiveSource = !string.IsNullOrWhiteSpace(sourceOverride) ? sourceOverride! : "本地导入";
+        string batchId = Guid.NewGuid().ToString("N");
         var stagedBatch = new List<(string ModId, string ModName, string DestDir, string StagingDir, string RollbackDir, bool HadExisting)>();
         var seenModIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -1508,7 +1597,7 @@ public sealed class SteaMuxMultiGameManager
                 string rawUniqueId = modId;
                 string? minApiVersion = null;
                 string? declaredEntryDll = null;
-                bool hasContentPackFor = false;
+                bool hasValidContentPackFor = false;
                 var requiredDeps = new List<string>();
 
                 if (manifestEntry != null)
@@ -1543,7 +1632,13 @@ public sealed class SteaMuxMultiGameManager
                         if (r.TryGetProperty("EntryDll", out var ed) && ed.GetString()?.Trim() is { Length: > 0 } edStr)
                             declaredEntryDll = edStr.Replace('\\', '/');
 
-                        hasContentPackFor = r.TryGetProperty("ContentPackFor", out var cpf) && cpf.ValueKind == JsonValueKind.Object;
+                        if (r.TryGetProperty("ContentPackFor", out var cpf) &&
+                            cpf.ValueKind == JsonValueKind.Object &&
+                            cpf.TryGetProperty("UniqueID", out var cpUid) &&
+                            !string.IsNullOrWhiteSpace(cpUid.GetString()))
+                        {
+                            hasValidContentPackFor = true;
+                        }
                         ExtractSmapiRequiredDependencies(r, requiredDeps, ref minApiVersion);
                     }
                     catch (System.IO.InvalidDataException)
@@ -1565,10 +1660,13 @@ public sealed class SteaMuxMultiGameManager
                 string rollback = System.IO.Path.Combine(modsFolder, ModRollbackPrefix + modId + ModRollbackSuffix);
                 if (System.IO.Directory.Exists(staging))
                     System.IO.Directory.Delete(staging, recursive: true);
+                if (System.IO.Directory.Exists(rollback))
+                    System.IO.Directory.Delete(rollback, recursive: true);
                 System.IO.Directory.CreateDirectory(staging);
 
                 string rootFull = System.IO.Path.GetFullPath(staging) + System.IO.Path.DirectorySeparatorChar;
                 int extractedFiles = 0;
+                int substantiveContentFiles = 0;
                 foreach (var (entry, norm) in scopedEntries)
                 {
                     string rel = stripPrefix.Length > 0 && norm.StartsWith(stripPrefix, StringComparison.OrdinalIgnoreCase)
@@ -1581,11 +1679,13 @@ public sealed class SteaMuxMultiGameManager
                     System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(dest)!);
                     entry.ExtractToFile(dest, overwrite: true);
                     extractedFiles++;
+                    if (!IsManifestOrDocFilename(System.IO.Path.GetFileName(rel)))
+                        substantiveContentFiles++;
                 }
                 if (extractedFiles == 0)
                     throw new System.IO.InvalidDataException("Mod 压缩包内没有可解压文件。");
 
-                // Verify EntryDll integrity BEFORE touching any existing installed mod!
+                // Verify SMAPI package type (EntryDll OR ContentPackFor + payload) BEFORE touching any existing installed mod!
                 if (!string.IsNullOrEmpty(declaredEntryDll))
                 {
                     if (declaredEntryDll.Contains("..", StringComparison.Ordinal) || declaredEntryDll.Contains(':'))
@@ -1594,9 +1694,12 @@ public sealed class SteaMuxMultiGameManager
                     if (matchedDll == null || new System.IO.FileInfo(matchedDll).Length <= 0)
                         throw new System.IO.InvalidDataException($"无效的模组压缩包：缺少 manifest.json 声明的入口文件 {declaredEntryDll}。");
                 }
-                else if (appId == 413150 && !hasContentPackFor && extractedFiles < 2)
+                else if (appId == 413150)
                 {
-                    throw new System.IO.InvalidDataException("无效的星露谷模组压缩包：manifest.json 缺少 EntryDll、ContentPackFor 或模组内容文件。");
+                    if (!hasValidContentPackFor)
+                        throw new System.IO.InvalidDataException("无效的星露谷模组压缩包：manifest.json 必须声明 EntryDll 或有效的 ContentPackFor。");
+                    if (substantiveContentFiles <= 0)
+                        throw new System.IO.InvalidDataException("无效的星露谷内容包：缺少模组内容文件。");
                 }
 
                 bool hadExisting = System.IO.Directory.Exists(destDir);
@@ -1614,12 +1717,14 @@ public sealed class SteaMuxMultiGameManager
                     ["source"] = effectiveSource,
                     ["uniqueId"] = rawUniqueId,
                     ["requiredDependencies"] = depsArr,
+                    ["batchId"] = batchId,
+                    ["hadExisting"] = hadExisting,
                 };
                 if (!string.IsNullOrEmpty(minApiVersion))
                     metaObj["minimumApiVersion"] = minApiVersion;
                 if (nexusModId is > 0 and int nxId)
                     metaObj["nexusModId"] = nxId;
-                System.IO.File.WriteAllText(System.IO.Path.Combine(staging, ".steamux-mod.json"), metaObj.ToJsonString() + "\n");
+                WriteJsonAtomically(System.IO.Path.Combine(staging, ".steamux-mod.json"), metaObj);
 
                 stagedBatch.Add((modId, modName, destDir, staging, rollback, hadExisting));
             }
@@ -1642,16 +1747,20 @@ public sealed class SteaMuxMultiGameManager
             ? System.IO.File.ReadAllBytes(settingsPath)
             : null;
         var state = LoadModsSettings(appId);
+        var movedToRollback = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var movedToLive = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         try
         {
             foreach (var item in stagedBatch)
             {
-                if (System.IO.Directory.Exists(item.RollbackDir))
-                    System.IO.Directory.Delete(item.RollbackDir, recursive: true);
                 if (item.HadExisting && System.IO.Directory.Exists(item.DestDir))
+                {
                     System.IO.Directory.Move(item.DestDir, item.RollbackDir);
+                    movedToRollback.Add(item.ModId);
+                }
                 System.IO.Directory.Move(item.StagingDir, item.DestDir);
+                movedToLive.Add(item.ModId);
 
                 // Preserve user's explicit per-mod DisabledIds choice on upgrade; only clear stale DisabledIds on fresh install!
                 // Never override an explicit user MasterEnabled == false choice!
@@ -1661,7 +1770,8 @@ public sealed class SteaMuxMultiGameManager
                 }
             }
 
-            // Persist settings BEFORE deleting rollback backups so any mods-settings.json.partial write failure rolls back 100% cleanly!
+            // Single atomic commit point: persist settings + batchId BEFORE deleting rollback backups!
+            state.CommittedBatches.Add(batchId);
             SaveModsSettings(appId, state);
         }
         catch
@@ -1671,11 +1781,14 @@ public sealed class SteaMuxMultiGameManager
                 try { if (System.IO.Directory.Exists(item.StagingDir)) System.IO.Directory.Delete(item.StagingDir, recursive: true); } catch { }
                 if (!item.HadExisting)
                 {
-                    try { if (System.IO.Directory.Exists(item.DestDir)) System.IO.Directory.Delete(item.DestDir, recursive: true); } catch { }
+                    if (movedToLive.Contains(item.ModId))
+                    {
+                        try { if (System.IO.Directory.Exists(item.DestDir)) System.IO.Directory.Delete(item.DestDir, recursive: true); } catch { }
+                    }
                 }
-                else if (System.IO.Directory.Exists(item.RollbackDir))
+                else if (movedToRollback.Contains(item.ModId) && System.IO.Directory.Exists(item.RollbackDir))
                 {
-                    try { if (System.IO.Directory.Exists(item.DestDir)) System.IO.Directory.Delete(item.DestDir, recursive: true); } catch { }
+                    try { if (movedToLive.Contains(item.ModId) && System.IO.Directory.Exists(item.DestDir)) System.IO.Directory.Delete(item.DestDir, recursive: true); } catch { }
                     try { System.IO.Directory.Move(item.RollbackDir, item.DestDir); } catch { }
                 }
             }
@@ -2189,6 +2302,7 @@ public sealed class SteaMuxMultiGameManager
         public bool MasterEnabled { get; set; } = true;
         public HashSet<string> DisabledIds { get; } = new(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, MultiGameWorkshopRecord> WorkshopRecords { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public HashSet<string> CommittedBatches { get; } = new(StringComparer.OrdinalIgnoreCase);
     }
 
     private MultiGameModsState LoadModsSettings(uint appId)
@@ -2218,6 +2332,11 @@ public sealed class SteaMuxMultiGameManager
                     if (item > 0) state.WorkshopRecords[prop.Name] = new MultiGameWorkshopRecord(item, man, tu);
                 }
             }
+            if (r.TryGetProperty("committedBatches", out var cb) && cb.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var el in cb.EnumerateArray())
+                    if (el.GetString() is { Length: > 0 } bid) state.CommittedBatches.Add(bid);
+            }
         }
         catch { }
         return state;
@@ -2240,18 +2359,25 @@ public sealed class SteaMuxMultiGameManager
             };
         }
 
+        var cbArr = new JsonArray();
+        foreach (string bid in state.CommittedBatches.TakeLast(64)) cbArr.Add(bid);
+
         var obj = new JsonObject
         {
             ["masterEnabled"] = state.MasterEnabled,
             ["disabledIds"] = disArr,
             ["workshop"] = wsObj,
+            ["committedBatches"] = cbArr,
         };
         WriteJsonAtomically(System.IO.Path.Combine(GetGameRoot(appId), ModsSettingsFile), obj);
     }
 
-    private static void RecoverInterruptedModsSwap(string modsFolder)
+    private void RecoverInterruptedModsSwap(uint appId, string modsFolder)
     {
         if (!System.IO.Directory.Exists(modsFolder)) return;
+        var state = LoadModsSettings(appId);
+
+        // 1. Clean abandoned staging directories & partial files
         foreach (string dir in System.IO.Directory.EnumerateDirectories(modsFolder).ToList())
         {
             string name = System.IO.Path.GetFileName(dir);
@@ -2260,27 +2386,142 @@ public sealed class SteaMuxMultiGameManager
             {
                 try { System.IO.Directory.Delete(dir, recursive: true); } catch { }
             }
-            else if (name.StartsWith(ModRollbackPrefix, StringComparison.OrdinalIgnoreCase) &&
-                     name.EndsWith(ModRollbackSuffix, StringComparison.OrdinalIgnoreCase))
+        }
+
+        // 2. Resolve .steamux-rb-<id>.rollback and legacy <id>.rollback backups with whole-batch & completeness awareness
+        foreach (string dir in System.IO.Directory.EnumerateDirectories(modsFolder).ToList())
+        {
+            if (!System.IO.Directory.Exists(dir)) continue;
+            string name = System.IO.Path.GetFileName(dir);
+            if (name.StartsWith(ModRollbackPrefix, StringComparison.OrdinalIgnoreCase) &&
+                name.EndsWith(ModRollbackSuffix, StringComparison.OrdinalIgnoreCase))
             {
                 string liveName = name[ModRollbackPrefix.Length..^ModRollbackSuffix.Length];
-                RestoreRollbackFolder(dir, System.IO.Path.Combine(modsFolder, liveName));
-            }
-            else if (!name.StartsWith('.') && name.EndsWith(".rollback", StringComparison.OrdinalIgnoreCase))
-            {
-                // Legacy / external interrupted .rollback folder: distinguish from real mod IDs ending in .rollback
-                // by checking whether a matching base folder is missing or lacks committed metadata while rollback has metadata/config.
-                string livePath = dir[..^".rollback".Length];
-                bool rollbackLooksLikeBackup = !System.IO.File.Exists(System.IO.Path.Combine(dir, "manifest.json"))
-                    ? System.IO.Directory.EnumerateFileSystemEntries(dir).Any()
-                    : (!System.IO.Directory.Exists(livePath) || !System.IO.File.Exists(System.IO.Path.Combine(livePath, ".steamux-mod.json")));
-                if (rollbackLooksLikeBackup && System.IO.Path.GetFileName(livePath).Length > 0 &&
-                    !string.Equals(ReadManifestUniqueIdOrNull(dir), name, StringComparison.OrdinalIgnoreCase))
+                string livePath = System.IO.Path.Combine(modsFolder, liveName);
+                bool rbComplete = IsCompleteModDirectory(dir);
+                bool liveComplete = IsCompleteModDirectory(livePath);
+                var (liveBatchId, _) = ReadModBatchInfo(livePath);
+
+                if (liveComplete && liveBatchId != null && state.CommittedBatches.Contains(liveBatchId))
+                {
+                    // Batch already durably committed; leftover .rollback is from an interrupted post-commit cleanup -> roll forward!
+                    try { System.IO.Directory.Delete(dir, recursive: true); } catch { }
+                }
+                else if (rbComplete)
+                {
+                    RestoreRollbackFolder(dir, livePath);
+                }
+                else if (liveComplete)
+                {
+                    // Corrupted / incomplete .rollback coexisting with intact live mod -> discard incomplete backup and preserve live!
+                    try { System.IO.Directory.Delete(dir, recursive: true); } catch { }
+                }
+                else
                 {
                     RestoreRollbackFolder(dir, livePath);
                 }
             }
+            else if (!name.StartsWith('.') && name.EndsWith(".rollback", StringComparison.OrdinalIgnoreCase))
+            {
+                string livePath = dir[..^".rollback".Length];
+                if (System.IO.Path.GetFileName(livePath).Length == 0 ||
+                    string.Equals(ReadManifestUniqueIdOrNull(dir), name, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                bool rbComplete = IsCompleteModDirectory(dir);
+                bool liveComplete = IsCompleteModDirectory(livePath);
+                if (!liveComplete && rbComplete)
+                {
+                    RestoreRollbackFolder(dir, livePath);
+                }
+                else if (liveComplete && !rbComplete)
+                {
+                    try { System.IO.Directory.Delete(dir, recursive: true); } catch { }
+                }
+            }
         }
+
+        // 3. Remove any newly created mod folders from an uncommitted interrupted batch (where hadExisting == false)
+        foreach (string dir in System.IO.Directory.EnumerateDirectories(modsFolder).ToList())
+        {
+            string name = System.IO.Path.GetFileName(dir);
+            if (string.IsNullOrEmpty(name) || name.StartsWith('.')) continue;
+            var (batchId, hadExisting) = ReadModBatchInfo(dir);
+            if (batchId != null && !state.CommittedBatches.Contains(batchId) && hadExisting == false)
+            {
+                try { System.IO.Directory.Delete(dir, recursive: true); } catch { }
+            }
+        }
+    }
+
+    private static (string? BatchId, bool? HadExisting) ReadModBatchInfo(string modDir)
+    {
+        string metaPath = System.IO.Path.Combine(modDir, ".steamux-mod.json");
+        if (!System.IO.File.Exists(metaPath)) return (null, null);
+        try
+        {
+            using var doc = JsonDocument.Parse(System.IO.File.ReadAllText(metaPath));
+            var r = doc.RootElement;
+            string? bid = r.TryGetProperty("batchId", out var b) && b.GetString() is { Length: > 0 } bs ? bs : null;
+            bool? hadEx = r.TryGetProperty("hadExisting", out var h) && h.ValueKind is JsonValueKind.True or JsonValueKind.False
+                ? h.GetBoolean()
+                : null;
+            return (bid, hadEx);
+        }
+        catch
+        {
+            return (null, null);
+        }
+    }
+
+    private static bool IsCompleteModDirectory(string modDir)
+    {
+        if (!System.IO.Directory.Exists(modDir)) return false;
+        string metaPath = System.IO.Path.Combine(modDir, ".steamux-mod.json");
+        if (!System.IO.File.Exists(metaPath)) return false;
+        try
+        {
+            using var _ = JsonDocument.Parse(System.IO.File.ReadAllText(metaPath));
+        }
+        catch
+        {
+            return false;
+        }
+
+        string mfPath = System.IO.Path.Combine(modDir, "manifest.json");
+        if (System.IO.File.Exists(mfPath))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(System.IO.File.ReadAllText(mfPath), new JsonDocumentOptions
+                {
+                    CommentHandling = JsonCommentHandling.Skip,
+                    AllowTrailingCommas = true,
+                });
+                if (doc.RootElement.TryGetProperty("EntryDll", out var ed) && ed.GetString()?.Trim() is { Length: > 0 } dllRel)
+                {
+                    string? matched = FindCaseInsensitiveRelativeFile(modDir, dllRel.Replace('\\', '/'));
+                    if (matched == null || new System.IO.FileInfo(matched).Length <= 0)
+                        return false;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static bool IsManifestOrDocFilename(string fileName)
+    {
+        if (string.IsNullOrWhiteSpace(fileName)) return true;
+        string lower = fileName.ToLowerInvariant();
+        if (lower is "manifest.json" or ".steamux-mod.json" or "steamux-mod.json" or ".ds_store" or "thumbs.db")
+            return true;
+        string stem = System.IO.Path.GetFileNameWithoutExtension(lower);
+        return stem is "readme" or "license" or "licence" or "changelog" or "changes" or "credits";
     }
 
     private static void RestoreRollbackFolder(string rollbackDir, string livePath)
@@ -2333,17 +2574,37 @@ public sealed class SteaMuxMultiGameManager
         {
             string rel = System.IO.Path.GetRelativePath(existingModDir, file).Replace('\\', '/');
             string fileName = System.IO.Path.GetFileName(rel);
+            string ext = System.IO.Path.GetExtension(fileName);
+            if (fileName.Equals("manifest.json", StringComparison.OrdinalIgnoreCase) ||
+                fileName.Equals(".steamux-mod.json", StringComparison.OrdinalIgnoreCase) ||
+                fileName.Equals("steamux-mod.json", StringComparison.OrdinalIgnoreCase) ||
+                ext.Equals(".dll", StringComparison.OrdinalIgnoreCase) ||
+                ext.Equals(".exe", StringComparison.OrdinalIgnoreCase) ||
+                ext.Equals(".so", StringComparison.OrdinalIgnoreCase) ||
+                ext.Equals(".dylib", StringComparison.OrdinalIgnoreCase) ||
+                ext.Equals(".pck", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
             bool isConfigJson = string.Equals(fileName, "config.json", StringComparison.OrdinalIgnoreCase);
-            bool isUserData = rel.StartsWith("data/", StringComparison.OrdinalIgnoreCase) ||
-                              rel.StartsWith("appdata/", StringComparison.OrdinalIgnoreCase);
+            string[] segments = rel.Split('/');
+            bool isUserData = false;
+            for (int i = 0; i < segments.Length - 1; i++)
+            {
+                if (segments[i].Equals("data", StringComparison.OrdinalIgnoreCase) ||
+                    segments[i].Equals("appdata", StringComparison.OrdinalIgnoreCase))
+                {
+                    isUserData = true;
+                    break;
+                }
+            }
             if (!isConfigJson && !isUserData) continue;
 
             string dest = System.IO.Path.Combine(stagingDir, rel.Replace('/', System.IO.Path.DirectorySeparatorChar));
             System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(dest)!);
-            if (isConfigJson || !System.IO.File.Exists(dest))
-            {
-                System.IO.File.Copy(file, dest, overwrite: true);
-            }
+            // Always preserve player's existing config.json and data/appdata values over incoming template defaults!
+            System.IO.File.Copy(file, dest, overwrite: true);
         }
     }
 
@@ -2406,10 +2667,13 @@ public sealed class SteaMuxMultiGameManager
 
     private static int CompareModSemVer(string? actualRaw, string? requiredRaw)
     {
-        static int[] ParseParts(string? s)
+        static (int[] Core, string PreRelease) ParseSemVer(string? s)
         {
-            if (string.IsNullOrWhiteSpace(s)) return [0, 0, 0];
-            string core = s.Trim().TrimStart('v', 'V').Split('-', '+')[0];
+            if (string.IsNullOrWhiteSpace(s)) return ([0, 0, 0], "");
+            string noBuild = s.Trim().TrimStart('v', 'V').Split('+', 2)[0];
+            int dash = noBuild.IndexOf('-');
+            string core = dash >= 0 ? noBuild[..dash] : noBuild;
+            string pre = dash >= 0 ? noBuild[(dash + 1)..].Trim() : "";
             var segs = core.Split('.');
             int[] res = new int[Math.Max(3, segs.Length)];
             for (int i = 0; i < segs.Length; i++)
@@ -2417,11 +2681,11 @@ public sealed class SteaMuxMultiGameManager
                 string digits = new string(segs[i].TakeWhile(char.IsDigit).ToArray());
                 res[i] = int.TryParse(digits, NumberStyles.Integer, CultureInfo.InvariantCulture, out int v) ? v : 0;
             }
-            return res;
+            return (res, pre);
         }
 
-        int[] a = ParseParts(actualRaw);
-        int[] b = ParseParts(requiredRaw);
+        var (a, preA) = ParseSemVer(actualRaw);
+        var (b, preB) = ParseSemVer(requiredRaw);
         int n = Math.Max(a.Length, b.Length);
         for (int i = 0; i < n; i++)
         {
@@ -2429,7 +2693,34 @@ public sealed class SteaMuxMultiGameManager
             int bv = i < b.Length ? b[i] : 0;
             if (av != bv) return av.CompareTo(bv);
         }
-        return 0;
+
+        // SemVer 2.0.0: pre-release version has lower precedence than normal release (e.g. 2.0.0-beta.1 < 2.0.0)
+        if (preA.Length == 0 && preB.Length == 0) return 0;
+        if (preA.Length == 0) return 1;
+        if (preB.Length == 0) return -1;
+
+        string[] pa = preA.Split('.');
+        string[] pb = preB.Split('.');
+        int m = Math.Min(pa.Length, pb.Length);
+        for (int i = 0; i < m; i++)
+        {
+            bool numA = int.TryParse(pa[i], NumberStyles.None, CultureInfo.InvariantCulture, out int ia);
+            bool numB = int.TryParse(pb[i], NumberStyles.None, CultureInfo.InvariantCulture, out int ib);
+            if (numA && numB)
+            {
+                if (ia != ib) return ia.CompareTo(ib);
+            }
+            else if (numA != numB)
+            {
+                return numA ? -1 : 1;
+            }
+            else
+            {
+                int cmp = string.CompareOrdinal(pa[i], pb[i]);
+                if (cmp != 0) return cmp;
+            }
+        }
+        return pa.Length.CompareTo(pb.Length);
     }
 
     private static void ExtractSmapiRequiredDependencies(JsonElement root, List<string> outRequired, ref string? minApiVersion)
@@ -2559,9 +2850,13 @@ public sealed class SteaMuxMultiGameManager
                 if (r.TryGetProperty("Version", out var mvEl) && mvEl.GetString()?.Trim() is { Length: > 0 } mvs)
                     ver = "v" + mvs.TrimStart('v', 'V');
                 if (r.TryGetProperty("MinimumApiVersion", out var mav) && mav.GetString()?.Trim() is { Length: > 0 } mavStr)
-                    minApiVer ??= mavStr.TrimStart('v', 'V');
-                if (reqDeps.Count == 0)
-                    ExtractSmapiRequiredDependencies(r, reqDeps, ref minApiVer);
+                {
+                    string cleanMav = mavStr.TrimStart('v', 'V');
+                    if (minApiVer == null || CompareModSemVer(cleanMav, minApiVer) > 0)
+                        minApiVer = cleanMav;
+                }
+                // Always re-parse manifest.json dependencies so legacy RC8 metadata without MinimumVersion is upgraded!
+                ExtractSmapiRequiredDependencies(r, reqDeps, ref minApiVer);
             }
             catch { }
         }
