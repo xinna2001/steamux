@@ -1624,7 +1624,7 @@ public sealed partial class SteaMuxHall : Control
             () => _launcher.HallExportSavesAsync(game.AppId).FireAndForget("Export saves")));
         localRows.AddChild(MakeHairline());
         localRows.AddChild(MakeMonolineActionRow(
-            SteaMuxIconKind.FolderOpen,
+            SteaMuxIconKind.Folder,
             game.AppId == 2868840 ? "导出模组目录" : "导出游戏与模组目录",
             _launcher.HallDescribeExportableDirectory(game.AppId),
             rightPillText: null,

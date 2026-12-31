@@ -885,7 +885,7 @@ public partial class Launcher
                         {
                             cts.Token.ThrowIfCancellationRequested();
                             string rel = System.IO.Path.GetRelativePath(d, f).Replace('\\', '/');
-                            z.CreateEntryFromFile(f, $"Mods/{id}/{rel}", System.IO.Compression.CompressionLevel.Fastest);
+                            System.IO.Compression.ZipFileExtensions.CreateEntryFromFile(z, f, $"Mods/{id}/{rel}", System.IO.Compression.CompressionLevel.Fastest);
                         }
                     }
                 }
