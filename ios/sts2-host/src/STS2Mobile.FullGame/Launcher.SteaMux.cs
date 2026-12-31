@@ -734,9 +734,17 @@ public partial class Launcher
     {
         if (appId != 2868840)
         {
-            await Task.Run(() => MultiGames.DeleteSingleMod(appId, id));
-            InvalidateHallDiskCaches();
-            RefreshHall("已移除 Mod：" + id);
+            try
+            {
+                await Task.Run(() => MultiGames.DeleteSingleMod(appId, id));
+                InvalidateHallDiskCaches();
+                RefreshHall("已移除 Mod：" + id);
+            }
+            catch (Exception error)
+            {
+                bool waitingRecovery = string.Equals(error.Message, SteaMuxMultiGameManager.ModRecoveryPendingMessage, StringComparison.Ordinal);
+                RefreshHall(waitingRecovery ? error.Message : "移除 Mod 失败：" + error.Message, isError: !waitingRecovery);
+            }
             return;
         }
 
@@ -1823,7 +1831,8 @@ public partial class Launcher
             catch (Exception error)
             {
                 _hall?.SetBusyOverlay(null);
-                RefreshHall("导入 Mod 失败：" + error.Message, isError: true);
+                bool waitingRecovery = string.Equals(error.Message, SteaMuxMultiGameManager.ModRecoveryPendingMessage, StringComparison.Ordinal);
+                RefreshHall(waitingRecovery ? error.Message : "导入 Mod 失败：" + error.Message, isError: !waitingRecovery);
             }
             finally
             {
@@ -2451,7 +2460,8 @@ public partial class Launcher
         catch (Exception error)
         {
             _hall?.SetBusyOverlay(null);
-            RefreshHall("安装未完成：" + error.Message, isError: true);
+            bool waitingRecovery = string.Equals(error.Message, SteaMuxMultiGameManager.ModRecoveryPendingMessage, StringComparison.Ordinal);
+            RefreshHall(waitingRecovery ? error.Message : "安装未完成：" + error.Message, isError: !waitingRecovery);
         }
         finally
         {

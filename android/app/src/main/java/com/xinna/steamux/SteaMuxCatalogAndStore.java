@@ -1743,9 +1743,20 @@ public final class SteaMuxCatalogAndStore {
         }
     }
 
+    public static final String MOD_RECOVERY_PENDING_MESSAGE = "正在恢复上次安装，请稍后重试";
+
+    private enum ModSwapRecoveryStatus {
+        READY,
+        WAITING_RECOVERY
+    }
+
     public void deleteMod(int appId, String modId) {
         synchronized (modsTxLock) {
-            File dir = new File(new File(gameRoot(appId), "mods"), new File(modId).getName());
+            File modsRoot = new File(gameRoot(appId), "mods");
+            if (activeModImportDepth == 0 && recoverInterruptedModSwaps(modsRoot) == ModSwapRecoveryStatus.WAITING_RECOVERY) {
+                throw new IllegalStateException(MOD_RECOVERY_PENDING_MESSAGE);
+            }
+            File dir = new File(modsRoot, new File(modId).getName());
             deleteRecursive(dir);
             if (appId == APP_CARD_SURVIVAL) {
                 syncCsffBepInExPlugins();
@@ -1778,8 +1789,8 @@ public final class SteaMuxCatalogAndStore {
 
         File modsRoot = new File(gameRoot(appId), "mods");
         modsRoot.mkdirs();
-        if (activeModImportDepth == 0) {
-            recoverInterruptedModSwaps(modsRoot);
+        if (activeModImportDepth == 0 && recoverInterruptedModSwaps(modsRoot) == ModSwapRecoveryStatus.WAITING_RECOVERY) {
+            throw new java.io.IOException(MOD_RECOVERY_PENDING_MESSAGE);
         }
 
         activeModImportDepth++;
@@ -1892,9 +1903,8 @@ public final class SteaMuxCatalogAndStore {
                     File unitStage = new File(modsRoot, MOD_STAGING_PREFIX + unitId + MOD_STAGING_SUFFIX);
                     File rollbackDir = new File(modsRoot, MOD_ROLLBACK_PREFIX + unitId + MOD_ROLLBACK_SUFFIX);
                     deleteRecursive(unitStage);
-                    deleteRecursive(rollbackDir);
                     if (rollbackDir.exists()) {
-                        throw new java.io.IOException("无法清理旧回滚目录：" + rollbackDir.getName());
+                        throw new java.io.IOException(MOD_RECOVERY_PENDING_MESSAGE);
                     }
                     copyDirectory(modSrcDir, unitStage);
 
@@ -2006,9 +2016,8 @@ public final class SteaMuxCatalogAndStore {
                 File unitStage = new File(modsRoot, MOD_STAGING_PREFIX + modId + MOD_STAGING_SUFFIX);
                 File rollbackDir = new File(modsRoot, MOD_ROLLBACK_PREFIX + modId + MOD_ROLLBACK_SUFFIX);
                 deleteRecursive(unitStage);
-                deleteRecursive(rollbackDir);
                 if (rollbackDir.exists()) {
-                    throw new java.io.IOException("无法清理旧回滚目录：" + rollbackDir.getName());
+                    throw new java.io.IOException(MOD_RECOVERY_PENDING_MESSAGE);
                 }
                 copyDirectory(rawUnpackDir, unitStage);
 
@@ -2207,11 +2216,23 @@ public final class SteaMuxCatalogAndStore {
         }
     }
 
-    private void recoverInterruptedModSwaps(File modsDir) {
+    private ModSwapRecoveryStatus recoverInterruptedModSwaps(File modsDir) {
         synchronized (modsTxLock) {
-        if (activeModImportDepth > 0) return;
+        if (activeModImportDepth > 0) return ModSwapRecoveryStatus.READY;
         File[] children = modsDir != null ? modsDir.listFiles() : null;
-        if (children == null) return;
+        if (children == null) return ModSwapRecoveryStatus.READY;
+
+        // Probe pending transaction marker readability FIRST before cleaning or mutating anything!
+        File pendingTxFile = new File(modsDir, ".steamux-pending-tx.txt");
+        if (pendingTxFile.isFile()) {
+            try {
+                readFileString(pendingTxFile);
+            } catch (Exception unreadableEx) {
+                // Transaction marker file exists on disk but is temporarily unreadable/locked:
+                // keep marker and rollback folders untouched and signal WAITING_RECOVERY!
+                return ModSwapRecoveryStatus.WAITING_RECOVERY;
+            }
+        }
 
         // 1. Clean abandoned staging directories & partial temp files (never delete legitimate mod folders ending in .partial!)
         for (File f : children) {
@@ -2225,18 +2246,9 @@ public final class SteaMuxCatalogAndStore {
 
         // 2. Roll back ONLY an explicit, verified in-flight pending transaction (.steamux-pending-tx.txt).
         // Never infer "uncommitted" from missing/evicted/unreadable ledgers!
-        File pendingTxFile = new File(modsDir, ".steamux-pending-tx.txt");
-        if (pendingTxFile.isFile()) {
-            try {
-                readFileString(pendingTxFile);
-            } catch (Exception unreadableEx) {
-                // Transaction marker file exists on disk but is temporarily unreadable:
-                // keep marker and rollback folders untouched until readable again!
-                return;
-            }
-        }
         String[] pendingTx = tryReadExplicitPendingModTx(pendingTxFile);
         if (pendingTx != null) {
+            boolean txResolved = true;
             String txBatchId = pendingTx[0];
             if (!pendingTx[2].isEmpty()) {
                 for (String rawId : pendingTx[2].split(",")) {
@@ -2246,8 +2258,14 @@ public final class SteaMuxCatalogAndStore {
                     File live = new File(modsDir, safeId);
                     if (isCompleteModDirectory(rb)) {
                         restoreRollbackDirectory(rb, live);
+                        if (rb.exists() || !isCompleteModDirectory(live)) {
+                            txResolved = false;
+                        }
                     } else if (isCompleteModDirectory(live) && rb.exists()) {
                         deleteRecursive(rb);
+                        if (rb.exists()) {
+                            txResolved = false;
+                        }
                     }
                 }
             }
@@ -2260,15 +2278,29 @@ public final class SteaMuxCatalogAndStore {
                     String[] liveInfo = readModBatchInfo(live);
                     if (txBatchId.equals(liveInfo[0]) || !isCompleteModDirectory(live)) {
                         deleteRecursive(live);
+                        if (live.exists()) {
+                            txResolved = false;
+                        }
                     }
                 }
             }
+            if (!txResolved) {
+                return ModSwapRecoveryStatus.WAITING_RECOVERY;
+            }
             deleteRecursive(pendingTxFile);
+            if (pendingTxFile.exists()) {
+                return ModSwapRecoveryStatus.WAITING_RECOVERY;
+            }
+        } else if (pendingTxFile.isFile()) {
+            deleteRecursive(pendingTxFile);
+            if (pendingTxFile.exists()) {
+                return ModSwapRecoveryStatus.WAITING_RECOVERY;
+            }
         }
 
         // 3. Resolve remaining .steamux-rb-<id>.rollback and legacy <id>.rollback backups with completeness & peer-coherence checks
         File[] secondPass = modsDir.listFiles();
-        if (secondPass == null) return;
+        if (secondPass == null) return ModSwapRecoveryStatus.READY;
         for (File f : secondPass) {
             if (!f.exists()) continue;
             String nm = f.getName();
@@ -2310,6 +2342,18 @@ public final class SteaMuxCatalogAndStore {
                 }
             }
         }
+
+        // Wait for recovery if any internal .steamux-rb-*.rollback folder remains unresolved
+        File[] finalPass = modsDir.listFiles();
+        if (finalPass != null) {
+            for (File rem : finalPass) {
+                String rn = rem.getName();
+                if (rn.startsWith(MOD_ROLLBACK_PREFIX) && rn.endsWith(MOD_ROLLBACK_SUFFIX)) {
+                    return ModSwapRecoveryStatus.WAITING_RECOVERY;
+                }
+            }
+        }
+        return ModSwapRecoveryStatus.READY;
         }
     }
 

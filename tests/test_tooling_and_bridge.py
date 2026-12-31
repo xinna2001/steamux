@@ -1628,6 +1628,59 @@ public class AndroidFullRegressionRunner {
                 }
             }
         }
+
+        // RC13: Crash after moving old mod to .rollback + unreadable pending tx marker ->
+        // retrying valid OR invalid (shell) import MUST fail closed WITHOUT deleting .rollback or old config.json,
+        // and once readable again, retry MUST restore old config.json and upgrade cleanly!
+        Context deferCtx = new Context(new File(base, "defer_recovery_env"));
+        SteaMuxCatalogAndStore deferStore = new SteaMuxCatalogAndStore(deferCtx);
+        deferStore.importModZipFile(app, concV1Zip, null, 0);
+        File deferMods = new File(deferStore.gameRoot(app), "mods");
+        File deferLive = new File(deferMods, "Conc.Mod");
+        File deferRb = new File(deferMods, ".steamux-rb-Conc.Mod.rollback");
+        java.nio.file.Files.write(new File(deferLive, "config.json").toPath(), "{\\"player\\":99}".getBytes(StandardCharsets.UTF_8));
+        if (!deferLive.renameTo(deferRb)) throw new AssertionError("Failed to stage rollback simulation");
+        File deferPending = new File(deferMods, ".steamux-pending-tx.txt");
+        java.nio.file.Files.write(deferPending.toPath(), "STATE=PENDING\\nBATCH=tx_defer\\nCREATED=\\nUPGRADED=Conc.Mod\\n".getBytes(StandardCharsets.UTF_8));
+        Map<String, byte[]> deferShellMap = new LinkedHashMap<>();
+        deferShellMap.put("Mod/manifest.json", "{\\"Name\\":\\"Conc\\",\\"Version\\":\\"9.9.9\\",\\"UniqueID\\":\\"Conc.Mod\\"}".getBytes(StandardCharsets.UTF_8));
+        deferShellMap.put("Mod/README.txt", "shell".getBytes(StandardCharsets.UTF_8));
+        File shellRetryZip = makeZip(new File(base, "defer_shell.zip"), deferShellMap);
+
+        if (deferPending.setReadable(false, false) && !deferPending.canRead()) {
+            try {
+                // 1) List preserves .rollback & marker
+                deferStore.listInstalledMods(app);
+                if (!deferRb.isDirectory() || !new File(deferRb, "config.json").isFile() || !deferPending.isFile()) {
+                    throw new AssertionError("RC13 Android list deleted .rollback while marker unreadable!");
+                }
+                // 2) Retrying valid upgrade fails closed with exact waiting-recovery message and preserves .rollback + config.json + marker
+                boolean validBlocked = false;
+                try { deferStore.importModZipFile(app, concV2Zip, null, 0); } catch (IOException expected) {
+                    validBlocked = SteaMuxCatalogAndStore.MOD_RECOVERY_PENDING_MESSAGE.equals(expected.getMessage());
+                }
+                if (!validBlocked || !deferRb.isDirectory() || !new File(deferRb, "config.json").isFile() || !deferPending.isFile()) {
+                    throw new AssertionError("RC13 Android valid retry overwrote/deleted .rollback while marker unreadable!");
+                }
+                // 3) Retrying shell pack ALSO fails closed BEFORE touching .rollback!
+                boolean shellBlocked = false;
+                try { deferStore.importModZipFile(app, shellRetryZip, null, 0); } catch (IOException expected) {
+                    shellBlocked = SteaMuxCatalogAndStore.MOD_RECOVERY_PENDING_MESSAGE.equals(expected.getMessage());
+                }
+                if (!shellBlocked || !deferRb.isDirectory() || !new File(deferRb, "config.json").isFile() || !deferPending.isFile()) {
+                    throw new AssertionError("RC13 Android shell retry deleted .rollback while marker unreadable!");
+                }
+            } finally {
+                deferPending.setReadable(true, true);
+            }
+            // 4) Once readable again, retry upgrades cleanly AND preserves player config.json!
+            deferStore.importModZipFile(app, concV2Zip, null, 0);
+            File restoredCfg = new File(deferLive, "config.json");
+            if (deferRb.exists() || deferPending.exists() || !restoredCfg.isFile()
+                    || !"{\\"player\\":99}".equals(new String(java.nio.file.Files.readAllBytes(restoredCfg.toPath()), StandardCharsets.UTF_8))) {
+                throw new AssertionError("RC13 Android post-unlock retry lost player config.json!");
+            }
+        }
         System.out.println("smapi_deps_flatten_and_rollback=PASS");
     }
 }
@@ -1804,6 +1857,8 @@ public class AndroidFullRegressionRunner {
                 extract_cs_member("public (int EnabledCount, int TotalCount, IReadOnlyList<SteaMuxUnifiedModItem> Items, HashSet<ulong> WorkshopIds) ReadMods(uint appId)"),
                 extract_cs_member("public HashSet<int> ReadInstalledNexusIds(uint appId)"),
                 extract_cs_member("public Dictionary<int, (bool Active, bool HasWarning)> ReadNexusModStates(uint appId)"),
+                extract_cs_member("public const string ModRecoveryPendingMessage"),
+                extract_cs_member("private enum ModSwapRecoveryStatus"),
                 extract_cs_member("public (bool Ok, string DisplayName) ImportModZip(uint appId, string archivePath)"),
                 extract_cs_member("public (bool Ok, string DisplayName) ImportModZip(uint appId, string archivePath, string? sourceOverride, int? nexusModId = null)"),
                 extract_cs_member("private const string PendingModTxFile"),
@@ -1813,7 +1868,7 @@ public class AndroidFullRegressionRunner {
                 extract_cs_member("private void SaveModsSettings(uint appId, MultiGameModsState state)"),
                 extract_cs_member("private static void WritePendingModTxAtomically("),
                 extract_cs_member("private static (string? BatchId, List<string> Created, List<string> Upgraded) TryReadExplicitPendingModTx(string pendingTxPath)"),
-                extract_cs_member("private void RecoverInterruptedModsSwap(uint appId, string modsFolder)"),
+                extract_cs_member("private ModSwapRecoveryStatus RecoverInterruptedModsSwap(uint appId, string modsFolder)"),
                 extract_cs_member("private static bool AllPeersCompleteWithBatch(string modsFolder, string batchId, IReadOnlyList<string> peers)"),
                 extract_cs_member("private static (string? BatchId, IReadOnlyList<string> Peers) ReadModBatchInfo(string modDir)"),
                 extract_cs_member("private static bool IsCompleteModDirectory(string modDir)"),
@@ -2618,6 +2673,46 @@ try
                     && File.ReadAllText(ccfg) == "{\\"player\\":42}";
             }
         }
+
+        // RC13: Exclusive FileShare.None lock on .steamux-pending-tx.txt while old mod sits in .steamux-rb-<id>.rollback ->
+        // retrying valid OR shell import MUST fail closed WITHOUT deleting .rollback or old config.json,
+        // and once unlocked, retry MUST restore old config.json and upgrade cleanly!
+        string deferEnv = Path.Combine(tmp.FullName, "z7_defer_lock");
+        var dmgr = new SteaMuxMultiGameManager(deferEnv) { CurrentAccountKey = acct };
+        dmgr.ImportModZip(413150u, concV1);
+        string dMods = dmgr.GetModsFolder(413150u);
+        string dLive = Path.Combine(dMods, "Conc.Mod");
+        string dRb = Path.Combine(dMods, ".steamux-rb-Conc.Mod.rollback");
+        File.WriteAllText(Path.Combine(dLive, "config.json"), "{\\"player\\":99}");
+        Directory.Move(dLive, dRb);
+        string dPending = Path.Combine(dMods, ".steamux-pending-tx.txt");
+        File.WriteAllText(dPending, "STATE=PENDING\\nBATCH=tx_defer\\nCREATED=\\nUPGRADED=Conc.Mod\\n");
+        string dShellZip = Path.Combine(deferEnv, "defer_shell.zip");
+        using (var z = ZipFile.Open(dShellZip, ZipArchiveMode.Create))
+        {
+            using (var w = new StreamWriter(z.CreateEntry("Mod/manifest.json").Open()))
+                w.Write("{\\"Name\\":\\"Conc\\",\\"Version\\":\\"9.9.9\\",\\"UniqueID\\":\\"Conc.Mod\\"}");
+            using (var w2 = new StreamWriter(z.CreateEntry("Mod/README.txt").Open()))
+                w2.Write("shell");
+        }
+        using (var exLock = new FileStream(dPending, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            _ = dmgr.ReadMods(413150u);
+            z7Ok &= Directory.Exists(dRb) && File.Exists(Path.Combine(dRb, "config.json")) && File.Exists(dPending);
+
+            bool validBlocked = false;
+            try { dmgr.ImportModZip(413150u, concV2); } catch (IOException ex) { validBlocked = ex.Message == SteaMuxMultiGameManager.ModRecoveryPendingMessage; }
+            z7Ok &= validBlocked && Directory.Exists(dRb) && File.Exists(Path.Combine(dRb, "config.json")) && File.Exists(dPending);
+
+            bool shellBlocked = false;
+            try { dmgr.ImportModZip(413150u, dShellZip); } catch (IOException ex) { shellBlocked = ex.Message == SteaMuxMultiGameManager.ModRecoveryPendingMessage; }
+            z7Ok &= shellBlocked && Directory.Exists(dRb) && File.Exists(Path.Combine(dRb, "config.json")) && File.Exists(dPending);
+        }
+        dmgr.ImportModZip(413150u, concV2);
+        z7Ok &= !Directory.Exists(dRb)
+            && !File.Exists(dPending)
+            && File.Exists(Path.Combine(dLive, "config.json"))
+            && File.ReadAllText(Path.Combine(dLive, "config.json")) == "{\\"player\\":99}";
 
         // RC9 Z8-B: SteaMuxNexusClient SSO rejects 'vortex' & survives > 900ms (1150ms) idle wait without ClientWebSocket Aborted!
         bool vortexRejected = false;

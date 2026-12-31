@@ -419,9 +419,17 @@ public final class MainActivity extends Activity {
                     toast(msg);
                 });
             } catch (Exception e) {
-                uiHandler.post(() -> toast("模组安装未完成：" + e.getMessage()));
+                uiHandler.post(() -> toast(formatModActionFailure("模组安装未完成：", e)));
             }
         });
+    }
+
+    private static String formatModActionFailure(String prefix, Exception e) {
+        String msg = e != null && e.getMessage() != null ? e.getMessage() : "未知错误";
+        if (SteaMuxCatalogAndStore.MOD_RECOVERY_PENDING_MESSAGE.equals(msg)) {
+            return msg;
+        }
+        return prefix + msg;
     }
 
     private String formatModInstalledToast(int appId, String displayName) {
@@ -1628,8 +1636,12 @@ public final class MainActivity extends Activity {
                 FrameLayout.LayoutParams delIconLp = new FrameLayout.LayoutParams(dp(17), dp(17), Gravity.CENTER);
                 delBtn.addView(new SteaMuxIcons(this, SteaMuxIcons.Kind.TRASH, C_MUTED, 1.75f), delIconLp);
                 delBtn.setOnClickListener(v -> {
-                    store.deleteMod(game.appId, m.id);
-                    rebuild();
+                    try {
+                        store.deleteMod(game.appId, m.id);
+                        rebuild();
+                    } catch (Exception e) {
+                        toast(formatModActionFailure("移除 Mod 失败：", e));
+                    }
                 });
                 row.addView(delBtn);
 
@@ -3208,19 +3220,25 @@ public final class MainActivity extends Activity {
         if (st.authorized && st.isPremium) {
             toast("正在下载并安装 " + item.name + "...");
             bgPool.execute(() -> {
+                File zip = null;
                 try {
-                    File zip = nexusClient.downloadViaNexusApiIfPossible(game.appId, item.modId, null);
-                    if (zip != null) {
+                    zip = nexusClient.downloadViaNexusApiIfPossible(game.appId, item.modId, null);
+                } catch (Exception ignored) {}
+                if (zip != null) {
+                    try {
                         final String installedName = store.importModZipFile(game.appId, zip, "Nexus Mods", item.modId);
-                        zip.delete();
                         final String msg = formatModInstalledToast(game.appId, installedName);
                         uiHandler.post(() -> {
                             rebuild();
                             toast(msg);
                         });
-                        return;
+                    } catch (Exception e) {
+                        uiHandler.post(() -> toast(formatModActionFailure("模组安装未完成：", e)));
+                    } finally {
+                        zip.delete();
                     }
-                } catch (Exception ignored) {}
+                    return;
+                }
                 uiHandler.post(() -> showInAppNexusInstallSheet(game, item));
             });
             return;
@@ -3295,7 +3313,7 @@ public final class MainActivity extends Activity {
                             });
                         } catch (Exception e) {
                             uiHandler.post(() -> {
-                                tipTv.setText("下载失败：" + e.getMessage());
+                                tipTv.setText(formatModActionFailure("下载失败：", e));
                                 tipTv.setTextColor(C_AMBER);
                             });
                         }
@@ -3332,7 +3350,7 @@ public final class MainActivity extends Activity {
                     });
                 } catch (Exception e) {
                     uiHandler.post(() -> {
-                        tipTv.setText("安装回滚保护已生效：" + e.getMessage());
+                        tipTv.setText(formatModActionFailure("安装回滚保护已生效：", e));
                         tipTv.setTextColor(C_AMBER);
                     });
                 }
@@ -3551,7 +3569,7 @@ public final class MainActivity extends Activity {
                         toast(msg);
                     });
                 } catch (Exception e) {
-                    uiHandler.post(() -> toast("导入 Mod 失败：" + e.getMessage()));
+                    uiHandler.post(() -> toast(formatModActionFailure("导入 Mod 失败：", e)));
                 }
             });
         } else if (requestCode == REQ_PICK_SAVE_ZIP) {

@@ -1574,11 +1574,23 @@ public sealed class SteaMuxMultiGameManager
         }
     }
 
+    public const string ModRecoveryPendingMessage = "正在恢复上次安装，请稍后重试";
+
+    private enum ModSwapRecoveryStatus
+    {
+        Ready,
+        WaitingRecovery,
+    }
+
     public void DeleteSingleMod(uint appId, string modId)
     {
         lock (_modsTxGate)
         {
-            string target = System.IO.Path.Combine(GetModsFolder(appId), modId);
+            string modsFolder = GetModsFolder(appId);
+            if (_activeModImportDepth == 0 && RecoverInterruptedModsSwap(appId, modsFolder) == ModSwapRecoveryStatus.WaitingRecovery)
+                throw new System.IO.IOException(ModRecoveryPendingMessage);
+
+            string target = System.IO.Path.Combine(modsFolder, modId);
             if (System.IO.Directory.Exists(target))
                 System.IO.Directory.Delete(target, recursive: true);
 
@@ -1598,8 +1610,8 @@ public sealed class SteaMuxMultiGameManager
         {
         EnsureIsolatedFolders(appId);
         string modsFolder = GetModsFolder(appId);
-        if (_activeModImportDepth == 0)
-            RecoverInterruptedModsSwap(appId, modsFolder);
+        if (_activeModImportDepth == 0 && RecoverInterruptedModsSwap(appId, modsFolder) == ModSwapRecoveryStatus.WaitingRecovery)
+            throw new System.IO.IOException(ModRecoveryPendingMessage);
 
         _activeModImportDepth++;
         try
@@ -1731,7 +1743,7 @@ public sealed class SteaMuxMultiGameManager
                 if (System.IO.Directory.Exists(staging))
                     System.IO.Directory.Delete(staging, recursive: true);
                 if (System.IO.Directory.Exists(rollback))
-                    System.IO.Directory.Delete(rollback, recursive: true);
+                    throw new System.IO.IOException(ModRecoveryPendingMessage);
                 System.IO.Directory.CreateDirectory(staging);
 
                 string rootFull = System.IO.Path.GetFullPath(staging) + System.IO.Path.DirectorySeparatorChar;
@@ -1996,6 +2008,9 @@ public sealed class SteaMuxMultiGameManager
 
             lock (_modsTxGate)
             {
+                string modsFolder = GetModsFolder(appId);
+                if (_activeModImportDepth == 0 && RecoverInterruptedModsSwap(appId, modsFolder) == ModSwapRecoveryStatus.WaitingRecovery)
+                    throw new System.IO.IOException(ModRecoveryPendingMessage);
                 var state = LoadModsSettings(appId);
                 foreach (var st in downloadedStages)
                 {
@@ -2559,13 +2574,34 @@ public sealed class SteaMuxMultiGameManager
         }
     }
 
-    private void RecoverInterruptedModsSwap(uint appId, string modsFolder)
+    private ModSwapRecoveryStatus RecoverInterruptedModsSwap(uint appId, string modsFolder)
     {
         lock (_modsTxGate)
         {
         _ = appId;
-        if (_activeModImportDepth > 0) return;
-        if (!System.IO.Directory.Exists(modsFolder)) return;
+        if (_activeModImportDepth > 0) return ModSwapRecoveryStatus.Ready;
+        if (!System.IO.Directory.Exists(modsFolder)) return ModSwapRecoveryStatus.Ready;
+
+        // Probe pending transaction marker readability FIRST before cleaning or mutating anything!
+        string pendingTxPath = System.IO.Path.Combine(modsFolder, PendingModTxFile);
+        if (System.IO.File.Exists(pendingTxPath))
+        {
+            try
+            {
+                using var probeStream = new System.IO.FileStream(
+                    pendingTxPath,
+                    System.IO.FileMode.Open,
+                    System.IO.FileAccess.Read,
+                    System.IO.FileShare.ReadWrite);
+                _ = probeStream.ReadByte();
+            }
+            catch
+            {
+                // Transaction marker file exists on disk but is temporarily unreadable/locked:
+                // leave marker and rollback folders untouched and signal WaitingRecovery!
+                return ModSwapRecoveryStatus.WaitingRecovery;
+            }
+        }
 
         // 1. Clean abandoned staging directories & partial temp files
         foreach (string dir in System.IO.Directory.EnumerateDirectories(modsFolder).ToList())
@@ -2584,23 +2620,10 @@ public sealed class SteaMuxMultiGameManager
 
         // 2. Roll back ONLY an explicit, verified in-flight pending transaction (.steamux-pending-tx.txt).
         // Never infer "uncommitted" from missing/evicted/unreadable settings or ledgers!
-        string pendingTxPath = System.IO.Path.Combine(modsFolder, PendingModTxFile);
-        if (System.IO.File.Exists(pendingTxPath))
-        {
-            try
-            {
-                using var probeStream = System.IO.File.OpenRead(pendingTxPath);
-            }
-            catch
-            {
-                // Transaction marker file exists on disk but is temporarily unreadable (e.g. transient permission/lock):
-                // leave both marker and rollback folders untouched until readable again!
-                return;
-            }
-        }
         var (pendingBatchId, pendingCreated, pendingUpgraded) = TryReadExplicitPendingModTx(pendingTxPath);
         if (pendingBatchId != null)
         {
+            bool txResolved = true;
             foreach (string upgId in pendingUpgraded)
             {
                 string safeId = System.IO.Path.GetFileName(upgId);
@@ -2610,10 +2633,14 @@ public sealed class SteaMuxMultiGameManager
                 if (IsCompleteModDirectory(rbDir))
                 {
                     RestoreRollbackFolder(rbDir, liveDir);
+                    if (System.IO.Directory.Exists(rbDir) || !IsCompleteModDirectory(liveDir))
+                        txResolved = false;
                 }
                 else if (IsCompleteModDirectory(liveDir) && System.IO.Directory.Exists(rbDir))
                 {
                     try { System.IO.Directory.Delete(rbDir, recursive: true); } catch { }
+                    if (System.IO.Directory.Exists(rbDir))
+                        txResolved = false;
                 }
             }
 
@@ -2627,10 +2654,24 @@ public sealed class SteaMuxMultiGameManager
                 if (string.Equals(liveBid, pendingBatchId, StringComparison.Ordinal) || !IsCompleteModDirectory(liveDir))
                 {
                     try { System.IO.Directory.Delete(liveDir, recursive: true); } catch { }
+                    if (System.IO.Directory.Exists(liveDir))
+                        txResolved = false;
                 }
             }
 
+            if (!txResolved)
+                return ModSwapRecoveryStatus.WaitingRecovery;
+
             try { if (System.IO.File.Exists(pendingTxPath)) System.IO.File.Delete(pendingTxPath); } catch { }
+            if (System.IO.File.Exists(pendingTxPath))
+                return ModSwapRecoveryStatus.WaitingRecovery;
+        }
+        else if (System.IO.File.Exists(pendingTxPath))
+        {
+            // Readable non-pending residue at pendingTxPath: remove if possible; if locked/undeletable, wait for recovery
+            try { System.IO.File.Delete(pendingTxPath); } catch { }
+            if (System.IO.File.Exists(pendingTxPath))
+                return ModSwapRecoveryStatus.WaitingRecovery;
         }
 
         // 3. Resolve any remaining .steamux-rb-<id>.rollback and legacy <id>.rollback backups with completeness & peer-coherence checks
@@ -2689,6 +2730,18 @@ public sealed class SteaMuxMultiGameManager
                 }
             }
         }
+
+        // Wait for recovery if any internal .steamux-rb-*.rollback folder remains unresolved
+        foreach (string rem in System.IO.Directory.EnumerateDirectories(modsFolder))
+        {
+            string remName = System.IO.Path.GetFileName(rem);
+            if (remName.StartsWith(ModRollbackPrefix, StringComparison.OrdinalIgnoreCase) &&
+                remName.EndsWith(ModRollbackSuffix, StringComparison.OrdinalIgnoreCase))
+            {
+                return ModSwapRecoveryStatus.WaitingRecovery;
+            }
+        }
+        return ModSwapRecoveryStatus.Ready;
         }
     }
 

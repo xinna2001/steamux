@@ -292,7 +292,22 @@ public final class SteaMuxAndroidSteamAuth {
         Object respObj = root.get("response");
         if (!(respObj instanceof java.util.Map)) return false;
         Object serverList = ((java.util.Map<?, ?>) respObj).get("serverlist");
-        return (serverList instanceof java.util.List) && !((java.util.List<?>) serverList).isEmpty();
+        if (!(serverList instanceof java.util.List) || ((java.util.List<?>) serverList).isEmpty()) {
+            return false;
+        }
+        for (Object item : (java.util.List<?>) serverList) {
+            if (item instanceof String && !((String) item).trim().isEmpty()) {
+                return true;
+            }
+            if (item instanceof java.util.Map) {
+                java.util.Map<?, ?> entry = (java.util.Map<?, ?>) item;
+                Object ep = entry.get("endpoint");
+                if (ep instanceof String && !((String) ep).trim().isEmpty()) return true;
+                Object host = entry.get("host");
+                if (host instanceof String && !((String) host).trim().isEmpty()) return true;
+            }
+        }
+        return false;
     }
 
     private static boolean isValidSteamRsaKeyPayload(String raw) {
@@ -420,8 +435,18 @@ public final class SteaMuxAndroidSteamAuth {
                     }
                     sb.append((char) Integer.parseInt(s.substring(p[0], p[0] + 4), 16));
                     p[0] += 4;
-                } else if (esc == '"' || esc == '\\' || esc == '/' || esc == 'b' || esc == 'f' || esc == 'n' || esc == 'r' || esc == 't') {
+                } else if (esc == '"' || esc == '\\' || esc == '/') {
                     sb.append(esc);
+                } else if (esc == 'b') {
+                    sb.append('\b');
+                } else if (esc == 'f') {
+                    sb.append('\f');
+                } else if (esc == 'n') {
+                    sb.append('\n');
+                } else if (esc == 'r') {
+                    sb.append('\r');
+                } else if (esc == 't') {
+                    sb.append('\t');
                 } else {
                     return null;
                 }
