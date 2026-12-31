@@ -615,22 +615,26 @@ public sealed class SteaMuxMultiGameManager
 
     public string DescribeExportableGameOrMods(uint appId)
     {
-        string depotFolder = GetDepotFolder(appId);
-        string modsFolder = GetModsFolder(appId);
-        RecoverInterruptedModsSwap(appId, modsFolder);
+        lock (_modsTxGate)
+        {
+            string depotFolder = GetDepotFolder(appId);
+            string modsFolder = GetModsFolder(appId);
+            if (_activeModImportDepth == 0)
+                RecoverInterruptedModsSwap(appId, modsFolder);
 
-        bool hasDepot = System.IO.Directory.Exists(depotFolder) &&
-                        System.IO.Directory.EnumerateFiles(depotFolder, "*", System.IO.SearchOption.AllDirectories)
-                            .Any(f => !f.EndsWith(DepotDownload.PartialSuffix, StringComparison.OrdinalIgnoreCase));
-        int modCount = System.IO.Directory.Exists(modsFolder)
-            ? System.IO.Directory.EnumerateDirectories(modsFolder)
-                .Count(d => System.IO.Path.GetFileName(d) is { Length: > 0 } nm && !nm.StartsWith('.'))
-            : 0;
+            bool hasDepot = System.IO.Directory.Exists(depotFolder) &&
+                            System.IO.Directory.EnumerateFiles(depotFolder, "*", System.IO.SearchOption.AllDirectories)
+                                .Any(f => !f.EndsWith(DepotDownload.PartialSuffix, StringComparison.OrdinalIgnoreCase));
+            int modCount = System.IO.Directory.Exists(modsFolder)
+                ? System.IO.Directory.EnumerateDirectories(modsFolder)
+                    .Count(d => System.IO.Path.GetFileName(d) is { Length: > 0 } nm && !nm.StartsWith('.'))
+                : 0;
 
-        if (hasDepot && modCount > 0) return $"含游戏与 {modCount} 个 Mod";
-        if (hasDepot) return "含游戏目录";
-        if (modCount > 0) return $"已整理 {modCount} 个 Mod";
-        return "暂无可导出目录";
+            if (hasDepot && modCount > 0) return $"含游戏与 {modCount} 个 Mod";
+            if (hasDepot) return "含游戏目录";
+            if (modCount > 0) return $"已整理 {modCount} 个 Mod";
+            return "暂无可导出目录";
+        }
     }
 
     /// <summary>
@@ -638,9 +642,12 @@ public sealed class SteaMuxMultiGameManager
     /// </summary>
     public string ExportMergedDepotArchive(SteaMuxGameEntry entry, CancellationToken ct)
     {
+        lock (_modsTxGate)
+        {
         string depotFolder = GetDepotFolder(entry.AppId);
         string modsFolder = GetModsFolder(entry.AppId);
-        RecoverInterruptedModsSwap(entry.AppId, modsFolder);
+        if (_activeModImportDepth == 0)
+            RecoverInterruptedModsSwap(entry.AppId, modsFolder);
 
         var depotFiles = System.IO.Directory.Exists(depotFolder)
             ? System.IO.Directory.EnumerateFiles(depotFolder, "*", System.IO.SearchOption.AllDirectories)
@@ -717,6 +724,7 @@ public sealed class SteaMuxMultiGameManager
         {
             try { if (System.IO.File.Exists(partialZip)) System.IO.File.Delete(partialZip); } catch { }
             throw;
+        }
         }
     }
 
@@ -1386,13 +1394,22 @@ public sealed class SteaMuxMultiGameManager
     private readonly object _modsTxGate = new();
     private int _activeModImportDepth;
 
-    public bool IsModsMasterEnabled(uint appId) => LoadModsSettings(appId).MasterEnabled;
+    public bool IsModsMasterEnabled(uint appId)
+    {
+        lock (_modsTxGate)
+        {
+            return LoadModsSettings(appId).MasterEnabled;
+        }
+    }
 
     public void SetModsMasterEnabled(uint appId, bool enabled)
     {
-        var state = LoadModsSettings(appId);
-        state.MasterEnabled = enabled;
-        SaveModsSettings(appId, state);
+        lock (_modsTxGate)
+        {
+            var state = LoadModsSettings(appId);
+            state.MasterEnabled = enabled;
+            SaveModsSettings(appId, state);
+        }
     }
 
     public (int EnabledCount, int TotalCount, IReadOnlyList<SteaMuxUnifiedModItem> Items, HashSet<ulong> WorkshopIds) ReadMods(uint appId)
@@ -1506,8 +1523,13 @@ public sealed class SteaMuxMultiGameManager
         }
     }
 
-    public bool IsSingleModUserSelected(uint appId, string modId) =>
-        !LoadModsSettings(appId).DisabledIds.Contains(modId);
+    public bool IsSingleModUserSelected(uint appId, string modId)
+    {
+        lock (_modsTxGate)
+        {
+            return !LoadModsSettings(appId).DisabledIds.Contains(modId);
+        }
+    }
 
     /// <summary>
     /// Returns Nexus Mod IDs that are currently installed, enabled (including Master switch), and dependency-ready.
@@ -1543,22 +1565,28 @@ public sealed class SteaMuxMultiGameManager
 
     public void ToggleSingleMod(uint appId, string modId)
     {
-        var state = LoadModsSettings(appId);
-        if (!state.DisabledIds.Remove(modId))
-            state.DisabledIds.Add(modId);
-        SaveModsSettings(appId, state);
+        lock (_modsTxGate)
+        {
+            var state = LoadModsSettings(appId);
+            if (!state.DisabledIds.Remove(modId))
+                state.DisabledIds.Add(modId);
+            SaveModsSettings(appId, state);
+        }
     }
 
     public void DeleteSingleMod(uint appId, string modId)
     {
-        string target = System.IO.Path.Combine(GetModsFolder(appId), modId);
-        if (System.IO.Directory.Exists(target))
-            System.IO.Directory.Delete(target, recursive: true);
+        lock (_modsTxGate)
+        {
+            string target = System.IO.Path.Combine(GetModsFolder(appId), modId);
+            if (System.IO.Directory.Exists(target))
+                System.IO.Directory.Delete(target, recursive: true);
 
-        var state = LoadModsSettings(appId);
-        state.DisabledIds.Remove(modId);
-        state.WorkshopRecords.Remove(modId);
-        SaveModsSettings(appId, state);
+            var state = LoadModsSettings(appId);
+            state.DisabledIds.Remove(modId);
+            state.WorkshopRecords.Remove(modId);
+            SaveModsSettings(appId, state);
+        }
     }
 
     public (bool Ok, string DisplayName) ImportModZip(uint appId, string archivePath) =>
@@ -1573,6 +1601,9 @@ public sealed class SteaMuxMultiGameManager
         if (_activeModImportDepth == 0)
             RecoverInterruptedModsSwap(appId, modsFolder);
 
+        _activeModImportDepth++;
+        try
+        {
         using var zip = ZipFile.OpenRead(archivePath);
         var entries = zip.Entries
             .Where(e => !string.IsNullOrEmpty(e.Name))
@@ -1825,7 +1856,6 @@ public sealed class SteaMuxMultiGameManager
         var movedToLive = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         string pendingTxPath = System.IO.Path.Combine(modsFolder, PendingModTxFile);
 
-        _activeModImportDepth++;
         try
         {
             WritePendingModTxAtomically(
@@ -1841,8 +1871,8 @@ public sealed class SteaMuxMultiGameManager
                     System.IO.Directory.Move(item.DestDir, item.RollbackDir);
                     movedToRollback.Add(item.ModId);
                 }
-                System.IO.Directory.Move(item.StagingDir, item.DestDir);
                 movedToLive.Add(item.ModId);
+                System.IO.Directory.Move(item.StagingDir, item.DestDir);
 
                 // Preserve user's explicit per-mod DisabledIds choice on upgrade; only clear stale DisabledIds on fresh install!
                 // Never override an explicit user MasterEnabled == false choice!
@@ -1879,10 +1909,6 @@ public sealed class SteaMuxMultiGameManager
             RestoreRawFileIfChanged(settingsPath, prevSettingsBytes);
             throw;
         }
-        finally
-        {
-            _activeModImportDepth--;
-        }
 
         foreach (var item in stagedBatch)
         {
@@ -1898,6 +1924,11 @@ public sealed class SteaMuxMultiGameManager
             ? stagedBatch[0].ModName
             : $"{stagedBatch[0].ModName} 等 {stagedBatch.Count} 项";
         return (true, summaryName);
+        }
+        finally
+        {
+            _activeModImportDepth--;
+        }
         }
     }
 
@@ -1929,7 +1960,7 @@ public sealed class SteaMuxMultiGameManager
         var installedTitles = new List<string>();
         try
         {
-            var state = LoadModsSettings(appId);
+            var downloadedStages = new List<(string ModId, string ItemStage, string FinalDir, string Title, ulong ItemId, ulong ManifestId, uint TimeUpdated)>();
             for (int i = 0; i < plan.Downloads.Count; i++)
             {
                 var dl = plan.Downloads[i];
@@ -1960,16 +1991,23 @@ public sealed class SteaMuxMultiGameManager
                     ["workshopId"] = dl.Item.Id.ToString(CultureInfo.InvariantCulture),
                 };
                 System.IO.File.WriteAllText(System.IO.Path.Combine(itemStage, ".steamux-mod.json"), metaObj.ToJsonString() + "\n");
-
-                if (System.IO.Directory.Exists(finalDir)) System.IO.Directory.Delete(finalDir, recursive: true);
-                System.IO.Directory.Move(itemStage, finalDir);
-
-                state.MasterEnabled = true;
-                state.DisabledIds.Remove(modId);
-                state.WorkshopRecords[modId] = new MultiGameWorkshopRecord(dl.Item.Id, dl.Manifest, dl.Item.TimeUpdated);
-                installedTitles.Add(dl.Item.Title);
+                downloadedStages.Add((modId, itemStage, finalDir, dl.Item.Title, dl.Item.Id, dl.Manifest, dl.Item.TimeUpdated));
             }
-            SaveModsSettings(appId, state);
+
+            lock (_modsTxGate)
+            {
+                var state = LoadModsSettings(appId);
+                foreach (var st in downloadedStages)
+                {
+                    if (System.IO.Directory.Exists(st.FinalDir)) System.IO.Directory.Delete(st.FinalDir, recursive: true);
+                    System.IO.Directory.Move(st.ItemStage, st.FinalDir);
+                    state.MasterEnabled = true;
+                    state.DisabledIds.Remove(st.ModId);
+                    state.WorkshopRecords[st.ModId] = new MultiGameWorkshopRecord(st.ItemId, st.ManifestId, st.TimeUpdated);
+                    installedTitles.Add(st.Title);
+                }
+                SaveModsSettings(appId, state);
+            }
             return installedTitles;
         }
         finally
@@ -2523,6 +2561,8 @@ public sealed class SteaMuxMultiGameManager
 
     private void RecoverInterruptedModsSwap(uint appId, string modsFolder)
     {
+        lock (_modsTxGate)
+        {
         _ = appId;
         if (_activeModImportDepth > 0) return;
         if (!System.IO.Directory.Exists(modsFolder)) return;
@@ -2545,6 +2585,19 @@ public sealed class SteaMuxMultiGameManager
         // 2. Roll back ONLY an explicit, verified in-flight pending transaction (.steamux-pending-tx.txt).
         // Never infer "uncommitted" from missing/evicted/unreadable settings or ledgers!
         string pendingTxPath = System.IO.Path.Combine(modsFolder, PendingModTxFile);
+        if (System.IO.File.Exists(pendingTxPath))
+        {
+            try
+            {
+                using var probeStream = System.IO.File.OpenRead(pendingTxPath);
+            }
+            catch
+            {
+                // Transaction marker file exists on disk but is temporarily unreadable (e.g. transient permission/lock):
+                // leave both marker and rollback folders untouched until readable again!
+                return;
+            }
+        }
         var (pendingBatchId, pendingCreated, pendingUpgraded) = TryReadExplicitPendingModTx(pendingTxPath);
         if (pendingBatchId != null)
         {
@@ -2635,6 +2688,7 @@ public sealed class SteaMuxMultiGameManager
                     try { System.IO.Directory.Delete(dir, recursive: true); } catch { }
                 }
             }
+        }
         }
     }
 

@@ -284,13 +284,178 @@ public final class SteaMuxAndroidSteamAuth {
     private static boolean isValidSteamDirectoryPayload(String raw) {
         if (raw == null) return false;
         String s = raw.trim();
-        return s.startsWith("{") && s.contains("\"response\"") && s.contains("\"serverlist\"");
+        int[] p = new int[]{0};
+        java.util.Map<String, Object> root = parseStrictJsonObject(s, p);
+        if (root == null) return false;
+        skipJsonWs(s, p);
+        if (p[0] != s.length()) return false;
+        Object respObj = root.get("response");
+        if (!(respObj instanceof java.util.Map)) return false;
+        Object serverList = ((java.util.Map<?, ?>) respObj).get("serverlist");
+        return (serverList instanceof java.util.List) && !((java.util.List<?>) serverList).isEmpty();
     }
 
     private static boolean isValidSteamRsaKeyPayload(String raw) {
         if (raw == null) return false;
         String s = raw.trim();
-        return s.startsWith("{") && s.contains("\"response\"") && s.contains("\"publickey_mod\"");
+        int[] p = new int[]{0};
+        java.util.Map<String, Object> root = parseStrictJsonObject(s, p);
+        if (root == null) return false;
+        skipJsonWs(s, p);
+        if (p[0] != s.length()) return false;
+        Object respObj = root.get("response");
+        if (!(respObj instanceof java.util.Map)) return false;
+        java.util.Map<?, ?> resp = (java.util.Map<?, ?>) respObj;
+        Object mod = resp.get("publickey_mod");
+        Object exp = resp.get("publickey_exp");
+        Object ts = resp.get("timestamp");
+        return (mod instanceof String) && !((String) mod).trim().isEmpty()
+                && (exp instanceof String) && !((String) exp).trim().isEmpty()
+                && (ts instanceof String) && !((String) ts).trim().isEmpty();
+    }
+
+    private static void skipJsonWs(String s, int[] p) {
+        int n = s.length();
+        while (p[0] < n) {
+            char c = s.charAt(p[0]);
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') p[0]++;
+            else break;
+        }
+    }
+
+    private static Object parseStrictJsonValue(String s, int[] p, int depth) {
+        if (depth > 24) return null;
+        skipJsonWs(s, p);
+        if (p[0] >= s.length()) return null;
+        char c = s.charAt(p[0]);
+        if (c == '{') return parseStrictJsonObject(s, p, depth + 1);
+        if (c == '[') return parseStrictJsonArray(s, p, depth + 1);
+        if (c == '"') return parseStrictJsonString(s, p);
+        if (c == 't' && s.startsWith("true", p[0])) { p[0] += 4; return Boolean.TRUE; }
+        if (c == 'f' && s.startsWith("false", p[0])) { p[0] += 5; return Boolean.FALSE; }
+        if (c == 'n' && s.startsWith("null", p[0])) { p[0] += 4; return Void.TYPE; }
+        if (c == '-' || (c >= '0' && c <= '9')) return parseStrictJsonNumber(s, p);
+        return null;
+    }
+
+    private static java.util.Map<String, Object> parseStrictJsonObject(String s, int[] p) {
+        return parseStrictJsonObject(s, p, 0);
+    }
+
+    private static java.util.Map<String, Object> parseStrictJsonObject(String s, int[] p, int depth) {
+        skipJsonWs(s, p);
+        if (p[0] >= s.length() || s.charAt(p[0]) != '{') return null;
+        p[0]++;
+        java.util.Map<String, Object> map = new java.util.HashMap<>();
+        skipJsonWs(s, p);
+        if (p[0] < s.length() && s.charAt(p[0]) == '}') {
+            p[0]++;
+            return map;
+        }
+        while (p[0] < s.length()) {
+            skipJsonWs(s, p);
+            String key = parseStrictJsonString(s, p);
+            if (key == null) return null;
+            skipJsonWs(s, p);
+            if (p[0] >= s.length() || s.charAt(p[0]) != ':') return null;
+            p[0]++;
+            Object val = parseStrictJsonValue(s, p, depth);
+            if (val == null) return null;
+            if (val != Void.TYPE) map.put(key, val);
+            skipJsonWs(s, p);
+            if (p[0] >= s.length()) return null;
+            char sep = s.charAt(p[0]);
+            if (sep == '}') {
+                p[0]++;
+                return map;
+            }
+            if (sep != ',') return null;
+            p[0]++;
+        }
+        return null;
+    }
+
+    private static java.util.List<Object> parseStrictJsonArray(String s, int[] p, int depth) {
+        if (p[0] >= s.length() || s.charAt(p[0]) != '[') return null;
+        p[0]++;
+        java.util.List<Object> list = new java.util.ArrayList<>();
+        skipJsonWs(s, p);
+        if (p[0] < s.length() && s.charAt(p[0]) == ']') {
+            p[0]++;
+            return list;
+        }
+        while (p[0] < s.length()) {
+            Object val = parseStrictJsonValue(s, p, depth);
+            if (val == null) return null;
+            list.add(val);
+            skipJsonWs(s, p);
+            if (p[0] >= s.length()) return null;
+            char sep = s.charAt(p[0]);
+            if (sep == ']') {
+                p[0]++;
+                return list;
+            }
+            if (sep != ',') return null;
+            p[0]++;
+        }
+        return null;
+    }
+
+    private static String parseStrictJsonString(String s, int[] p) {
+        if (p[0] >= s.length() || s.charAt(p[0]) != '"') return null;
+        p[0]++;
+        StringBuilder sb = new StringBuilder();
+        while (p[0] < s.length()) {
+            char c = s.charAt(p[0]++);
+            if (c == '"') return sb.toString();
+            if (c < 0x20) return null;
+            if (c == '\\') {
+                if (p[0] >= s.length()) return null;
+                char esc = s.charAt(p[0]++);
+                if (esc == 'u') {
+                    if (p[0] + 4 > s.length()) return null;
+                    for (int k = 0; k < 4; k++) {
+                        char h = s.charAt(p[0] + k);
+                        if (!((h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F'))) return null;
+                    }
+                    sb.append((char) Integer.parseInt(s.substring(p[0], p[0] + 4), 16));
+                    p[0] += 4;
+                } else if (esc == '"' || esc == '\\' || esc == '/' || esc == 'b' || esc == 'f' || esc == 'n' || esc == 'r' || esc == 't') {
+                    sb.append(esc);
+                } else {
+                    return null;
+                }
+            } else {
+                sb.append(c);
+            }
+        }
+        return null;
+    }
+
+    private static Number parseStrictJsonNumber(String s, int[] p) {
+        int start = p[0];
+        if (s.charAt(p[0]) == '-') p[0]++;
+        if (p[0] >= s.length()) return null;
+        char d = s.charAt(p[0]);
+        if (d == '0') {
+            p[0]++;
+        } else if (d >= '1' && d <= '9') {
+            while (p[0] < s.length() && s.charAt(p[0]) >= '0' && s.charAt(p[0]) <= '9') p[0]++;
+        } else {
+            return null;
+        }
+        if (p[0] < s.length() && s.charAt(p[0]) == '.') {
+            p[0]++;
+            if (p[0] >= s.length() || s.charAt(p[0]) < '0' || s.charAt(p[0]) > '9') return null;
+            while (p[0] < s.length() && s.charAt(p[0]) >= '0' && s.charAt(p[0]) <= '9') p[0]++;
+        }
+        if (p[0] < s.length() && (s.charAt(p[0]) == 'e' || s.charAt(p[0]) == 'E')) {
+            p[0]++;
+            if (p[0] < s.length() && (s.charAt(p[0]) == '+' || s.charAt(p[0]) == '-')) p[0]++;
+            if (p[0] >= s.length() || s.charAt(p[0]) < '0' || s.charAt(p[0]) > '9') return null;
+            while (p[0] < s.length() && s.charAt(p[0]) >= '0' && s.charAt(p[0]) <= '9') p[0]++;
+        }
+        return p[0] > start ? 1 : null;
     }
 
     private static boolean isTrustedNetworkKey(String key) {

@@ -1513,13 +1513,17 @@ public final class SteaMuxCatalogAndStore {
     // Per-Game Isolated Mod Parsers (SMAPI manifest.json / CSFF BepInEx / DST modinfo.lua)
     // =========================================================================
     public boolean isModsMasterEnabled(int appId) {
-        return prefs == null || prefs.getBoolean("mods_master_" + appId, true);
+        synchronized (modsTxLock) {
+            return prefs == null || prefs.getBoolean("mods_master_" + appId, true);
+        }
     }
 
     public void setModsMasterEnabled(int appId, boolean enabled) {
-        prefs.edit().putBoolean("mods_master_" + appId, enabled).apply();
-        if (appId == APP_DST) {
-            stageDstModOverridesLua();
+        synchronized (modsTxLock) {
+            prefs.edit().putBoolean("mods_master_" + appId, enabled).apply();
+            if (appId == APP_DST) {
+                stageDstModOverridesLua();
+            }
         }
     }
 
@@ -1729,21 +1733,25 @@ public final class SteaMuxCatalogAndStore {
     }
 
     public void setSingleModEnabled(int appId, String modId, boolean enabled) {
-        prefs.edit().putBoolean("mod_on_" + appId + "_" + modId, enabled).apply();
-        if (appId == APP_CARD_SURVIVAL) {
-            syncCsffBepInExPlugins();
-        } else if (appId == APP_DST) {
-            stageDstModOverridesLua();
+        synchronized (modsTxLock) {
+            prefs.edit().putBoolean("mod_on_" + appId + "_" + modId, enabled).apply();
+            if (appId == APP_CARD_SURVIVAL) {
+                syncCsffBepInExPlugins();
+            } else if (appId == APP_DST) {
+                stageDstModOverridesLua();
+            }
         }
     }
 
     public void deleteMod(int appId, String modId) {
-        File dir = new File(new File(gameRoot(appId), "mods"), new File(modId).getName());
-        deleteRecursive(dir);
-        if (appId == APP_CARD_SURVIVAL) {
-            syncCsffBepInExPlugins();
-        } else if (appId == APP_DST) {
-            stageDstModOverridesLua();
+        synchronized (modsTxLock) {
+            File dir = new File(new File(gameRoot(appId), "mods"), new File(modId).getName());
+            deleteRecursive(dir);
+            if (appId == APP_CARD_SURVIVAL) {
+                syncCsffBepInExPlugins();
+            } else if (appId == APP_DST) {
+                stageDstModOverridesLua();
+            }
         }
     }
 
@@ -1774,6 +1782,8 @@ public final class SteaMuxCatalogAndStore {
             recoverInterruptedModSwaps(modsRoot);
         }
 
+        activeModImportDepth++;
+        try {
         File rawUnpackDir = new File(modsRoot, MOD_STAGING_PREFIX + "unpack_" + System.nanoTime() + MOD_STAGING_SUFFIX);
         deleteRecursive(rawUnpackDir);
         rawUnpackDir.mkdirs();
@@ -2039,7 +2049,6 @@ public final class SteaMuxCatalogAndStore {
 
         // Atomic batch commit: record explicit in-flight pending tx, swap all units, then clear pending tx BEFORE deleting .rollback!
         File pendingTxFile = new File(modsRoot, ".steamux-pending-tx.txt");
-        activeModImportDepth++;
         try {
             StringBuilder createdCsv = new StringBuilder();
             StringBuilder upgradedCsv = new StringBuilder();
@@ -2060,8 +2069,8 @@ public final class SteaMuxCatalogAndStore {
                     moveDirectoryWithStagingFallback(modsRoot, u.targetDir, u.rollbackDir);
                     u.movedLiveToRollback = true;
                 }
-                moveDirectoryWithStagingFallback(modsRoot, u.stagingDir, u.targetDir);
                 u.movedStagingToLive = true;
+                moveDirectoryWithStagingFallback(modsRoot, u.stagingDir, u.targetDir);
                 if (!isCompleteModDirectory(u.targetDir)) {
                     throw new java.io.IOException("模组目录落盘校验未通过");
                 }
@@ -2113,8 +2122,6 @@ public final class SteaMuxCatalogAndStore {
                 try { stageDstModOverridesLua(); } catch (Exception ignored) {}
             }
             throw swapErr;
-        } finally {
-            activeModImportDepth--;
         }
 
         for (StagedModUnit u : stagedUnits) {
@@ -2124,6 +2131,9 @@ public final class SteaMuxCatalogAndStore {
         return stagedUnits.size() == 1
                 ? stagedUnits.get(0).displayName
                 : (stagedUnits.get(0).displayName + " 等 " + stagedUnits.size() + " 项");
+        } finally {
+            activeModImportDepth--;
+        }
         }
     }
 
@@ -2143,6 +2153,7 @@ public final class SteaMuxCatalogAndStore {
             deleteRecursive(src);
         } catch (Exception e) {
             deleteRecursive(tmpCopy);
+            deleteRecursive(dst);
             throw e;
         }
     }
@@ -2196,7 +2207,9 @@ public final class SteaMuxCatalogAndStore {
         }
     }
 
-    private static void recoverInterruptedModSwaps(File modsDir) {
+    private void recoverInterruptedModSwaps(File modsDir) {
+        synchronized (modsTxLock) {
+        if (activeModImportDepth > 0) return;
         File[] children = modsDir != null ? modsDir.listFiles() : null;
         if (children == null) return;
 
@@ -2213,6 +2226,15 @@ public final class SteaMuxCatalogAndStore {
         // 2. Roll back ONLY an explicit, verified in-flight pending transaction (.steamux-pending-tx.txt).
         // Never infer "uncommitted" from missing/evicted/unreadable ledgers!
         File pendingTxFile = new File(modsDir, ".steamux-pending-tx.txt");
+        if (pendingTxFile.isFile()) {
+            try {
+                readFileString(pendingTxFile);
+            } catch (Exception unreadableEx) {
+                // Transaction marker file exists on disk but is temporarily unreadable:
+                // keep marker and rollback folders untouched until readable again!
+                return;
+            }
+        }
         String[] pendingTx = tryReadExplicitPendingModTx(pendingTxFile);
         if (pendingTx != null) {
             String txBatchId = pendingTx[0];
@@ -2287,6 +2309,7 @@ public final class SteaMuxCatalogAndStore {
                     }
                 }
             }
+        }
         }
     }
 
@@ -2739,23 +2762,25 @@ public final class SteaMuxCatalogAndStore {
      * games/2868860/mods/BepInEx/plugins/ cleanly without mutating base game files.
      */
     public void syncCsffBepInExPlugins() {
-        File modsRoot = new File(gameRoot(APP_CARD_SURVIVAL), "mods");
-        File pluginsOut = new File(modsRoot, "BepInEx/plugins");
-        deleteRecursive(pluginsOut);
-        if (!isModsMasterEnabled(APP_CARD_SURVIVAL)) {
-            return;
-        }
-        pluginsOut.mkdirs();
-        List<ModItem> mods = listInstalledMods(APP_CARD_SURVIVAL);
-        for (ModItem m : mods) {
-            if (!m.enabled) continue;
-            File srcModDir = new File(modsRoot, m.id);
-            if (!srcModDir.isDirectory()) continue;
-            File outSlot = new File(pluginsOut, m.id);
-            outSlot.mkdirs();
-            try {
-                copyDirectory(srcModDir, outSlot);
-            } catch (Exception ignored) {}
+        synchronized (modsTxLock) {
+            File modsRoot = new File(gameRoot(APP_CARD_SURVIVAL), "mods");
+            File pluginsOut = new File(modsRoot, "BepInEx/plugins");
+            deleteRecursive(pluginsOut);
+            if (!isModsMasterEnabled(APP_CARD_SURVIVAL)) {
+                return;
+            }
+            pluginsOut.mkdirs();
+            List<ModItem> mods = listInstalledMods(APP_CARD_SURVIVAL);
+            for (ModItem m : mods) {
+                if (!m.enabled) continue;
+                File srcModDir = new File(modsRoot, m.id);
+                if (!srcModDir.isDirectory()) continue;
+                File outSlot = new File(pluginsOut, m.id);
+                outSlot.mkdirs();
+                try {
+                    copyDirectory(srcModDir, outSlot);
+                } catch (Exception ignored) {}
+            }
         }
     }
 
@@ -2763,21 +2788,23 @@ public final class SteaMuxCatalogAndStore {
      * Generates modoverrides.lua for Don't Starve Together (322330) reflecting enabled Workshop/ZIP Lua mods.
      */
     public void stageDstModOverridesLua() {
-        try {
-            File cache = runtimeCacheDir(APP_DST);
-            StringBuilder sb = new StringBuilder();
-            sb.append("return {\n");
-            if (isModsMasterEnabled(APP_DST)) {
-                for (ModItem m : listInstalledMods(APP_DST)) {
-                    if (m.enabled) {
-                        String safeKey = m.id.replace("\"", "");
-                        sb.append("  [\"").append(safeKey).append("\"] = { enabled = true },\n");
+        synchronized (modsTxLock) {
+            try {
+                File cache = runtimeCacheDir(APP_DST);
+                StringBuilder sb = new StringBuilder();
+                sb.append("return {\n");
+                if (isModsMasterEnabled(APP_DST)) {
+                    for (ModItem m : listInstalledMods(APP_DST)) {
+                        if (m.enabled) {
+                            String safeKey = m.id.replace("\"", "");
+                            sb.append("  [\"").append(safeKey).append("\"] = { enabled = true },\n");
+                        }
                     }
                 }
-            }
-            sb.append("}\n");
-            writeFileString(new File(cache, "modoverrides.lua"), sb.toString());
-        } catch (Exception ignored) {}
+                sb.append("}\n");
+                writeFileString(new File(cache, "modoverrides.lua"), sb.toString());
+            } catch (Exception ignored) {}
+        }
     }
 
     /**
@@ -2785,6 +2812,7 @@ public final class SteaMuxCatalogAndStore {
      * with Mod-only selections genuinely executes and validates every checked item.
      */
     public int verifyAndSyncSelectedMods(int appId, Set<String> selectedModIds) throws Exception {
+        synchronized (modsTxLock) {
         if (selectedModIds == null || selectedModIds.isEmpty()) return 0;
         File modsRoot = new File(gameRoot(appId), "mods");
         int verified = 0;
@@ -2839,6 +2867,7 @@ public final class SteaMuxCatalogAndStore {
             }
         }
         return verified;
+        }
     }
 
     private static JSONObject parseLenientJsonObject(String raw) throws Exception {
@@ -3468,76 +3497,84 @@ public final class SteaMuxCatalogAndStore {
     }
 
     public String describeExportableGameAndMods(int appId) {
-        File depot = gameDepotDir(appId);
-        File modsRoot = new File(gameRoot(appId), "mods");
-        recoverInterruptedModSwaps(modsRoot);
-        boolean hasDepot = hasAnyFiles(depot);
-        int modCount = 0;
-        File[] modKids = modsRoot.listFiles();
-        if (modKids != null) {
-            for (File k : modKids) {
-                if (k.isDirectory() && !k.getName().startsWith(".") && !"BepInEx".equalsIgnoreCase(k.getName())) {
-                    modCount++;
+        synchronized (modsTxLock) {
+            File depot = gameDepotDir(appId);
+            File modsRoot = new File(gameRoot(appId), "mods");
+            if (activeModImportDepth == 0) {
+                recoverInterruptedModSwaps(modsRoot);
+            }
+            boolean hasDepot = hasAnyFiles(depot);
+            int modCount = 0;
+            File[] modKids = modsRoot.listFiles();
+            if (modKids != null) {
+                for (File k : modKids) {
+                    if (k.isDirectory() && !k.getName().startsWith(".") && !"BepInEx".equalsIgnoreCase(k.getName())) {
+                        modCount++;
+                    }
                 }
             }
+            if (hasDepot && modCount > 0) return "含游戏与 " + modCount + " 个 Mod";
+            if (hasDepot) return "含游戏目录";
+            if (modCount > 0) return "已整理 " + modCount + " 个 Mod";
+            return "暂无可导出目录";
         }
-        if (hasDepot && modCount > 0) return "含游戏与 " + modCount + " 个 Mod";
-        if (hasDepot) return "含游戏目录";
-        if (modCount > 0) return "已整理 " + modCount + " 个 Mod";
-        return "暂无可导出目录";
     }
 
     public File exportGameAndModsToZip(int appId) throws Exception {
-        File depot = gameDepotDir(appId);
-        File modsRoot = new File(gameRoot(appId), "mods");
-        recoverInterruptedModSwaps(modsRoot);
+        synchronized (modsTxLock) {
+            File depot = gameDepotDir(appId);
+            File modsRoot = new File(gameRoot(appId), "mods");
+            if (activeModImportDepth == 0) {
+                recoverInterruptedModSwaps(modsRoot);
+            }
 
-        List<File> modDirs = new ArrayList<>();
-        File[] modKids = modsRoot.listFiles();
-        if (modKids != null) {
-            Arrays.sort(modKids, Comparator.comparing(File::getName));
-            for (File k : modKids) {
-                if (k.isDirectory() && !k.getName().startsWith(".") && !"BepInEx".equalsIgnoreCase(k.getName())) {
-                    modDirs.add(k);
+            List<File> modDirs = new ArrayList<>();
+            File[] modKids = modsRoot.listFiles();
+            if (modKids != null) {
+                Arrays.sort(modKids, Comparator.comparing(File::getName));
+                for (File k : modKids) {
+                    if (k.isDirectory() && !k.getName().startsWith(".") && !"BepInEx".equalsIgnoreCase(k.getName())) {
+                        modDirs.add(k);
+                    }
                 }
             }
-        }
 
-        boolean hasDepot = hasAnyFiles(depot);
-        if (!hasDepot && modDirs.isEmpty()) {
-            return null;
-        }
-
-        String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
-        File sharedDir = SteaMuxApkFileProvider.sharedDir(appContext);
-        File outZip = new File(sharedDir, "SteaMux_GameMods_" + appId + "_" + stamp + ".zip");
-        File partialZip = new File(sharedDir, outZip.getName() + ".partial");
-        deleteRecursive(partialZip);
-
-        Set<String> seenEntries = new HashSet<>();
-        int[] writtenCount = new int[]{0};
-        try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(partialZip))) {
-            for (File modDir : modDirs) {
-                zipFilteredTreeDeduplicated(modDir, modDir, "Mods/" + modDir.getName(), zos, seenEntries, writtenCount, true);
+            boolean hasDepot = hasAnyFiles(depot);
+            if (!hasDepot && modDirs.isEmpty()) {
+                return null;
             }
-            if (hasDepot) {
-                zipFilteredTreeDeduplicated(depot, depot, "", zos, seenEntries, writtenCount, false);
-            }
-        } catch (Exception e) {
-            deleteRecursive(partialZip);
-            throw e;
-        }
 
-        if (writtenCount[0] == 0) {
+            String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
+            File sharedDir = SteaMuxApkFileProvider.sharedDir(appContext);
+            File outZip = new File(sharedDir, "SteaMux_GameMods_" + appId + "_" + stamp + ".zip");
+            File partialZip = new File(sharedDir, outZip.getName() + ".partial");
             deleteRecursive(partialZip);
-            return null;
+
+            Set<String> seenEntries = new HashSet<>();
+            int[] writtenCount = new int[]{0};
+            try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(partialZip))) {
+                for (File modDir : modDirs) {
+                    zipFilteredTreeDeduplicated(modDir, modDir, "Mods/" + modDir.getName(), zos, seenEntries, writtenCount, true);
+                }
+                if (hasDepot) {
+                    zipFilteredTreeDeduplicated(depot, depot, "", zos, seenEntries, writtenCount, false);
+                }
+            } catch (Exception e) {
+                deleteRecursive(partialZip);
+                throw e;
+            }
+
+            if (writtenCount[0] == 0) {
+                deleteRecursive(partialZip);
+                return null;
+            }
+            if (outZip.exists()) outZip.delete();
+            if (!partialZip.renameTo(outZip)) {
+                copyFile(partialZip, outZip);
+                deleteRecursive(partialZip);
+            }
+            return outZip;
         }
-        if (outZip.exists()) outZip.delete();
-        if (!partialZip.renameTo(outZip)) {
-            copyFile(partialZip, outZip);
-            deleteRecursive(partialZip);
-        }
-        return outZip;
     }
 
     private static void zipFilteredTreeDeduplicated(

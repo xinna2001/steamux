@@ -1573,6 +1573,61 @@ public class AndroidFullRegressionRunner {
                 }
             }
         }
+
+        // RC12: 4-group x 60-iteration two-thread concurrency stress test (solo, listInstalledMods, describeExportableGameAndMods, exportGameAndModsToZip)
+        // Zero lost config.json, zero lost mods, zero torn exports!
+        Map<String, byte[]> concV1 = new LinkedHashMap<>();
+        concV1.put("Mod/manifest.json", "{\\"Name\\":\\"Conc\\",\\"Version\\":\\"1.0.0\\",\\"UniqueID\\":\\"Conc.Mod\\",\\"EntryDll\\":\\"c.dll\\"}".getBytes(StandardCharsets.UTF_8));
+        concV1.put("Mod/c.dll", "v1".getBytes(StandardCharsets.UTF_8));
+        File concV1Zip = makeZip(new File(base, "conc_v1.zip"), concV1);
+        Map<String, byte[]> concV2 = new LinkedHashMap<>();
+        concV2.put("Mod/manifest.json", "{\\"Name\\":\\"Conc\\",\\"Version\\":\\"2.0.0\\",\\"UniqueID\\":\\"Conc.Mod\\",\\"EntryDll\\":\\"c.dll\\"}".getBytes(StandardCharsets.UTF_8));
+        concV2.put("Mod/c.dll", new byte[65536]); // realistic size to overlap swap window
+        File concV2Zip = makeZip(new File(base, "conc_v2.zip"), concV2);
+
+        for (String group : new String[]{"solo", "list", "describe", "export"}) {
+            for (int iter = 0; iter < 60; iter++) {
+                Context cctx = new Context(new File(base, "conc_" + group + "_" + iter));
+                final SteaMuxCatalogAndStore cstore = new SteaMuxCatalogAndStore(cctx);
+                cstore.importModZipFile(app, concV1Zip, null, 0);
+                File ccfg = new File(cstore.gameRoot(app), "mods/Conc.Mod/config.json");
+                java.nio.file.Files.write(ccfg.toPath(), "{\\"player\\":42}".getBytes(StandardCharsets.UTF_8));
+
+                final java.util.concurrent.CountDownLatch startGate = new java.util.concurrent.CountDownLatch(1);
+                final Throwable[] readerErr = new Throwable[]{null};
+                Thread reader = null;
+                if (!"solo".equals(group)) {
+                    reader = new Thread(() -> {
+                        try {
+                            startGate.await();
+                            if ("list".equals(group)) {
+                                cstore.listInstalledMods(app);
+                            } else if ("describe".equals(group)) {
+                                cstore.describeExportableGameAndMods(app);
+                            } else {
+                                File z = cstore.exportGameAndModsToZip(app);
+                                if (z == null || !z.isFile()) {
+                                    throw new AssertionError("Concurrent export returned null!");
+                                }
+                            }
+                        } catch (Throwable t) {
+                            readerErr[0] = t;
+                        }
+                    });
+                    reader.start();
+                }
+                startGate.countDown();
+                cstore.importModZipFile(app, concV2Zip, null, 0);
+                if (reader != null) reader.join(5000L);
+                if (readerErr[0] != null) {
+                    throw new AssertionError("RC12 Android concurrent reader failed in " + group + "#" + iter, readerErr[0]);
+                }
+                if (cstore.listInstalledMods(app).size() != 1 || !ccfg.isFile()
+                        || !"{\\"player\\":42}".equals(new String(java.nio.file.Files.readAllBytes(ccfg.toPath()), StandardCharsets.UTF_8))) {
+                    throw new AssertionError("RC12 Android lost config/mod in concurrent " + group + "#" + iter);
+                }
+            }
+        }
         System.out.println("smapi_deps_flatten_and_rollback=PASS");
     }
 }
@@ -2519,6 +2574,50 @@ try
         var cyc2Item = cycRead.Single(x => x.Id == "Proof.Cycle2");
         z7Ok &= !cyc1Item.On && cyc1Item.IssueWarning != null && cyc1Item.IssueWarning.Contains("循环")
             && !cyc2Item.On && cyc2Item.IssueWarning != null && cyc2Item.IssueWarning.Contains("循环");
+
+        // RC12: 4-group x 60-iteration two-thread concurrency stress test on iOS (solo, ReadMods, DescribeExportableGameOrMods, ExportMergedDepotArchive)
+        string concBase = Path.Combine(tmp.FullName, "z7_conc");
+        Directory.CreateDirectory(concBase);
+        string concV1 = Path.Combine(concBase, "v1.zip");
+        using (var z = ZipFile.Open(concV1, ZipArchiveMode.Create))
+        {
+            using (var w = new StreamWriter(z.CreateEntry("Mod/manifest.json").Open()))
+                w.Write("{\\"Name\\":\\"Conc\\",\\"Version\\":\\"1.0.0\\",\\"UniqueID\\":\\"Conc.Mod\\",\\"EntryDll\\":\\"c.dll\\"}");
+            using (var s = z.CreateEntry("Mod/c.dll").Open()) s.Write([1, 2]);
+        }
+        string concV2 = Path.Combine(concBase, "v2.zip");
+        using (var z = ZipFile.Open(concV2, ZipArchiveMode.Create))
+        {
+            using (var w = new StreamWriter(z.CreateEntry("Mod/manifest.json").Open()))
+                w.Write("{\\"Name\\":\\"Conc\\",\\"Version\\":\\"2.0.0\\",\\"UniqueID\\":\\"Conc.Mod\\",\\"EntryDll\\":\\"c.dll\\"}");
+            using (var s = z.CreateEntry("Mod/c.dll").Open()) s.Write(new byte[65536]);
+        }
+        foreach (string grp in new[] { "solo", "list", "describe", "export" })
+        {
+            for (int iter = 0; iter < 60; iter++)
+            {
+                string envDir = Path.Combine(concBase, $"{grp}_{iter}");
+                var cmgr = new SteaMuxMultiGameManager(envDir) { CurrentAccountKey = acct };
+                cmgr.ImportModZip(413150u, concV1);
+                string ccfg = Path.Combine(cmgr.GetModsFolder(413150u), "Conc.Mod", "config.json");
+                File.WriteAllText(ccfg, "{\\"player\\":42}");
+
+                using var gate = new ManualResetEventSlim(false);
+                Task? readerTask = grp == "solo" ? null : Task.Run(() =>
+                {
+                    gate.Wait();
+                    if (grp == "list") _ = cmgr.ReadMods(413150u);
+                    else if (grp == "describe") _ = cmgr.DescribeExportableGameOrMods(413150u);
+                    else _ = cmgr.ExportMergedDepotArchive(new SteaMuxGameEntry(413150u, "Stardew Valley"), CancellationToken.None);
+                });
+                gate.Set();
+                cmgr.ImportModZip(413150u, concV2);
+                readerTask?.GetAwaiter().GetResult();
+                z7Ok &= cmgr.ReadMods(413150u).TotalCount == 1
+                    && File.Exists(ccfg)
+                    && File.ReadAllText(ccfg) == "{\\"player\\":42}";
+            }
+        }
 
         // RC9 Z8-B: SteaMuxNexusClient SSO rejects 'vortex' & survives > 900ms (1150ms) idle wait without ClientWebSocket Aborted!
         bool vortexRejected = false;
