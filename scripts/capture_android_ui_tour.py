@@ -165,6 +165,7 @@ def main() -> int:
     shots.append(screencap(out_dir / "android-02-squircle-grid-5games.png"))
 
     tap_by_label(["切换海报墙视图"])
+    time.sleep(1.2)
     if tap_by_label(["杀戮尖塔 2", "杀戮尖塔"]):
         time.sleep(1.2)
         shots.append(screencap(out_dir / "android-03-game-detail-sts2.png"))

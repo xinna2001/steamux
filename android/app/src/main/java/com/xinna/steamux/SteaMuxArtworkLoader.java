@@ -78,10 +78,11 @@ public final class SteaMuxArtworkLoader {
         POOL.execute(() -> {
             Bitmap result = null;
             try {
+                final int targetMaxDim = hero ? 1024 : 720;
                 Bitmap baseBmp = MEM_CACHE.get(rawKey);
                 if (baseBmp == null || baseBmp.isRecycled()) {
                     if (diskFile.isFile() && diskFile.length() > 512) {
-                        baseBmp = BitmapFactory.decodeFile(diskFile.getAbsolutePath());
+                        baseBmp = decodeBoundedFile(diskFile.getAbsolutePath(), targetMaxDim);
                     }
                 }
                 if (baseBmp == null) {
@@ -91,8 +92,8 @@ public final class SteaMuxArtworkLoader {
                             "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/" + appId + "/header.jpg"
                     }
                             : new String[]{
-                            "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/" + appId + "/library_600x900_2x.jpg",
-                            "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/" + appId + "/library_600x900.jpg"
+                            "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/" + appId + "/library_600x900.jpg",
+                            "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/" + appId + "/library_600x900_2x.jpg"
                     };
 
                     byte[] downloaded = null;
@@ -110,7 +111,7 @@ public final class SteaMuxArtworkLoader {
                         if (!tmp.renameTo(diskFile)) {
                             tmp.delete();
                         }
-                        baseBmp = BitmapFactory.decodeByteArray(downloaded, 0, downloaded.length);
+                        baseBmp = decodeBoundedBytes(downloaded, targetMaxDim);
                     }
                 }
 
@@ -122,9 +123,6 @@ public final class SteaMuxArtworkLoader {
                         float sideScale = (appId == SteaMuxCatalogAndStore.APP_DST) ? 0.80f : 0.82f;
                         int side = Math.max(16, Math.min(bh, Math.round(bw * sideScale)));
                         int xOff = Math.max(0, (bw - side) / 2);
-                        // Per-game squircle framing so no game's English logo is half-chopped on top/bottom edges:
-                        // - Brotato, Stardew & DST have upper title banners -> bottom-anchor (vWeight = 1.0f)
-                        // - Card Survival has a bottom title banner -> top-anchor (vWeight = 0.08f)
                         final float vWeight;
                         if (appId == SteaMuxCatalogAndStore.APP_CARD_SURVIVAL) {
                             vWeight = 0.08f;
@@ -136,7 +134,12 @@ public final class SteaMuxArtworkLoader {
                             vWeight = 0.5f;
                         }
                         int yOff = Math.max(0, Math.min(bh - side, Math.round((bh - side) * vWeight)));
-                        result = Bitmap.createBitmap(baseBmp, xOff, yOff, side, side);
+                        Bitmap cropped = Bitmap.createBitmap(baseBmp, xOff, yOff, side, side);
+                        if (cropped.getWidth() > 300) {
+                            result = Bitmap.createScaledBitmap(cropped, 300, 300, true);
+                        } else {
+                            result = cropped;
+                        }
                     } else {
                         result = baseBmp;
                     }
@@ -163,6 +166,49 @@ public final class SteaMuxArtworkLoader {
                 });
             }
         });
+    }
+
+    private static Bitmap decodeBoundedFile(String path, int maxDim) {
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        BitmapFactory.decodeFile(path, bounds);
+        BitmapFactory.Options opts = new BitmapFactory.Options();
+        opts.inSampleSize = computeSampleSize(bounds.outWidth, bounds.outHeight, maxDim);
+        opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+        Bitmap decoded = BitmapFactory.decodeFile(path, opts);
+        return scaleDownIfNeeded(decoded, maxDim);
+    }
+
+    private static Bitmap decodeBoundedBytes(byte[] data, int maxDim) {
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(data, 0, data.length, bounds);
+        BitmapFactory.Options opts = new BitmapFactory.Options();
+        opts.inSampleSize = computeSampleSize(bounds.outWidth, bounds.outHeight, maxDim);
+        opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+        Bitmap decoded = BitmapFactory.decodeByteArray(data, 0, data.length, opts);
+        return scaleDownIfNeeded(decoded, maxDim);
+    }
+
+    private static int computeSampleSize(int w, int h, int maxDim) {
+        int sample = 1;
+        int largest = Math.max(w, h);
+        while (largest / (sample * 2) >= maxDim) {
+            sample *= 2;
+        }
+        return Math.max(1, sample);
+    }
+
+    private static Bitmap scaleDownIfNeeded(Bitmap bmp, int maxDim) {
+        if (bmp == null) return null;
+        int w = bmp.getWidth();
+        int h = bmp.getHeight();
+        int largest = Math.max(w, h);
+        if (largest <= maxDim || largest <= 0) return bmp;
+        float ratio = maxDim / (float) largest;
+        int nw = Math.max(16, Math.round(w * ratio));
+        int nh = Math.max(16, Math.round(h * ratio));
+        return Bitmap.createScaledBitmap(bmp, nw, nh, true);
     }
 
     private static byte[] fetchBytes(String urlStr) {
