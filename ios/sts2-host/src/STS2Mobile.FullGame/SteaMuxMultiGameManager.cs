@@ -67,7 +67,8 @@ public sealed record SteaMuxSaveZipInspection(
     int Files,
     int Profiles,
     long UncompressedBytes,
-    bool HasModded);
+    bool HasModded,
+    bool HasStandard = true);
 
 public sealed record SteaMuxUpdatePlan(
     uint AppId,
@@ -93,6 +94,7 @@ public sealed class SteaMuxMultiGameManager
     private const string ModsSettingsFile = "mods-settings.json";
     private const int MaxBackupSlots = 10;
     private const long MaxSaveArchiveBytes = 128L * 1024 * 1024;
+    private const long MaxBackupArchiveBytes = 256L * 1024 * 1024;
 
     private readonly string _gamesRoot;
     private string _currentAccountKey = "local";
@@ -159,9 +161,77 @@ public sealed class SteaMuxMultiGameManager
         System.IO.Directory.CreateDirectory(GetSavesFolder(appId, modded: true));
         System.IO.Directory.CreateDirectory(GetBackupsFolder(appId));
         System.IO.Directory.CreateDirectory(mods);
-        // Exclude only re-downloadable game depots & mods from iCloud backup; keep precious local saves distinct!
-        DeviceStorage.ExcludeFromBackup(depot);
-        DeviceStorage.ExcludeFromBackup(mods);
+        ApplyBackupPolicyForGame(appId);
+    }
+
+    public void ApplyBackupPolicyForGame(uint appId)
+    {
+        string gameRoot = GetGameRoot(appId);
+        string accountsRoot = System.IO.Path.Combine(gameRoot, "accounts");
+        string acctRoot = GetAccountRoot(appId);
+        string depot = GetDepotFolder(appId);
+        string mods = GetModsFolder(appId);
+
+        // Keep gameRoot & accounts/saves/backups INCLUDED in backups; exclude ONLY re-downloadable depot & mods!
+        if (System.IO.Directory.Exists(_gamesRoot)) DeviceStorage.IncludeInBackup(_gamesRoot);
+        if (System.IO.Directory.Exists(gameRoot)) DeviceStorage.IncludeInBackup(gameRoot);
+        if (System.IO.Directory.Exists(accountsRoot)) DeviceStorage.IncludeInBackup(accountsRoot);
+        if (System.IO.Directory.Exists(acctRoot)) DeviceStorage.IncludeInBackup(acctRoot);
+        if (System.IO.Directory.Exists(depot)) DeviceStorage.ExcludeFromBackup(depot);
+        if (System.IO.Directory.Exists(mods)) DeviceStorage.ExcludeFromBackup(mods);
+    }
+
+    /// <summary>
+    /// Migrates any saves/backups previously written under <paramref name="fallbackAccountName"/> (for example,
+    /// before stable non-Spire SteamID persistence) into the stable numeric <paramref name="stableSteamId"/> directory
+    /// without overwriting newer files in the target account.
+    /// </summary>
+    public void MigrateFallbackAccountAliasIfNeeded(string? stableSteamId, string? fallbackAccountName)
+    {
+        if (string.IsNullOrWhiteSpace(stableSteamId) || !stableSteamId.All(char.IsAsciiDigit))
+            return;
+        if (string.IsNullOrWhiteSpace(fallbackAccountName))
+            return;
+
+        string stableKey = SanitizeAccountKey(stableSteamId);
+        string aliasKey = SanitizeAccountKey(fallbackAccountName);
+        if (aliasKey == "local" || string.Equals(stableKey, aliasKey, StringComparison.OrdinalIgnoreCase))
+            return;
+        if (!System.IO.Directory.Exists(_gamesRoot))
+            return;
+
+        foreach (string appDir in System.IO.Directory.EnumerateDirectories(_gamesRoot))
+        {
+            try
+            {
+                string aliasRoot = System.IO.Path.Combine(appDir, "accounts", aliasKey);
+                if (!System.IO.Directory.Exists(aliasRoot)) continue;
+
+                string stableRoot = System.IO.Path.Combine(appDir, "accounts", stableKey);
+                foreach (string sub in new[] { "saves/standard", "saves/modded", "backups" })
+                {
+                    string srcSub = System.IO.Path.Combine(aliasRoot, sub.Replace('/', System.IO.Path.DirectorySeparatorChar));
+                    if (!System.IO.Directory.Exists(srcSub)) continue;
+                    string dstSub = System.IO.Path.Combine(stableRoot, sub.Replace('/', System.IO.Path.DirectorySeparatorChar));
+                    foreach (var file in SaveBackupStore.EnumerateRegularFiles(srcSub))
+                    {
+                        string rel = System.IO.Path.GetRelativePath(srcSub, file.FullName);
+                        string dest = System.IO.Path.Combine(dstSub, rel);
+                        if (!System.IO.File.Exists(dest))
+                        {
+                            System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(dest)!);
+                            System.IO.File.Copy(file.FullName, dest, overwrite: false);
+                            System.IO.File.SetLastWriteTimeUtc(dest, file.LastWriteTimeUtc);
+                        }
+                    }
+                }
+                string archivedAlias = aliasRoot + ".migrated";
+                if (System.IO.Directory.Exists(archivedAlias))
+                    System.IO.Directory.Delete(archivedAlias, recursive: true);
+                System.IO.Directory.Move(aliasRoot, archivedAlias);
+            }
+            catch { }
+        }
     }
 
     public bool IsInstalled(uint appId)
@@ -453,7 +523,7 @@ public sealed class SteaMuxMultiGameManager
                 Source: "steam",
                 DlcManifests: dlcManifestMap));
 
-            DeviceStorage.ExcludeFromBackup(GetGameRoot(entry.AppId));
+            ApplyBackupPolicyForGame(entry.AppId);
             onProgress(1.0, "下载与合包完成", mergedSummary.MergedDlcCount > 0
                 ? $"本体 + {mergedSummary.MergedDlcCount} 个正版 DLC 已就绪"
                 : "正版游戏本体已就绪");
@@ -503,7 +573,7 @@ public sealed class SteaMuxMultiGameManager
             Source: "zip",
             DlcManifests: new Dictionary<uint, ulong>()));
 
-        DeviceStorage.ExcludeFromBackup(GetGameRoot(entry.AppId));
+        ApplyBackupPolicyForGame(entry.AppId);
         return (true, msg, mergedSummary);
     }
 
@@ -586,16 +656,23 @@ public sealed class SteaMuxMultiGameManager
     public SteaMuxBackupSlot? CreateBackup(uint appId, bool manual) =>
         CreateBackupInternal(appId, manual, pruneOld: true);
 
-    internal SteaMuxBackupSlot? CreateBackupInternal(uint appId, bool manual, bool pruneOld)
+    internal SteaMuxBackupSlot? CreateBackupInternal(uint appId, bool manual, bool pruneOld, string? lockedAccountKey = null)
     {
         EnsureIsolatedFolders(appId);
-        string savesRoot = GetSavesRoot(appId);
+        string acct = SanitizeAccountKey(lockedAccountKey ?? _currentAccountKey);
+        string acctRoot = System.IO.Path.Combine(GetGameRoot(appId), "accounts", acct);
+        if (acct == "local") MigrateLegacyLocalDataIfNeeded(appId, acctRoot);
+        string savesRoot = System.IO.Path.Combine(acctRoot, "saves");
         var allFiles = SaveBackupStore.EnumerateRegularFiles(savesRoot).ToList();
         if (allFiles.Count == 0) return null;
 
+        long totalInputBytes = allFiles.Sum(f => f.Length);
+        if (totalInputBytes > MaxBackupArchiveBytes)
+            throw new System.IO.InvalidDataException("当前存档总体积超出备份上限，请清理异常大文件后重试。");
+
         DateTimeOffset now = DateTimeOffset.UtcNow;
         string baseId = $"{now:yyyyMMdd-HHmmssfff}-{(manual ? "manual" : "auto")}";
-        string backupsDir = GetBackupsFolder(appId);
+        string backupsDir = System.IO.Path.Combine(acctRoot, "backups");
         System.IO.Directory.CreateDirectory(backupsDir);
 
         string id = baseId;
@@ -617,6 +694,8 @@ public sealed class SteaMuxMultiGameManager
                 foreach (var file in allFiles)
                 {
                     rawBytes += file.Length;
+                    if (rawBytes > MaxBackupArchiveBytes)
+                        throw new System.IO.InvalidDataException("当前存档总体积超出备份上限。");
                     string rel = System.IO.Path.GetRelativePath(savesRoot, file.FullName).Replace('\\', '/');
                     zip.CreateEntryFromFile(file.FullName, rel, CompressionLevel.Optimal);
                 }
@@ -626,7 +705,7 @@ public sealed class SteaMuxMultiGameManager
             var meta = new JsonObject
             {
                 ["id"] = id,
-                ["account"] = SanitizeAccountKey(_currentAccountKey),
+                ["account"] = acct,
                 ["manual"] = manual,
                 ["createdUtc"] = now.ToString("O", CultureInfo.InvariantCulture),
                 ["files"] = allFiles.Count,
@@ -642,27 +721,47 @@ public sealed class SteaMuxMultiGameManager
         }
 
         if (pruneOld)
-            PruneBackups(appId, MaxBackupSlots, protectedBackupId: null);
+            PruneBackupsForAccount(appId, acct, MaxBackupSlots, protectedBackupId: null);
 
         return new SteaMuxBackupSlot(id, manual, now, allFiles.Count, rawBytes);
     }
 
-    public int RestoreBackup(uint appId, string backupId)
+    public int RestoreBackup(uint appId, string backupId, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(backupId) || backupId.Contains('/') || backupId.Contains('\\') || backupId.Contains("..", StringComparison.Ordinal))
             throw new ArgumentException("无效的备份标识。", nameof(backupId));
 
+        ct.ThrowIfCancellationRequested();
+        string lockedAccountKey = SanitizeAccountKey(_currentAccountKey);
         RecoverInterruptedSavesSwap(appId);
-        string backupsFolder = GetBackupsFolder(appId);
+        string accountRoot = System.IO.Path.Combine(GetGameRoot(appId), "accounts", lockedAccountKey);
+        if (lockedAccountKey == "local") MigrateLegacyLocalDataIfNeeded(appId, accountRoot);
+        string backupsFolder = System.IO.Path.Combine(accountRoot, "backups");
         string zipPath = System.IO.Path.Combine(backupsFolder, backupId + ".zip");
         if (!System.IO.File.Exists(zipPath))
             throw new System.IO.FileNotFoundException("未找到该历史备份档位。", zipPath);
 
-        string accountRoot = GetAccountRoot(appId);
+        string metaPath = zipPath + ".json";
+        if (System.IO.File.Exists(metaPath))
+        {
+            try
+            {
+                using var mdoc = JsonDocument.Parse(System.IO.File.ReadAllText(metaPath));
+                if (mdoc.RootElement.TryGetProperty("account", out var acctEl)
+                    && acctEl.GetString() is { Length: > 0 } recordedAcct
+                    && !string.Equals(SanitizeAccountKey(recordedAcct), lockedAccountKey, StringComparison.Ordinal))
+                {
+                    throw new System.IO.InvalidDataException("该备份属于其他账号，已拒绝跨账号恢复。");
+                }
+            }
+            catch (System.IO.InvalidDataException) { throw; }
+            catch { }
+        }
+
         System.IO.Directory.CreateDirectory(accountRoot);
         string stageDir = System.IO.Path.Combine(accountRoot, "restore-stage-" + Guid.NewGuid().ToString("N"));
         string rollbackDir = System.IO.Path.Combine(accountRoot, "rollback-" + Guid.NewGuid().ToString("N"));
-        string savesRoot = GetSavesRoot(appId);
+        string savesRoot = System.IO.Path.Combine(accountRoot, "saves");
 
         int count = 0;
         try
@@ -678,6 +777,7 @@ public sealed class SteaMuxMultiGameManager
             {
                 foreach (var entry in zip.Entries)
                 {
+                    ct.ThrowIfCancellationRequested();
                     int unixMode = (entry.ExternalAttributes >> 16) & 0xF000;
                     if (unixMode == 0xA000)
                         throw new System.IO.InvalidDataException("备份压缩包包含不安全的符号链接。");
@@ -692,7 +792,7 @@ public sealed class SteaMuxMultiGameManager
                         throw new System.IO.InvalidDataException("备份压缩包路径非法。");
 
                     System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(dest)!);
-                    ExtractEntryVerified(entry, dest, MaxSaveArchiveBytes, ref extractedBytes);
+                    ExtractEntryVerified(entry, dest, MaxBackupArchiveBytes, ref extractedBytes);
                     count++;
                 }
             }
@@ -700,13 +800,33 @@ public sealed class SteaMuxMultiGameManager
             if (count == 0)
                 throw new System.IO.InvalidDataException("备份压缩包内没有可恢复的存档文件。");
 
+            ct.ThrowIfCancellationRequested();
+            if (!string.Equals(SanitizeAccountKey(_currentAccountKey), lockedAccountKey, StringComparison.Ordinal))
+                throw new InvalidOperationException("恢复期间账号已切换，已中止写入以保护当前存档。");
+
             // Step b: If active saves are non-empty, create pre-restore auto-backup with pruneOld: false
             // so backupId is NEVER pruned before swap, and abort fail-closed if backup fails!
+            SteaMuxBackupSlot? safetySlot = null;
             if (SaveBackupStore.EnumerateRegularFiles(savesRoot).Any())
             {
-                var safetySlot = CreateBackupInternal(appId, manual: false, pruneOld: false);
+                safetySlot = CreateBackupInternal(appId, manual: false, pruneOld: false, lockedAccountKey: lockedAccountKey);
                 if (safetySlot == null)
                     throw new System.IO.IOException("无法为当前存档创建恢复前保护备份，已中止恢复。");
+            }
+
+            if (ct.IsCancellationRequested || !string.Equals(SanitizeAccountKey(_currentAccountKey), lockedAccountKey, StringComparison.Ordinal))
+            {
+                if (safetySlot != null)
+                {
+                    try
+                    {
+                        System.IO.File.Delete(System.IO.Path.Combine(backupsFolder, safetySlot.Id + ".zip"));
+                        System.IO.File.Delete(System.IO.Path.Combine(backupsFolder, safetySlot.Id + ".zip.json"));
+                    }
+                    catch { }
+                }
+                ct.ThrowIfCancellationRequested();
+                throw new InvalidOperationException("恢复期间账号已切换，已中止写入以保护当前存档。");
             }
 
             // Step c: Atomic swap via rollback-<guid>, then delete rollback, then prune while protecting backupId!
@@ -727,7 +847,7 @@ public sealed class SteaMuxMultiGameManager
             if (System.IO.Directory.Exists(rollbackDir))
                 System.IO.Directory.Delete(rollbackDir, recursive: true);
 
-            PruneBackups(appId, maxKeep: MaxBackupSlots, protectedBackupId: backupId);
+            PruneBackupsForAccount(appId, lockedAccountKey, maxKeep: MaxBackupSlots, protectedBackupId: backupId);
             return count;
         }
         finally
@@ -744,43 +864,26 @@ public sealed class SteaMuxMultiGameManager
     public SteaMuxSaveZipInspection InspectSaveZip(uint appId, string archivePath)
     {
         using var zip = ZipFile.OpenRead(archivePath);
-        int files = 0;
-        long bytes = 0;
-        bool hasModded = false;
-        var topFolders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        foreach (var entry in zip.Entries)
-        {
-            int unixMode = (entry.ExternalAttributes >> 16) & 0xF000;
-            if (unixMode == 0xA000)
-                throw new System.IO.InvalidDataException("存档压缩包包含不安全的符号链接。");
-            if (string.IsNullOrEmpty(entry.Name) && entry.FullName.EndsWith('/')) continue;
-
-            string norm = entry.FullName.Replace('\\', '/').TrimStart('/');
-            if (norm.Length == 0 || norm.Contains(':') || norm.Contains('\0') || norm.Split('/').Any(p => p is ".." or "." or ""))
-                throw new System.IO.InvalidDataException("存档压缩包包含不安全的相对路径。");
-            if (norm.StartsWith("__MACOSX/", StringComparison.OrdinalIgnoreCase) || norm.EndsWith(".DS_Store", StringComparison.OrdinalIgnoreCase))
-                continue;
-
-            ExtractEntryDryRun(entry, MaxSaveArchiveBytes, ref bytes);
-            files++;
-            if (norm.StartsWith("modded/", StringComparison.OrdinalIgnoreCase)) hasModded = true;
-            int slash = norm.IndexOf('/');
-            if (slash > 0) topFolders.Add(norm[..slash]);
-        }
-
-        if (files == 0)
-            throw new System.IO.InvalidDataException("所选存档压缩包内没有任何有效存档文件。");
-
-        return new SteaMuxSaveZipInspection(appId, archivePath, files, Math.Max(1, topFolders.Count), bytes, hasModded);
+        var parsed = ParseAndValidateMultiGameSaveZip(appId, zip, CancellationToken.None);
+        return new SteaMuxSaveZipInspection(
+            appId,
+            archivePath,
+            parsed.Entries.Count,
+            Math.Max(1, parsed.TopFolders.Count),
+            parsed.TotalBytes,
+            parsed.HasModded,
+            parsed.HasStandard);
     }
 
-    public int ImportSaveZip(uint appId, string archivePath)
+    public int ImportSaveZip(uint appId, string archivePath, CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
         EnsureIsolatedFolders(appId);
-        bool targetModded = IsModsMasterEnabled(appId);
-        string accountRoot = GetAccountRoot(appId);
-        string savesRoot = GetSavesRoot(appId);
+        string lockedAccountKey = SanitizeAccountKey(_currentAccountKey);
+        string accountRoot = System.IO.Path.Combine(GetGameRoot(appId), "accounts", lockedAccountKey);
+        if (lockedAccountKey == "local") MigrateLegacyLocalDataIfNeeded(appId, accountRoot);
+        string savesRoot = System.IO.Path.Combine(accountRoot, "saves");
+        string backupsFolder = System.IO.Path.Combine(accountRoot, "backups");
         string stageDir = System.IO.Path.Combine(accountRoot, "import-stage-" + Guid.NewGuid().ToString("N"));
         string rollbackDir = System.IO.Path.Combine(accountRoot, "rollback-" + Guid.NewGuid().ToString("N"));
 
@@ -792,69 +895,66 @@ public sealed class SteaMuxMultiGameManager
 
             using (var zip = ZipFile.OpenRead(archivePath))
             {
-                var validEntries = new List<(ZipArchiveEntry Entry, string Norm)>();
-                foreach (var entry in zip.Entries)
-                {
-                    int unixMode = (entry.ExternalAttributes >> 16) & 0xF000;
-                    if (unixMode == 0xA000)
-                        throw new System.IO.InvalidDataException("存档压缩包包含符号链接，已拒绝导入。");
-                    if (string.IsNullOrEmpty(entry.Name) && entry.FullName.EndsWith('/')) continue;
+                var parsed = ParseAndValidateMultiGameSaveZip(appId, zip, ct);
 
-                    string norm = entry.FullName.Replace('\\', '/').TrimStart('/');
-                    if (norm.Length == 0 || norm.Contains(':') || norm.Contains('\0') || norm.Split('/').Any(p => p is ".." or "." or ""))
-                        throw new System.IO.InvalidDataException("存档路径越界，已拒绝导入。");
-                    if (norm.StartsWith("__MACOSX/", StringComparison.OrdinalIgnoreCase) || norm.EndsWith(".DS_Store", StringComparison.OrdinalIgnoreCase))
-                        continue;
+                // Preserve any save set NOT targeted by this archive so unselected progress is NEVER wiped!
+                // Note: unprefixed (flat) archives consistently target standard/ (HasStandard=true, HasModded=false),
+                // matching InspectSaveZip regardless of the runtime Mods switch!
+                if (!parsed.HasStandard)
+                    CopySubtreeIfPresent(System.IO.Path.Combine(savesRoot, "standard"), System.IO.Path.Combine(stageDir, "standard"));
+                if (!parsed.HasModded)
+                    CopySubtreeIfPresent(System.IO.Path.Combine(savesRoot, "modded"), System.IO.Path.Combine(stageDir, "modded"));
 
-                    validEntries.Add((entry, norm));
-                }
-
-                if (validEntries.Count == 0)
-                    throw new System.IO.InvalidDataException("所选存档压缩包为空，已拒绝导入。");
-
-                bool hasStandardPrefix = validEntries.Any(e => e.Norm.StartsWith("standard/", StringComparison.OrdinalIgnoreCase));
-                bool hasModdedPrefix = validEntries.Any(e => e.Norm.StartsWith("modded/", StringComparison.OrdinalIgnoreCase));
-                bool structured = hasStandardPrefix || hasModdedPrefix;
-
-                // Preserve any save set NOT targeted by this archive so the other mode's progress is never wiped!
-                if (!structured)
-                {
-                    string keepMode = targetModded ? "standard" : "modded";
-                    CopySubtreeIfPresent(
-                        System.IO.Path.Combine(savesRoot, keepMode),
-                        System.IO.Path.Combine(stageDir, keepMode));
-                }
-                else
-                {
-                    if (!hasStandardPrefix)
-                        CopySubtreeIfPresent(System.IO.Path.Combine(savesRoot, "standard"), System.IO.Path.Combine(stageDir, "standard"));
-                    if (!hasModdedPrefix)
-                        CopySubtreeIfPresent(System.IO.Path.Combine(savesRoot, "modded"), System.IO.Path.Combine(stageDir, "modded"));
-                }
-
-                string extractBase = structured
-                    ? stageDir
-                    : System.IO.Path.Combine(stageDir, targetModded ? "modded" : "standard");
-                string baseFull = System.IO.Path.GetFullPath(extractBase).TrimEnd(System.IO.Path.DirectorySeparatorChar) + System.IO.Path.DirectorySeparatorChar;
+                string stageRootFull = System.IO.Path.GetFullPath(stageDir).TrimEnd(System.IO.Path.DirectorySeparatorChar) + System.IO.Path.DirectorySeparatorChar;
                 long totalExtractedBytes = 0;
 
-                foreach (var (entry, norm) in validEntries)
+                foreach (var item in parsed.Entries)
                 {
-                    string dest = System.IO.Path.GetFullPath(System.IO.Path.Combine(extractBase, norm.Replace('/', System.IO.Path.DirectorySeparatorChar)));
-                    if (!dest.StartsWith(baseFull, StringComparison.Ordinal))
+                    ct.ThrowIfCancellationRequested();
+                    string targetRel = item.IsModded
+                        ? System.IO.Path.Combine("modded", item.InnerRelative.Replace('/', System.IO.Path.DirectorySeparatorChar))
+                        : System.IO.Path.Combine("standard", item.InnerRelative.Replace('/', System.IO.Path.DirectorySeparatorChar));
+                    string dest = System.IO.Path.GetFullPath(System.IO.Path.Combine(stageDir, targetRel));
+                    if (!dest.StartsWith(stageRootFull, StringComparison.Ordinal))
                         throw new System.IO.InvalidDataException("存档路径越界，已拒绝导入。");
+                    if (System.IO.Directory.Exists(dest))
+                        throw new System.IO.InvalidDataException($"存档文件与已有目录同名冲突：{item.InnerRelative}");
                     System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(dest)!);
-                    ExtractEntryVerified(entry, dest, MaxSaveArchiveBytes, ref totalExtractedBytes);
+                    ExtractEntryVerified(item.Entry, dest, MaxSaveArchiveBytes, ref totalExtractedBytes);
                     imported++;
                 }
             }
 
+            long combinedStagedBytes = SaveBackupStore.EnumerateRegularFiles(stageDir).Sum(f => f.Length);
+            if (combinedStagedBytes > MaxBackupArchiveBytes)
+                throw new System.IO.InvalidDataException("导入后原版与 Mod 存档总体积超出备份上限，已拒绝导入以保证后续可恢复。");
+
+            ct.ThrowIfCancellationRequested();
+            if (!string.Equals(SanitizeAccountKey(_currentAccountKey), lockedAccountKey, StringComparison.Ordinal))
+                throw new InvalidOperationException("导入期间账号已切换，已中止写入以保护当前存档。");
+
             // Fail-closed pre-import safety backup of existing saves BEFORE touching savesRoot!
+            SteaMuxBackupSlot? safetySlot = null;
             if (SaveBackupStore.EnumerateRegularFiles(savesRoot).Any())
             {
-                var safetySlot = CreateBackupInternal(appId, manual: false, pruneOld: false);
+                safetySlot = CreateBackupInternal(appId, manual: false, pruneOld: false, lockedAccountKey: lockedAccountKey);
                 if (safetySlot == null)
                     throw new System.IO.IOException("无法在导入前备份当前存档，已中止导入。");
+            }
+
+            if (ct.IsCancellationRequested || !string.Equals(SanitizeAccountKey(_currentAccountKey), lockedAccountKey, StringComparison.Ordinal))
+            {
+                if (safetySlot != null)
+                {
+                    try
+                    {
+                        System.IO.File.Delete(System.IO.Path.Combine(backupsFolder, safetySlot.Id + ".zip"));
+                        System.IO.File.Delete(System.IO.Path.Combine(backupsFolder, safetySlot.Id + ".zip.json"));
+                    }
+                    catch { }
+                }
+                ct.ThrowIfCancellationRequested();
+                throw new InvalidOperationException("导入期间账号已切换，已中止写入以保护当前存档。");
             }
 
             bool hadActive = System.IO.Directory.Exists(savesRoot);
@@ -874,7 +974,7 @@ public sealed class SteaMuxMultiGameManager
             if (System.IO.Directory.Exists(rollbackDir))
                 System.IO.Directory.Delete(rollbackDir, recursive: true);
 
-            PruneBackups(appId, maxKeep: MaxBackupSlots, protectedBackupId: null);
+            PruneBackupsForAccount(appId, lockedAccountKey, maxKeep: MaxBackupSlots, protectedBackupId: null);
             return imported;
         }
         finally
@@ -886,6 +986,184 @@ public sealed class SteaMuxMultiGameManager
             }
             catch { }
         }
+    }
+
+    private sealed record ValidatedMultiSaveEntry(ZipArchiveEntry Entry, string InnerRelative, bool IsModded);
+
+    private sealed record ValidatedMultiSaveArchive(
+        List<ValidatedMultiSaveEntry> Entries,
+        HashSet<string> TopFolders,
+        long TotalBytes,
+        bool HasStandard,
+        bool HasModded);
+
+    private static readonly HashSet<string> AllowedMultiSaveExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".save", ".json", ".xml", ".cfg", ".dat", ".sav", ".bak", ".backup", ".tres", ".res", ".old",
+    };
+
+    private static readonly HashSet<string> RejectedNonSaveExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".txt", ".md", ".rtf", ".pdf", ".dll", ".exe", ".pck", ".dylib", ".so", ".apk", ".ipa",
+        ".sh", ".bat", ".cmd", ".py", ".cs", ".png", ".jpg", ".jpeg", ".webp", ".ogg", ".wav", ".mp3", ".zip",
+    };
+
+    private static ValidatedMultiSaveArchive ParseAndValidateMultiGameSaveZip(uint appId, ZipArchive zip, CancellationToken ct)
+    {
+        var raw = new List<(ZipArchiveEntry Entry, string Norm)>();
+        foreach (var entry in zip.Entries)
+        {
+            ct.ThrowIfCancellationRequested();
+            int unixMode = (entry.ExternalAttributes >> 16) & 0xF000;
+            if (unixMode == 0xA000)
+                throw new System.IO.InvalidDataException("存档压缩包包含不安全的符号链接。");
+            if (unixMode != 0 && unixMode != 0x8000 && unixMode != 0x4000)
+                throw new System.IO.InvalidDataException("存档压缩包包含不支持的特殊文件类型。");
+            if (string.IsNullOrEmpty(entry.Name) && entry.FullName.EndsWith('/')) continue;
+
+            string norm = entry.FullName.Replace('\\', '/').TrimStart('/');
+            if (norm.Length == 0 || norm.Contains(':') || norm.Contains('\0') || norm.Split('/').Any(p => p is ".." or "." or ""))
+                throw new System.IO.InvalidDataException("存档压缩包包含不安全的相对路径。");
+            string[] parts = norm.Split('/');
+            if (parts[0].Equals("__MACOSX", StringComparison.OrdinalIgnoreCase)
+                || parts[^1].Equals(".DS_Store", StringComparison.OrdinalIgnoreCase)
+                || parts[^1].StartsWith("._", StringComparison.Ordinal))
+                continue;
+
+            raw.Add((entry, norm));
+        }
+
+        if (raw.Count == 0)
+            throw new System.IO.InvalidDataException("所选存档压缩包内没有任何有效存档文件。");
+
+        bool hasStdPrefix = raw.Any(e => e.Norm.StartsWith("standard/", StringComparison.OrdinalIgnoreCase));
+        bool hasModPrefix = raw.Any(e => e.Norm.StartsWith("modded/", StringComparison.OrdinalIgnoreCase));
+        bool structured = hasStdPrefix || hasModPrefix;
+
+        var entries = new List<ValidatedMultiSaveEntry>();
+        var topFolders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        long stdBytes = 0, modBytes = 0;
+
+        foreach (var (entry, norm) in raw)
+        {
+            ct.ThrowIfCancellationRequested();
+            bool isModded = false;
+            string inner = norm;
+            if (structured)
+            {
+                if (norm.StartsWith("modded/", StringComparison.OrdinalIgnoreCase))
+                {
+                    isModded = true;
+                    inner = norm["modded/".Length..];
+                }
+                else if (norm.StartsWith("standard/", StringComparison.OrdinalIgnoreCase))
+                {
+                    isModded = false;
+                    inner = norm["standard/".Length..];
+                }
+                else
+                {
+                    throw new System.IO.InvalidDataException($"存档压缩包结构混杂（{norm} 未位于 standard/ 或 modded/ 下）。");
+                }
+            }
+
+            if (inner.Length == 0)
+                throw new System.IO.InvalidDataException("存档压缩包包含空路径条目。");
+
+            string dedupKey = (isModded ? "modded/" : "standard/") + inner;
+            if (!seen.Add(dedupKey))
+                throw new System.IO.InvalidDataException($"存档压缩包包含重复路径：{dedupKey}");
+
+            if (isModded)
+                ValidateAndDryRunMultiSaveEntry(appId, entry, inner, MaxSaveArchiveBytes, ref modBytes);
+            else
+                ValidateAndDryRunMultiSaveEntry(appId, entry, inner, MaxSaveArchiveBytes, ref stdBytes);
+            entries.Add(new ValidatedMultiSaveEntry(entry, inner, isModded));
+            int slash = inner.IndexOf('/');
+            if (slash > 0) topFolders.Add(inner[..slash]);
+        }
+
+        long totalBytes = stdBytes + modBytes;
+        if (totalBytes > MaxBackupArchiveBytes)
+            throw new System.IO.InvalidDataException("存档压缩包总体积超出备份上限。");
+
+        bool hasStd = entries.Any(e => !e.IsModded);
+        bool hasMod = entries.Any(e => e.IsModded);
+        return new ValidatedMultiSaveArchive(entries, topFolders, totalBytes, hasStd, hasMod);
+    }
+
+    private static void ValidateAndDryRunMultiSaveEntry(uint appId, ZipArchiveEntry entry, string innerRel, long maxScopeBytes, ref long scopeBytes)
+    {
+        string fileName = System.IO.Path.GetFileName(innerRel);
+        string ext = System.IO.Path.GetExtension(fileName);
+        string stem = System.IO.Path.GetFileNameWithoutExtension(fileName);
+
+        if (stem.Equals("readme", StringComparison.OrdinalIgnoreCase)
+            || stem.Equals("license", StringComparison.OrdinalIgnoreCase)
+            || stem.Equals("changelog", StringComparison.OrdinalIgnoreCase)
+            || stem.Equals("notes", StringComparison.OrdinalIgnoreCase)
+            || (!string.IsNullOrEmpty(ext) && RejectedNonSaveExtensions.Contains(ext)))
+        {
+            throw new System.IO.InvalidDataException($"压缩包包含非游戏存档文件（{innerRel}），已拒绝导入。");
+        }
+
+        bool knownExt = !string.IsNullOrEmpty(ext) && AllowedMultiSaveExtensions.Contains(ext);
+        bool allowStardewXmlNoExt = string.IsNullOrEmpty(ext) && (appId == 413150 || fileName.Equals("SaveGameInfo", StringComparison.OrdinalIgnoreCase) || fileName.Contains('_'));
+        if (!knownExt && !allowStardewXmlNoExt)
+        {
+            throw new System.IO.InvalidDataException($"不支持的存档文件格式（{innerRel}），已拒绝导入。");
+        }
+
+        bool checkJson = ext.Equals(".json", StringComparison.OrdinalIgnoreCase);
+        bool checkXmlHead = !knownExt && allowStardewXmlNoExt;
+        using var src = entry.Open();
+        if (checkJson)
+        {
+            using var ms = new System.IO.MemoryStream();
+            byte[] buf = new byte[16 * 1024];
+            while (true)
+            {
+                int r = src.Read(buf, 0, buf.Length);
+                if (r == 0) break;
+                if (r > maxScopeBytes - scopeBytes)
+                    throw new System.IO.InvalidDataException("存档压缩包解压后体积超出安全上限。");
+                ms.Write(buf, 0, r);
+                scopeBytes += r;
+            }
+            try
+            {
+                ms.Position = 0;
+                using var _ = JsonDocument.Parse(ms);
+            }
+            catch (JsonException)
+            {
+                throw new System.IO.InvalidDataException($"JSON 存档文件已截断或格式损坏（{innerRel}）。");
+            }
+            return;
+        }
+
+        byte[] buffer = new byte[16 * 1024];
+        bool checkedHead = !checkXmlHead;
+        while (true)
+        {
+            int read = src.Read(buffer, 0, buffer.Length);
+            if (read == 0) break;
+            if (read > maxScopeBytes - scopeBytes)
+                throw new System.IO.InvalidDataException("存档压缩包解压后体积超出安全上限。");
+            if (!checkedHead)
+            {
+                int idx = 0;
+                if (read >= 3 && buffer[0] == 0xEF && buffer[1] == 0xBB && buffer[2] == 0xBF) idx = 3;
+                while (idx < read && (buffer[idx] == ' ' || buffer[idx] == '\t' || buffer[idx] == '\r' || buffer[idx] == '\n')) idx++;
+                if (idx >= read || buffer[idx] != '<')
+                    throw new System.IO.InvalidDataException($"压缩包包含无法识别的非存档文件（{innerRel}）。");
+                checkedHead = true;
+            }
+            scopeBytes += read;
+        }
+        if (!checkedHead)
+            throw new System.IO.InvalidDataException($"存档文件为空（{innerRel}）。");
     }
 
     public string? ExportSavesZip(SteaMuxGameEntry entry)
@@ -915,9 +1193,12 @@ public sealed class SteaMuxMultiGameManager
         return outPath;
     }
 
-    public void PruneBackups(uint appId, int maxKeep = MaxBackupSlots, string? protectedBackupId = null)
+    public void PruneBackups(uint appId, int maxKeep = MaxBackupSlots, string? protectedBackupId = null) =>
+        PruneBackupsForAccount(appId, SanitizeAccountKey(_currentAccountKey), maxKeep, protectedBackupId);
+
+    private void PruneBackupsForAccount(uint appId, string accountKey, int maxKeep = MaxBackupSlots, string? protectedBackupId = null)
     {
-        string folder = GetBackupsFolder(appId);
+        string folder = System.IO.Path.Combine(GetGameRoot(appId), "accounts", accountKey, "backups");
         if (!System.IO.Directory.Exists(folder)) return;
 
         var ordered = ReadAllBackupSlots(folder);

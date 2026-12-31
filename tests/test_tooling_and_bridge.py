@@ -226,269 +226,637 @@ class SteaMuxCrossPlatformTestSuite(unittest.TestCase):
         if javac_bin is None or java_bin is None:
             self.skipTest("javac/java not installed")
 
-        src_path = REPO_ROOT / "android" / "app" / "src" / "main" / "java" / "com" / "xinna" / "steamux" / "SteaMuxCatalogAndStore.java"
-        src = src_path.read_text(encoding="utf-8")
+        store_src = REPO_ROOT / "android" / "app" / "src" / "main" / "java" / "com" / "xinna" / "steamux" / "SteaMuxCatalogAndStore.java"
 
-        def extract_block(signature_needle: str) -> str:
-            idx = src.find(signature_needle)
-            self.assertGreaterEqual(idx, 0, f"Missing method/class signature: {signature_needle}")
-            brace_open = src.find("{", idx)
-            depth = 0
-            for pos in range(brace_open, len(src)):
-                ch = src[pos]
-                if ch == "{":
-                    depth += 1
-                elif ch == "}":
-                    depth -= 1
-                    if depth == 0:
-                        return src[idx : pos + 1]
-            self.fail(f"Unbalanced braces for {signature_needle}")
-
-        extracted_parts = [
-            extract_block("public static final class MergedDlcEntry"),
-            extract_block("public static final class BackupEntry"),
-            extract_block("public File gameRoot(int appId)"),
-            extract_block("public File gameDepotDir(int appId)"),
-            extract_block("private static boolean hasAnyFiles(File dir)"),
-            extract_block("public boolean hasValidBaseGameDepot(int appId)"),
-            extract_block("public static String inspectGodotPackSummary(File pckFile"),
-            extract_block("public List<MergedDlcEntry> scanAndMergeBrotatoDlcs()"),
-            extract_block("public List<MergedDlcEntry> readMergedDlcs(int appId)"),
-            extract_block("private static boolean looksLikeBrotatoDlcPck(String fileName)"),
-            extract_block("private static int inferBrotatoDlcAppId(String fileName)"),
-            extract_block("private static String inferBrotatoDlcTitleZh(String fileName, int dlcAppId)"),
-            extract_block("public File accountSaveScopeDir(int appId)"),
-            extract_block("public File savesDir(int appId, boolean modded)"),
-            extract_block("public boolean hasAnySaves(int appId)"),
-            extract_block("public List<BackupEntry> listBackups(int appId)"),
-            extract_block("public BackupEntry createBackup(int appId, boolean manual)"),
-            extract_block("private BackupEntry createBackupInternal(int appId, boolean manual, boolean pruneOldest)"),
-            extract_block("private void pruneBackupsToLimit(int appId, int maxSlots)"),
-            extract_block("public void restoreBackup(int appId, BackupEntry entry)"),
-            extract_block("private static String sanitizeFolderId(String raw)"),
-            extract_block("public static boolean hasPeHeader(File f)"),
-            extract_block("private static File findFirstFileNamed(File dir, String exactName)"),
-            extract_block("private static File findFirstDirNamed(File dir, String exactName)"),
-            extract_block("private static File findFirstFileBySuffix(File dir, String suffixLower)"),
-            extract_block("private static File findPrimaryNonDlcPck(File dir)"),
-            extract_block("private static void collectFilesBySuffix(File dir, String suffixLower, List<File> out)"),
-            extract_block("public static void copyDirectory(File src, File dst)"),
-            extract_block("private static void copyFile(File src, File dst)"),
-            extract_block("public static int countFilesRecursive(File dir)"),
-            extract_block("public static long dirBytesRecursive(File dir)"),
-            extract_block("private static void deleteRecursive(File f)"),
-            extract_block("private static String readUtf8(InputStream in)"),
-            extract_block("private static String readFileString(File f)"),
-            extract_block("private static void writeFileString(File f, String s)"),
-        ]
-
-        # Stub JSON manifest writer/reader + sha256 so JDK test needs zero Android framework jars
-        cleaned_body = "\n\n".join(extracted_parts)
-        cleaned_body = cleaned_body.replace(
-            "String sha = SteaMuxSelfUpdater.sha256HexOfFile(dest);",
-            'String sha = "deadbeef";',
-        )
-
-        harness = f"""
+        stubs_and_harness = {
+            "android/net/Uri.java": """
+package android.net;
+import java.io.File;
+public class Uri {
+    private final String path;
+    private Uri(String path) { this.path = path; }
+    public static Uri fromFile(File f) { return new Uri(f.getAbsolutePath()); }
+    public String getPath() { return path; }
+    public String getLastPathSegment() { return new File(path).getName(); }
+}
+""",
+            "android/os/StatFs.java": """
+package android.os;
+public class StatFs {
+    public StatFs(String path) {}
+    public long getAvailableBytes() { return 1024L * 1024L * 1024L; }
+}
+""",
+            "android/content/Intent.java": """
+package android.content;
+public class Intent {}
+""",
+            "android/content/ContentResolver.java": """
+package android.content;
+import android.net.Uri;
+import java.io.*;
+public class ContentResolver {
+    public InputStream openInputStream(Uri uri) throws IOException {
+        return new FileInputStream(uri.getPath());
+    }
+}
+""",
+            "android/content/SharedPreferences.java": """
+package android.content;
+import java.util.*;
+public class SharedPreferences {
+    public final Map<String, Object> map = new HashMap<>();
+    public boolean getBoolean(String k, boolean d) { Object v = map.get(k); return v instanceof Boolean ? (Boolean) v : d; }
+    public int getInt(String k, int d) { Object v = map.get(k); return v instanceof Integer ? (Integer) v : d; }
+    public long getLong(String k, long d) { Object v = map.get(k); return v instanceof Long ? (Long) v : d; }
+    public String getString(String k, String d) { Object v = map.get(k); return v instanceof String ? (String) v : d; }
+    public Editor edit() { return new Editor(map); }
+    public static class Editor {
+        private final Map<String, Object> m;
+        Editor(Map<String, Object> m) { this.m = m; }
+        public Editor putBoolean(String k, boolean v) { m.put(k, v); return this; }
+        public Editor putInt(String k, int v) { m.put(k, v); return this; }
+        public Editor putLong(String k, long v) { m.put(k, v); return this; }
+        public Editor putString(String k, String v) { m.put(k, v); return this; }
+        public Editor remove(String k) { m.remove(k); return this; }
+        public void apply() {}
+    }
+}
+""",
+            "android/content/pm/PackageInfo.java": """
+package android.content.pm;
+public class PackageInfo {
+    public String versionName = "0.1.16-fix";
+}
+""",
+            "android/content/pm/PackageManager.java": """
+package android.content.pm;
+import android.content.Intent;
+import java.util.*;
+public class PackageManager {
+    public static class NameNotFoundException extends Exception {}
+    public final Set<String> installed = new HashSet<>();
+    public PackageInfo getPackageInfo(String pkg, int flags) throws NameNotFoundException {
+        if (installed.contains(pkg)) return new PackageInfo();
+        throw new NameNotFoundException();
+    }
+    public Intent getLaunchIntentForPackage(String pkg) {
+        return installed.contains(pkg) ? new Intent() : null;
+    }
+}
+""",
+            "android/content/Context.java": """
+package android.content;
+import android.content.pm.PackageManager;
+import java.io.File;
+public class Context {
+    public static final int MODE_PRIVATE = 0;
+    private final File filesDir;
+    public final PackageManager pm = new PackageManager();
+    public final SharedPreferences prefs = new SharedPreferences();
+    private final ContentResolver resolver = new ContentResolver();
+    public Context(File filesDir) { this.filesDir = filesDir; filesDir.mkdirs(); }
+    public Context getApplicationContext() { return this; }
+    public File getFilesDir() { return filesDir; }
+    public PackageManager getPackageManager() { return pm; }
+    public SharedPreferences getSharedPreferences(String name, int mode) { return prefs; }
+    public ContentResolver getContentResolver() { return resolver; }
+}
+""",
+            "org/json/JSONArray.java": """
+package org.json;
+import java.util.*;
+public class JSONArray {
+    public final List<JSONObject> items = new ArrayList<>();
+    public JSONArray() {}
+    public void put(JSONObject o) { items.add(o); }
+    public int length() { return items.size(); }
+    public JSONObject getJSONObject(int i) { return items.get(i); }
+}
+""",
+            "org/json/JSONObject.java": """
+package org.json;
+import java.util.*;
+public class JSONObject {
+    public final Map<String, Object> map = new LinkedHashMap<>();
+    public JSONObject() {}
+    public JSONObject(String raw) {
+        if (raw == null) return;
+        if (raw.contains("MERGED_DLC_ROW:")) {
+            JSONArray a = new JSONArray();
+            for (String line : raw.split("\\\\r?\\\\n")) {
+                if (line.startsWith("MERGED_DLC_ROW:")) {
+                    String[] p = line.substring("MERGED_DLC_ROW:".length()).split("\\\\|", -1);
+                    if (p.length >= 2) {
+                        JSONObject o = new JSONObject();
+                        o.put("dlcAppId", Integer.parseInt(p[0]));
+                        o.put("fileName", p[1]);
+                        if (p.length >= 3) o.put("titleZh", p[2]);
+                        a.put(o);
+                    }
+                }
+            }
+            map.put("mergedDlcs", a);
+        }
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\"([^\\"]+)\\"\\\\s*:\\\\s*\\"([^\\"]*)\\"").matcher(raw);
+        while (m.find()) {
+            map.put(m.group(1), m.group(2));
+        }
+    }
+    public JSONObject put(String k, Object v) { map.put(k, v); return this; }
+    public JSONArray optJSONArray(String k) { Object v = map.get(k); return v instanceof JSONArray ? (JSONArray) v : null; }
+    public String optString(String k, String d) { Object v = map.get(k); return v != null ? v.toString() : d; }
+    public int optInt(String k, int d) { Object v = map.get(k); return v instanceof Number ? ((Number) v).intValue() : d; }
+    public long optLong(String k, long d) { Object v = map.get(k); return v instanceof Number ? ((Number) v).longValue() : d; }
+    public String toString(int indent) {
+        StringBuilder sb = new StringBuilder("{");
+        Object arr = map.get("mergedDlcs");
+        if (arr instanceof JSONArray) {
+            sb.append("\\n");
+            for (JSONObject o : ((JSONArray) arr).items) {
+                sb.append("MERGED_DLC_ROW:")
+                  .append(o.optInt("dlcAppId", 2868390)).append("|")
+                  .append(o.optString("fileName", "")).append("|")
+                  .append(o.optString("titleZh", "")).append("\\n");
+            }
+        } else {
+            boolean first = true;
+            for (Map.Entry<String, Object> e : map.entrySet()) {
+                if (!first) sb.append(",");
+                first = false;
+                sb.append("\\"").append(e.getKey()).append("\\":\\"").append(String.valueOf(e.getValue())).append("\\"");
+            }
+        }
+        sb.append("}");
+        return sb.toString();
+    }
+}
+""",
+            "com/xinna/steamux/SteaMuxKeystoreVault.java": """
+package com.xinna.steamux;
+import android.content.Context;
+import java.util.*;
+public class SteaMuxKeystoreVault {
+    public static String activeSid = null;
+    public static String switchTargetSid = null;
+    public static int switchCountdown = -1;
+    private final Map<String, String> extras = new HashMap<>();
+    public SteaMuxKeystoreVault(Context ctx) {}
+    public String getSecret(String k) {
+        if ("steam_id64".equals(k)) {
+            if (switchCountdown > 0) {
+                switchCountdown--;
+                if (switchCountdown == 0 && switchTargetSid != null) {
+                    activeSid = switchTargetSid;
+                }
+            }
+            return activeSid;
+        }
+        return extras.get(k);
+    }
+    public void putSecret(String k, String v) {
+        if ("steam_id64".equals(k)) activeSid = v;
+        else extras.put(k, v);
+    }
+    public void removeSecret(String k) {
+        if ("steam_id64".equals(k)) activeSid = null;
+        else extras.remove(k);
+    }
+}
+""",
+            "com/xinna/steamux/SteaMuxSelfUpdater.java": """
+package com.xinna.steamux;
+import java.io.*;
+import java.security.MessageDigest;
+import java.util.Locale;
+public class SteaMuxSelfUpdater {
+    public static String sha256HexOfFile(File f) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        try (FileInputStream in = new FileInputStream(f)) {
+            byte[] b = new byte[8192];
+            int n;
+            while ((n = in.read(b)) != -1) md.update(b, 0, n);
+        }
+        StringBuilder sb = new StringBuilder();
+        for (byte x : md.digest()) sb.append(String.format(Locale.US, "%02x", x & 0xff));
+        return sb.toString();
+    }
+}
+""",
+            "com/xinna/steamux/SteaMuxApkFileProvider.java": """
+package com.xinna.steamux;
+import android.content.Context;
+import java.io.File;
+public class SteaMuxApkFileProvider {
+    public static File sharedDir(Context ctx) {
+        File d = new File(ctx.getFilesDir(), "shared");
+        d.mkdirs();
+        return d;
+    }
+}
+""",
+            "com/xinna/steamux/IsolatedEngineActivities.java": """
+package com.xinna.steamux;
+public class IsolatedEngineActivities {
+    public static class Sts2EngineActivity {}
+    public static class StardewEngineActivity {}
+    public static class CardSurvivalEngineActivity {}
+    public static class BrotatoEngineActivity {}
+    public static class DstEngineActivity {}
+}
+""",
+            "com/xinna/steamux/AndroidFullRegressionRunner.java": """
+package com.xinna.steamux;
+import android.content.Context;
+import android.net.Uri;
 import java.io.*;
 import java.nio.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
-import java.text.*;
 import java.util.*;
+import java.util.zip.*;
 
-public class AndroidStoreRegressionCheck {{
-    public static final int APP_STS2 = 2868840;
-    public static final int APP_STARDEW = 413150;
-    public static final int APP_CARD_SURVIVAL = 2868860;
-    public static final int APP_BROTATO = 1942280;
-    public static final int APP_DST = 322330;
-    public static final String MERGED_DLC_MANIFEST_NAME = "steamux-merged-dlcs.json";
+public class AndroidFullRegressionRunner {
+    static byte[] validGodotPck(int fmtVer, int maj, int min, int pat) {
+        ByteBuffer bb = ByteBuffer.allocate(108).order(ByteOrder.LITTLE_ENDIAN);
+        bb.putInt(0, 0x43504447);
+        bb.putInt(4, fmtVer);
+        bb.putInt(8, maj);
+        bb.putInt(12, min);
+        bb.putInt(16, pat);
+        if (fmtVer <= 1) bb.putInt(84, 12);
+        return bb.array();
+    }
 
-    static class FakeContext {{
-        final File files;
-        FakeContext(File files) {{ this.files = files; }}
-        File getFilesDir() {{ return files; }}
-    }}
-    static class FakeVault {{
-        String sid = null;
-        String getSecret(String k) {{ return "steam_id64".equals(k) ? sid : null; }}
-    }}
-    static class JSONArray {{
-        final List<JSONObject> list = new ArrayList<>();
-        void put(JSONObject o) {{ list.add(o); }}
-        int length() {{ return list.size(); }}
-        JSONObject getJSONObject(int i) {{ return list.get(i); }}
-    }}
-    static class JSONObject {{
-        final Map<String, Object> map = new LinkedHashMap<>();
-        JSONObject() {{}}
-        JSONObject(String raw) {{
-            if (raw.contains("Abyssal")) {{
-                JSONArray a = new JSONArray();
-                for (String fn : raw.split("FILE:")) {{
-                    if (fn.contains(".pck")) {{
-                        JSONObject item = new JSONObject();
-                        item.put("fileName", fn.substring(0, fn.indexOf(".pck") + 4));
-                        a.put(item);
-                    }}
-                }}
-                map.put("mergedDlcs", a);
-            }}
-        }}
-        void put(String k, Object v) {{ map.put(k, v); }}
-        JSONArray optJSONArray(String k) {{ return (JSONArray) map.get(k); }}
-        String optString(String k, String d) {{ Object v = map.get(k); return v != null ? v.toString() : d; }}
-        int optInt(String k, int d) {{ return d; }}
-        long optLong(String k, long d) {{ return d; }}
-        String toString(int indent) {{
-            StringBuilder sb = new StringBuilder();
-            JSONArray a = (JSONArray) map.get("mergedDlcs");
-            if (a != null) {{
-                for (JSONObject o : a.list) sb.append("FILE:").append(o.optString("fileName", "")).append("\\n");
-            }}
-            return sb.toString();
-        }}
-    }}
+    static File makeZip(File path, Map<String, byte[]> entries) throws Exception {
+        try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(path))) {
+            for (Map.Entry<String, byte[]> e : entries.entrySet()) {
+                zos.putNextEntry(new ZipEntry(e.getKey()));
+                zos.write(e.getValue());
+                zos.closeEntry();
+            }
+        }
+        return path;
+    }
 
-    final FakeContext appContext;
-    final FakeVault vault = new FakeVault();
-    AndroidStoreRegressionCheck(File root) {{ this.appContext = new FakeContext(root); }}
+    static String val(Path p) throws IOException {
+        return Files.isRegularFile(p) ? Files.readString(p) : "(empty)";
+    }
 
-    private void writeMergedDlcManifest(File depotDir, int parentAppId, List<MergedDlcEntry> entries) {{
-        try {{
-            JSONObject root = new JSONObject();
-            JSONArray arr = new JSONArray();
-            for (MergedDlcEntry e : entries) {{
-                JSONObject o = new JSONObject();
-                o.put("fileName", e.fileName);
-                arr.put(o);
-            }}
-            root.put("mergedDlcs", arr);
-            writeFileString(new File(depotDir, MERGED_DLC_MANIFEST_NAME), root.toString(2));
-        }} catch (Exception ignored) {{}}
-    }}
+    static void testSts2GameZipProtection(File base) throws Exception {
+        // 1. Runner installed WITHOUT base depot must NOT report game as installed!
+        Context cRunnerOnly = new Context(new File(base, "runner_only"));
+        cRunnerOnly.pm.installed.add(SteaMuxCatalogAndStore.STS2_ENGINE_PACKAGE);
+        SteaMuxCatalogAndStore sRunnerOnly = new SteaMuxCatalogAndStore(cRunnerOnly);
+        if (!sRunnerOnly.isSts2EngineApkInstalled() || sRunnerOnly.isInstalled(SteaMuxCatalogAndStore.APP_STS2)) {
+            throw new AssertionError("Runner-only without depot falsely marked APP_STS2 as installed!");
+        }
 
-    {cleaned_body}
+        // 2. Seed valid STS2 depot and test empty_zip, notes_only, and notes_only_with_runner
+        for (String mode : new String[]{"empty_zip", "notes_only", "notes_only_with_runner"}) {
+            Context ctx = new Context(new File(base, "game_" + mode));
+            if ("notes_only_with_runner".equals(mode)) {
+                ctx.pm.installed.add(SteaMuxCatalogAndStore.STS2_ENGINE_PACKAGE);
+            }
+            SteaMuxCatalogAndStore store = new SteaMuxCatalogAndStore(ctx);
+            File depot = new File(store.gameRoot(SteaMuxCatalogAndStore.APP_STS2), "depot");
+            depot.mkdirs();
+            byte[] pckBytes = validGodotPck(3, 4, 5, 1);
+            byte[] dllBytes = new byte[]{0x4D, 0x5A, 0x10, 0x20};
+            Files.write(new File(depot, "sts2.pck").toPath(), pckBytes);
+            Files.write(new File(depot, "sts2.dll").toPath(), dllBytes);
+            Files.writeString(new File(depot, "existing-marker.txt").toPath(), "keep-me");
 
-    static String val(Path p) throws IOException {{ return Files.exists(p) ? Files.readString(p) : "(empty)"; }}
+            File zip = new File(base, mode + ".zip");
+            Map<String, byte[]> map = new LinkedHashMap<>();
+            if (!"empty_zip".equals(mode)) {
+                map.put("notes.txt", "unrelated".getBytes(StandardCharsets.UTF_8));
+            }
+            makeZip(zip, map);
 
-    void verifyRestoreCase(int n, boolean newest) throws Exception {{
-        int id = APP_CARD_SURVIVAL;
-        Path std = savesDir(id, false).toPath().resolve("save.txt");
-        Path mod = savesDir(id, true).toPath().resolve("save.txt");
-        for (int i = 1; i <= n; i++) {{
-            Files.writeString(std, "std-" + i);
-            Files.writeString(mod, "mod-" + i);
-            createBackup(id, true);
+            boolean rejected = false;
+            try {
+                store.importGameZip(SteaMuxCatalogAndStore.APP_STS2, Uri.fromFile(zip));
+            } catch (Exception expected) {
+                rejected = true;
+            }
+            if (!rejected) throw new AssertionError("STS2 invalid game zip accepted in mode=" + mode);
+            if (!"keep-me".equals(val(new File(depot, "existing-marker.txt").toPath()))
+                    || new File(depot, "notes.txt").exists()
+                    || !store.isInstalled(SteaMuxCatalogAndStore.APP_STS2)) {
+                throw new AssertionError("STS2 existing depot corrupted in mode=" + mode);
+            }
+        }
+        System.out.println("sts2_game_zip_protection=PASS");
+    }
+
+    static void testRestore10SlotsWithSourcePreserved(File base, int n, boolean newest) throws Exception {
+        SteaMuxKeystoreVault.activeSid = null;
+        SteaMuxKeystoreVault.switchCountdown = -1;
+        SteaMuxCatalogAndStore store = new SteaMuxCatalogAndStore(new Context(base));
+        int id = SteaMuxCatalogAndStore.APP_CARD_SURVIVAL;
+        Path std = store.savesDir(id, false).toPath().resolve("save.json");
+        Path mod = store.savesDir(id, true).toPath().resolve("save.json");
+        for (int i = 1; i <= n; i++) {
+            Files.writeString(std, "{\\"std\\":" + i + "}");
+            Files.writeString(mod, "{\\"mod\\":" + i + "}");
+            store.createBackup(id, true);
             Thread.sleep(5);
-        }}
-        Files.writeString(std, "std-current");
-        Files.writeString(mod, "mod-current");
-        List<BackupEntry> before = listBackups(id);
+        }
+        Files.writeString(std, "{\\"std\\":999}");
+        Files.writeString(mod, "{\\"mod\\":999}");
+        List<SteaMuxCatalogAndStore.BackupEntry> before = store.listBackups(id);
         if (before.size() != n) throw new AssertionError("Expected " + n + " backups, got " + before.size());
-        BackupEntry selected = before.get(newest ? 0 : n - 1);
-        String goalStd = Files.readString(selected.directory.toPath().resolve("standard/save.txt"));
-        String goalMod = Files.readString(selected.directory.toPath().resolve("modded/save.txt"));
-        restoreBackup(id, selected);
-        List<BackupEntry> after = listBackups(id);
+        SteaMuxCatalogAndStore.BackupEntry selected = before.get(newest ? 0 : n - 1);
+        String goalStd = Files.readString(selected.directory.toPath().resolve("standard/save.json"));
+        String goalMod = Files.readString(selected.directory.toPath().resolve("modded/save.json"));
+        store.restoreBackup(id, selected);
+        List<SteaMuxCatalogAndStore.BackupEntry> after = store.listBackups(id);
         boolean currentBackedUp = false;
-        for (BackupEntry e : after) {{
-            if ("std-current".equals(val(e.directory.toPath().resolve("standard/save.txt")))
-                    && "mod-current".equals(val(e.directory.toPath().resolve("modded/save.txt")))) {{
+        boolean sourcePresent = false;
+        for (SteaMuxCatalogAndStore.BackupEntry e : after) {
+            if ("{\\"std\\":999}".equals(val(e.directory.toPath().resolve("standard/save.json")))
+                    && "{\\"mod\\":999}".equals(val(e.directory.toPath().resolve("modded/save.json")))) {
                 currentBackedUp = true;
-            }}
-        }}
-        boolean pass = currentBackedUp && after.size() <= 10 && goalStd.equals(val(std)) && goalMod.equals(val(mod));
-        System.out.printf("N=%d pick=%s currentBackedUp=%s slotsAfter=%d expected=%s,%s actual=%s,%s %s%n",
-                n, newest ? "newest" : "oldest", currentBackedUp, after.size(), goalStd, goalMod, val(std), val(mod), pass ? "PASS" : "FAIL");
-        if (!pass) throw new AssertionError("Restore case failed!");
-    }}
+            }
+            if (selected.id.equals(e.id)) {
+                sourcePresent = true;
+            }
+        }
+        if (!currentBackedUp || !sourcePresent || after.size() > 10
+                || !goalStd.equals(val(std)) || !goalMod.equals(val(mod))) {
+            throw new AssertionError("Restore failed for N=" + n + " newest=" + newest
+                    + " currentBackedUp=" + currentBackedUp + " sourcePresent=" + sourcePresent);
+        }
+        System.out.printf("N=%d pick=%s currentBackedUp=%s sourcePresent=%s slotsAfter=%d PASS%n",
+                n, newest ? "newest" : "oldest", currentBackedUp, sourcePresent, after.size());
+    }
 
-    void verifyCorruptBackupFailClosed() throws Exception {{
-        int id = APP_CARD_SURVIVAL;
-        Path std = savesDir(id, false).toPath().resolve("save.txt");
-        Files.writeString(std, "precious-progress");
-        BackupEntry missing = new BackupEntry("missing", "手动备份", "00:00", 1, 10, new File(appContext.getFilesDir(), "does-not-exist"));
-        boolean threw = false;
-        try {{
-            restoreBackup(id, missing);
-        }} catch (IOException expected) {{
-            threw = true;
-        }}
-        if (!threw || !"precious-progress".equals(val(std))) {{
-            throw new AssertionError("Corrupt backup did not fail closed!");
-        }}
-        System.out.println("corrupt_backup_fail_closed=PASS");
-    }}
+    static void testIncompleteAndTamperedBackupsFailClosed(File base) throws Exception {
+        SteaMuxKeystoreVault.activeSid = null;
+        SteaMuxCatalogAndStore store = new SteaMuxCatalogAndStore(new Context(base));
+        int id = SteaMuxCatalogAndStore.APP_CARD_SURVIVAL;
+        Path std = store.savesDir(id, false).toPath().resolve("save.json");
+        Path mod = store.savesDir(id, true).toPath().resolve("save.json");
+        Files.writeString(std, "{\\"live\\":1}");
+        Files.writeString(mod, "{\\"live\\":2}");
 
-    void verifyAccountIsolationAndBrotatoDlcHygiene() throws Exception {{
-        vault.sid = "76561198000000001";
-        Files.writeString(savesDir(APP_STS2, false).toPath().resolve("run.save"), "acctA");
-        createBackup(APP_STS2, true);
-        vault.sid = "76561198000000002";
-        if (hasAnySaves(APP_STS2) || !listBackups(APP_STS2).isEmpty()) {{
-            throw new AssertionError("Account B saw Account A saves or backups!");
-        }}
-        Files.writeString(savesDir(APP_STS2, false).toPath().resolve("run.save"), "acctB");
-        vault.sid = "76561198000000001";
-        if (!"acctA".equals(Files.readString(savesDir(APP_STS2, false).toPath().resolve("run.save")))) {{
-            throw new AssertionError("Account A save overwritten by Account B!");
-        }}
-        System.out.println("account_save_isolation=PASS");
+        // Interrupted backup when 2nd file is unreadable (on non-root runner)
+        mod.toFile().setReadable(false);
+        try {
+            if (!Files.isReadable(mod)) {
+                boolean threw = false;
+                try {
+                    store.createBackup(id, true);
+                } catch (Exception expected) {
+                    threw = true;
+                }
+                if (!threw || !store.listBackups(id).isEmpty()) {
+                    throw new AssertionError("Interrupted backup left visible snapshot in history!");
+                }
+            }
+        } finally {
+            mod.toFile().setReadable(true);
+        }
 
-        // Empty Brotato check must NOT create depot/steamux-merged-dlcs.json or mark installed!
-        if (!readMergedDlcs(APP_BROTATO).isEmpty() || !scanAndMergeBrotatoDlcs().isEmpty() || hasValidBaseGameDepot(APP_BROTATO)) {{
+        SteaMuxCatalogAndStore.BackupEntry good = store.createBackup(id, true);
+        Files.writeString(std, "{\\"precious\\":1}");
+        Files.writeString(mod, "{\\"precious\\":2}");
+
+        // Tamper payload byte with same length -> SHA-256 verification must reject!
+        Path backedStd = good.directory.toPath().resolve("standard/save.json");
+        Files.writeString(backedStd, "{\\"live\\":9}");
+        boolean tamperedRejected = false;
+        try {
+            store.restoreBackup(id, good);
+        } catch (IOException expected) {
+            tamperedRejected = true;
+        }
+        if (!tamperedRejected || !"{\\"precious\\":1}".equals(val(std)) || !"{\\"precious\\":2}".equals(val(mod))) {
+            throw new AssertionError("Tampered backup did not fail closed!");
+        }
+
+        // .partial directory must never be listed or restorable
+        File partialDir = new File(good.directory.getParentFile(), "20990101_000000_000_manual.partial");
+        partialDir.mkdirs();
+        for (SteaMuxCatalogAndStore.BackupEntry b : store.listBackups(id)) {
+            if (b.id.endsWith(".partial")) throw new AssertionError(".partial directory leaked into listBackups!");
+        }
+        System.out.println("incomplete_and_tampered_backup_guard=PASS");
+    }
+
+    static void testAccountSwitchRaceAndGuestClaim(File base) throws Exception {
+        Context ctx = new Context(base);
+        SteaMuxCatalogAndStore store = new SteaMuxCatalogAndStore(ctx);
+        int id = SteaMuxCatalogAndStore.APP_STARDEW;
+
+        // 1. Unassigned guest save must NOT auto-appear under signed-in accounts, only via explicit claim!
+        SteaMuxKeystoreVault.activeSid = null;
+        Files.writeString(store.savesDir(id, false).toPath().resolve("farm.json"), "{\\"guest\\":true}");
+
+        String acctA = "76561198000000001";
+        String acctB = "76561198000000002";
+        SteaMuxKeystoreVault.activeSid = acctA;
+        if (store.hasAnySaves(id) || !store.hasUnassignedLocalSaves(id)) {
+            throw new AssertionError("Guest saves leaked or not detected as unassigned!");
+        }
+        store.claimUnassignedLocalSavesToCurrentAccount(id);
+        if (!"{\\"guest\\":true}".equals(val(store.savesDir(id, false).toPath().resolve("farm.json")))) {
+            throw new AssertionError("Explicit guest claim did not copy into Account A!");
+        }
+        SteaMuxKeystoreVault.activeSid = acctB;
+        if (store.hasAnySaves(id)) {
+            throw new AssertionError("Account B saw claimed saves belonging to Account A!");
+        }
+
+        // 2. Seed Account A backup + Account B live saves, then test stale-entry & mid-restore account switch!
+        SteaMuxKeystoreVault.activeSid = acctA;
+        Files.writeString(store.savesDir(id, false).toPath().resolve("farm.json"), "{\\"owner\\":\\"A\\"}");
+        Files.writeString(store.savesDir(id, true).toPath().resolve("farm.json"), "{\\"owner\\":\\"A-mod\\"}");
+        SteaMuxCatalogAndStore.BackupEntry entryA = store.createBackup(id, true);
+
+        SteaMuxKeystoreVault.activeSid = acctB;
+        Path bStd = store.savesDir(id, false).toPath().resolve("farm.json");
+        Path bMod = store.savesDir(id, true).toPath().resolve("farm.json");
+        Files.writeString(bStd, "{\\"owner\\":\\"B\\"}");
+        Files.writeString(bMod, "{\\"owner\\":\\"B-mod\\"}");
+
+        boolean crossBlocked = false;
+        try {
+            store.restoreBackup(id, entryA);
+        } catch (IOException expected) {
+            crossBlocked = true;
+        }
+        if (!crossBlocked || !"{\\"owner\\":\\"B\\"}".equals(val(bStd)) || !store.listBackups(id).isEmpty()) {
+            throw new AssertionError("Stale Account A backup contaminated Account B!");
+        }
+
+        for (int cd = 1; cd <= 6; cd++) {
+            SteaMuxKeystoreVault.activeSid = acctA;
+            SteaMuxKeystoreVault.switchTargetSid = acctB;
+            SteaMuxKeystoreVault.switchCountdown = cd;
+            try {
+                store.restoreBackup(id, entryA);
+            } catch (IOException ignored) {
+                // Expected when switch happens mid-restore!
+            }
+            SteaMuxKeystoreVault.switchCountdown = -1;
+            SteaMuxKeystoreVault.activeSid = acctB;
+            if (!"{\\"owner\\":\\"B\\"}".equals(val(bStd)) || !"{\\"owner\\":\\"B-mod\\"}".equals(val(bMod))) {
+                throw new AssertionError("Mid-restore account switch at countdown=" + cd + " contaminated Account B!");
+            }
+        }
+        System.out.println("account_switch_race_and_guest_claim=PASS");
+    }
+
+    static void testSaveImportAtomicityAndModVerify(File base) throws Exception {
+        SteaMuxKeystoreVault.activeSid = "76561198000000099";
+        SteaMuxKeystoreVault.switchCountdown = -1;
+        SteaMuxCatalogAndStore store = new SteaMuxCatalogAndStore(new Context(base));
+        int id = SteaMuxCatalogAndStore.APP_CARD_SURVIVAL;
+        Path stdFile = store.savesDir(id, false).toPath().resolve("AutoSave.json");
+        Path modConflictDir = store.savesDir(id, true).toPath().resolve("occupied");
+        Files.createDirectories(modConflictDir);
+        Path modKeep = modConflictDir.resolve("keep.json");
+        Files.writeString(stdFile, "{\\"std\\":\\"live\\"}");
+        Files.writeString(modKeep, "{\\"mod\\":\\"live\\"}");
+
+        // 1. Truncated JSON must be rejected with 0 backups & live untouched
+        File badJson = new File(base, "AutoSave.json");
+        Files.writeString(badJson.toPath(), "{");
+        boolean badJsonRejected = false;
+        try {
+            store.importSaveZip(id, Uri.fromFile(badJson));
+        } catch (IOException expected) {
+            badJsonRejected = true;
+        }
+        if (!badJsonRejected || !"{\\"std\\":\\"live\\"}".equals(val(stdFile)) || !store.listBackups(id).isEmpty()) {
+            throw new AssertionError("Truncated JSON was not rejected cleanly!");
+        }
+
+        // 2. Directory collision in 2nd scope (modded/occupied file vs existing modded/occupied/ dir)
+        // must roll back completely WITHOUT mutating standard/ or creating orphan backups!
+        Map<String, byte[]> conflictEntries = new LinkedHashMap<>();
+        conflictEntries.put("standard/AutoSave.json", "{\\"std\\":\\"changed\\"}".getBytes(StandardCharsets.UTF_8));
+        conflictEntries.put("modded/occupied", "{\\"mod\\":\\"bad\\"}".getBytes(StandardCharsets.UTF_8));
+        File conflictZip = makeZip(new File(base, "conflict.zip"), conflictEntries);
+        boolean conflictRejected = false;
+        try {
+            store.importSaveZip(id, Uri.fromFile(conflictZip));
+        } catch (IOException expected) {
+            conflictRejected = true;
+        }
+        if (!conflictRejected
+                || !"{\\"std\\":\\"live\\"}".equals(val(stdFile))
+                || !"{\\"mod\\":\\"live\\"}".equals(val(modKeep))
+                || !store.listBackups(id).isEmpty()) {
+            throw new AssertionError("Partial ZIP conflict mutated live saves or left backup!");
+        }
+
+        // 3. Single-scope Standard ZIP updates standard/ while preserving modded/!
+        Map<String, byte[]> stdOnlyEntries = new LinkedHashMap<>();
+        stdOnlyEntries.put("standard/AutoSave.json", "{\\"std\\":\\"imported\\"}".getBytes(StandardCharsets.UTF_8));
+        File stdOnlyZip = makeZip(new File(base, "std_only.zip"), stdOnlyEntries);
+        SteaMuxCatalogAndStore.ZipSaveInspection insp = store.inspectSaveZip(Uri.fromFile(stdOnlyZip));
+        if (!insp.hasStandard || insp.hasModded) {
+            throw new AssertionError("Standard-only ZIP inspection flags wrong!");
+        }
+        store.importSaveZip(id, Uri.fromFile(stdOnlyZip));
+        if (!"{\\"std\\":\\"imported\\"}".equals(val(stdFile)) || !"{\\"mod\\":\\"live\\"}".equals(val(modKeep))) {
+            throw new AssertionError("Standard-only ZIP did not preserve modded saves!");
+        }
+
+        // 4. Mod-only verification on Brotato writes active-mods.tsv and rejects missing mod IDs
+        int brotato = SteaMuxCatalogAndStore.APP_BROTATO;
+        Map<String, byte[]> modEntries = new LinkedHashMap<>();
+        modEntries.put("mod_main.gd", "extends Node\\n".getBytes(StandardCharsets.UTF_8));
+        File modZip = makeZip(new File(base, "better_hud.zip"), modEntries);
+        store.importModZip(brotato, Uri.fromFile(modZip));
+        List<SteaMuxCatalogAndStore.ModItem> mods = store.listInstalledMods(brotato);
+        Set<String> validIds = new HashSet<>();
+        validIds.add(mods.get(0).id);
+        if (store.verifyAndSyncSelectedMods(brotato, validIds) != 1) {
+            throw new AssertionError("verifyAndSyncSelectedMods did not verify Brotato mod!");
+        }
+        boolean missingModRejected = false;
+        try {
+            store.verifyAndSyncSelectedMods(brotato, Collections.singleton("non_existent_mod"));
+        } catch (IOException expected) {
+            missingModRejected = true;
+        }
+        if (!missingModRejected) {
+            throw new AssertionError("verifyAndSyncSelectedMods accepted missing mod ID!");
+        }
+
+        // 5. Brotato empty & 2-DLC merge hygiene
+        if (!store.readMergedDlcs(brotato).isEmpty() || store.hasValidBaseGameDepot(brotato)) {
             throw new AssertionError("Empty Brotato falsely marked installed!");
-        }}
-        if (new File(gameDepotDir(APP_BROTATO), MERGED_DLC_MANIFEST_NAME).exists()) {{
-            throw new AssertionError("Empty Brotato created manifest file!");
-        }}
-
-        // Write valid Godot 3.5.3 GDPC v1 headers for Brotato.pck + 2 DLCs (Abyssal + NewDawn)
-        File depot = new File(gameRoot(APP_BROTATO), "depot");
+        }
+        File depot = new File(store.gameRoot(brotato), "depot");
         depot.mkdirs();
-        ByteBuffer hdr = ByteBuffer.allocate(96).order(ByteOrder.LITTLE_ENDIAN);
-        hdr.putInt(0, 0x43504447);
-        hdr.putInt(4, 1);
-        hdr.putInt(8, 3);
-        hdr.putInt(12, 5);
-        hdr.putInt(16, 3);
-        hdr.putInt(84, 42);
-        byte[] validPck = hdr.array();
-        Files.write(new File(depot, "Brotato_Abyssal_Terrors.pck").toPath(), validPck);
-        // DLC alone without Brotato.pck must STILL not mark base game installed!
-        if (hasValidBaseGameDepot(APP_BROTATO)) {{
-            throw new AssertionError("DLC-only folder falsely marked base game installed!");
-        }}
-        Files.write(new File(depot, "Brotato.pck").toPath(), validPck);
-        Files.write(new File(depot, "Brotato_NewDawn_DLC.pck").toPath(), validPck);
-        List<MergedDlcEntry> dlcs = scanAndMergeBrotatoDlcs();
-        if (!hasValidBaseGameDepot(APP_BROTATO) || dlcs.size() != 2) {{
-            throw new AssertionError("Expected valid Brotato base + 2 merged DLCs, got " + dlcs.size());
-        }}
+        byte[] g35 = validGodotPck(1, 3, 5, 3);
+        Files.write(new File(depot, "Brotato_Abyssal_Terrors.pck").toPath(), g35);
+        if (store.hasValidBaseGameDepot(brotato)) {
+            throw new AssertionError("DLC-only folder falsely marked Brotato installed!");
+        }
+        Files.write(new File(depot, "Brotato.pck").toPath(), g35);
+        Files.write(new File(depot, "Brotato_NewDawn_DLC.pck").toPath(), g35);
+        if (!store.hasValidBaseGameDepot(brotato) || store.scanAndMergeBrotatoDlcs().size() != 2) {
+            throw new AssertionError("Brotato base + 2 DLC merge check failed!");
+        }
         System.out.println("brotato_base_and_2dlc_merge=PASS");
-    }}
+    }
 
-    public static void main(String[] args) throws Exception {{
+    public static void main(String[] args) throws Exception {
         File root = new File(args[0]);
-        new AndroidStoreRegressionCheck(new File(root, "c9")).verifyRestoreCase(9, false);
-        new AndroidStoreRegressionCheck(new File(root, "c10_new")).verifyRestoreCase(10, true);
-        new AndroidStoreRegressionCheck(new File(root, "c10_old")).verifyRestoreCase(10, false);
-        new AndroidStoreRegressionCheck(new File(root, "corrupt")).verifyCorruptBackupFailClosed();
-        new AndroidStoreRegressionCheck(new File(root, "acct_dlc")).verifyAccountIsolationAndBrotatoDlcHygiene();
-    }}
-}}
-"""
+        testSts2GameZipProtection(new File(root, "sts2_game"));
+        testRestore10SlotsWithSourcePreserved(new File(root, "r9"), 9, false);
+        testRestore10SlotsWithSourcePreserved(new File(root, "r10_new"), 10, true);
+        testRestore10SlotsWithSourcePreserved(new File(root, "r10_old"), 10, false);
+        testIncompleteAndTamperedBackupsFailClosed(new File(root, "tamper"));
+        testAccountSwitchRaceAndGuestClaim(new File(root, "acct_race"));
+        testSaveImportAtomicityAndModVerify(new File(root, "import_mod"));
+    }
+}
+""",
+        }
+
         with tempfile.TemporaryDirectory(prefix="steamux-android-jdk-test-") as td:
-            java_file = pathlib.Path(td) / "AndroidStoreRegressionCheck.java"
-            java_file.write_text(harness, encoding="utf-8")
-            cproc = subprocess.run([javac_bin, "-encoding", "UTF-8", "-d", td, str(java_file)], capture_output=True, text=True)
+            td_path = pathlib.Path(td)
+            src_dir = td_path / "src"
+            out_dir = td_path / "classes"
+            out_dir.mkdir(parents=True, exist_ok=True)
+
+            java_files: list[str] = []
+            for rel, code in stubs_and_harness.items():
+                target = src_dir / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(code.strip() + "\n", encoding="utf-8")
+                java_files.append(str(target))
+
+            copied_store = src_dir / "com" / "xinna" / "steamux" / "SteaMuxCatalogAndStore.java"
+            copied_store.write_text(store_src.read_text(encoding="utf-8"), encoding="utf-8")
+            java_files.append(str(copied_store))
+
+            cproc = subprocess.run(
+                [javac_bin, "-encoding", "UTF-8", "-d", str(out_dir), *java_files],
+                capture_output=True,
+                text=True,
+            )
             self.assertEqual(cproc.returncode, 0, msg=f"JAVAC STDOUT:\n{cproc.stdout}\nJAVAC STDERR:\n{cproc.stderr}")
-            proc = subprocess.run([java_bin, "-cp", td, "AndroidStoreRegressionCheck", td], capture_output=True, text=True)
+
+            run_data = td_path / "run_data"
+            run_data.mkdir(parents=True, exist_ok=True)
+            proc = subprocess.run(
+                [java_bin, "-cp", str(out_dir), "com.xinna.steamux.AndroidFullRegressionRunner", str(run_data)],
+                capture_output=True,
+                text=True,
+            )
             self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
-            self.assertIn("N=10 pick=oldest currentBackedUp=true", proc.stdout)
-            self.assertIn("PASS", proc.stdout)
+            self.assertIn("sts2_game_zip_protection=PASS", proc.stdout)
+            self.assertIn("N=10 pick=oldest currentBackedUp=true sourcePresent=true", proc.stdout)
+            self.assertIn("incomplete_and_tampered_backup_guard=PASS", proc.stdout)
+            self.assertIn("account_switch_race_and_guest_claim=PASS", proc.stdout)
             self.assertIn("brotato_base_and_2dlc_merge=PASS", proc.stdout)
 
     def test_08_ios_scoped_cloud_apply_and_10slot_oldest_restore(self) -> None:
@@ -498,6 +866,7 @@ public class AndroidStoreRegressionCheck {{
 
         base = REPO_ROOT / "ios" / "sts2-host" / "src"
         mgr_src = (base / "STS2Mobile.FullGame" / "SteaMuxMultiGameManager.cs").read_text(encoding="utf-8")
+        cred_src = (base / "STS2Mobile.Steam" / "Auth" / "SteamCredentialStore.cs").read_text(encoding="utf-8")
 
         def extract_cs_member(needle: str) -> str:
             idx = mgr_src.find(needle)
@@ -514,24 +883,63 @@ public class AndroidStoreRegressionCheck {{
                 elif mgr_src[pos] == "}":
                     depth -= 1
                     if depth == 0:
-                        return mgr_src[idx : pos + 1]
+                        end_pos = pos + 2 if (pos + 1 < len(mgr_src) and mgr_src[pos + 1] == ";") else pos + 1
+                        return mgr_src[idx:end_pos]
             self.fail(f"Unbalanced braces for {needle}")
 
         with tempfile.TemporaryDirectory(prefix="steamux-ios-save-proof-") as td:
             d = pathlib.Path(td)
-            for name in ("SaveBackupStore", "SaveImportStore", "StagedSave", "CloudSaveComparison", "PendingSaveImport"):
+            for name in ("SaveArchive", "SaveBackupStore", "SaveImportStore", "StagedSave", "CloudSaveComparison", "PendingSaveImport"):
                 raw_cs = (base / "STS2Mobile.Platform" / f"{name}.cs").read_text(encoding="utf-8")
                 raw_cs = raw_cs.replace("Convert.ToHexStringLower(", "HexCompat.Lower(")
                 (d / f"{name}.cs").write_text(raw_cs, encoding="utf-8")
+            for name in ("ISecureStorage", "ITokenVault", "ILogger"):
+                (d / f"{name}.cs").write_text((base / "STS2Mobile.Steam" / "Abstractions" / f"{name}.cs").read_text(encoding="utf-8"), encoding="utf-8")
+            (d / "SteamTokenUnavailableException.cs").write_text(
+                (base / "STS2Mobile.Steam" / "Auth" / "SteamTokenUnavailableException.cs").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            json_ctx_src = (base / "STS2Mobile.Steam" / "SteamStorageJsonContext.cs").read_text(encoding="utf-8")
+            # Keep only the SteamProfile/SteamCredentialStore serializer attributes if other types exist in SteamStorageJsonContext
+            (d / "SteamStorageJsonContext.cs").write_text(
+                "using System.Text.Json.Serialization;\nusing STS2Mobile.Steam.Auth;\n"
+                "namespace STS2Mobile.Steam;\n"
+                "[JsonSerializable(typeof(SteamCredentialStore.SteamProfile))]\n"
+                "[JsonSerializable(typeof(SteamCredentialStore.LegacyPayload))]\n"
+                "internal partial class SteamStorageJsonContext : JsonSerializerContext { }\n"
+                if "LegacyPayload" in cred_src
+                else json_ctx_src,
+                encoding="utf-8",
+            )
+            (d / "SteamCredentialStore.cs").write_text(cred_src, encoding="utf-8")
+            (d / "AuthFakes.cs").write_text(
+                "using System;\nusing STS2Mobile.Steam.Abstractions;\n"
+                "public sealed class FakeSec : ISecureStorage {\n"
+                "    public string? Encrypt(string p) => \"enc:\" + p;\n"
+                "    public string? Decrypt(string c) => c.StartsWith(\"enc:\") ? c[4..] : null;\n"
+                "    public void DeleteKey() {}\n"
+                "}\n"
+                "public sealed class FakeVault : ITokenVault {\n"
+                "    public bool Seal(string p, bool l, bool r, string? e, Action<string> commit, out bool locked) { locked = l; commit(\"v:\" + p); return true; }\n"
+                "    public string? Open(string c) => c.StartsWith(\"v:\") ? c[2..] : null;\n"
+                "    public void DeleteKey() {}\n"
+                "}\n"
+                "public sealed class QuietLog : ILogger {\n"
+                "    public void Info(string t, string m, Exception? e = null) {}\n"
+                "    public void Warn(string t, string m, Exception? e = null) {}\n"
+                "    public void Error(string t, string m, Exception? e = null) {}\n"
+                "}\n",
+                encoding="utf-8",
+            )
             (d / "HexCompat.cs").write_text(
                 "namespace STS2Mobile.Platform;\ninternal static class HexCompat { public static string Lower(byte[] b) => System.Convert.ToHexString(b).ToLowerInvariant(); }\n",
                 encoding="utf-8",
             )
 
-            # Extract the save/backup/account methods from SteaMuxMultiGameManager.cs
             mgr_methods = [
                 extract_cs_member("public string CurrentAccountKey"),
                 extract_cs_member("public static string SanitizeAccountKey"),
+                extract_cs_member("public void MigrateFallbackAccountAliasIfNeeded"),
                 extract_cs_member("public string GetGameRoot(uint appId)"),
                 extract_cs_member("public string GetAccountRoot(uint appId)"),
                 extract_cs_member("private string GetSavesRoot(uint appId)"),
@@ -540,11 +948,19 @@ public class AndroidStoreRegressionCheck {{
                 extract_cs_member("public string GetBackupsFolder(uint appId)"),
                 extract_cs_member("public string GetModsFolder(uint appId)"),
                 extract_cs_member("public void EnsureIsolatedFolders(uint appId)"),
+                extract_cs_member("public void ApplyBackupPolicyForGame(uint appId)"),
+                extract_cs_member("public SteaMuxSaveZipInspection InspectSaveZip(uint appId, string archivePath)"),
+                extract_cs_member("public int ImportSaveZip(uint appId, string archivePath, CancellationToken ct = default)"),
+                extract_cs_member("private static readonly HashSet<string> AllowedMultiSaveExtensions"),
+                extract_cs_member("private static readonly HashSet<string> RejectedNonSaveExtensions"),
+                extract_cs_member("private static ValidatedMultiSaveArchive ParseAndValidateMultiGameSaveZip(uint appId, ZipArchive zip, CancellationToken ct)"),
+                extract_cs_member("private static void ValidateAndDryRunMultiSaveEntry(uint appId, ZipArchiveEntry entry, string innerRel, long maxScopeBytes, ref long scopeBytes)"),
                 extract_cs_member("public IReadOnlyList<SteaMuxBackupSlot> ListBackups(uint appId)"),
                 extract_cs_member("public SteaMuxBackupSlot? CreateBackup(uint appId, bool manual)"),
-                extract_cs_member("internal SteaMuxBackupSlot? CreateBackupInternal(uint appId, bool manual, bool pruneOld)"),
-                extract_cs_member("public int RestoreBackup(uint appId, string backupId)"),
+                extract_cs_member("internal SteaMuxBackupSlot? CreateBackupInternal(uint appId, bool manual, bool pruneOld, string? lockedAccountKey = null)"),
+                extract_cs_member("public int RestoreBackup(uint appId, string backupId, CancellationToken ct = default)"),
                 extract_cs_member("public void PruneBackups(uint appId, int maxKeep = MaxBackupSlots, string? protectedBackupId = null)"),
+                extract_cs_member("private void PruneBackupsForAccount(uint appId, string accountKey, int maxKeep = MaxBackupSlots, string? protectedBackupId = null)"),
                 extract_cs_member("private void MigrateLegacyLocalDataIfNeeded(uint appId, string localAcctRoot)"),
                 extract_cs_member("private void RecoverInterruptedDepotSwap(uint appId)"),
                 extract_cs_member("private void RecoverInterruptedSavesSwap(uint appId)"),
@@ -557,21 +973,40 @@ public class AndroidStoreRegressionCheck {{
             multi_cs = (
                 "using System;\nusing System.Collections.Generic;\nusing System.Globalization;\n"
                 "using System.IO;\nusing System.IO.Compression;\nusing System.Linq;\n"
-                "using System.Text.Json;\nusing System.Text.Json.Nodes;\nusing STS2Mobile.Platform;\n"
+                "using System.Threading;\nusing System.Text.Json;\nusing System.Text.Json.Nodes;\n"
+                "using STS2Mobile.Platform;\n"
                 "namespace STS2Mobile.FullGame;\n"
+                "public static class SteaMuxCatalog { public const uint AppSlayTheSpire2 = 2868840; }\n"
+                "public sealed class FakePrefs {\n"
+                "    public bool ModsOn = true;\n"
+                "    public bool IsModsMasterEnabled(uint appId) => ModsOn;\n"
+                "}\n"
                 "public sealed record SteaMuxBackupSlot(string Id, bool IsManual, DateTimeOffset CreatedUtc, int Files, long TotalBytes, SaveBackupEntry? NativeEntry = null);\n"
+                "public sealed record SteaMuxSaveZipInspection(uint AppId, string ArchivePath, int Files, int Profiles, long UncompressedBytes, bool HasModded, bool HasStandard = true);\n"
                 "public sealed class SteaMuxMultiGameManager {\n"
+                "    private sealed record ValidatedMultiSaveEntry(ZipArchiveEntry Entry, string InnerRelative, bool IsModded);\n"
+                "    private sealed record ValidatedMultiSaveArchive(List<ValidatedMultiSaveEntry> Entries, HashSet<string> TopFolders, long TotalBytes, bool HasStandard, bool HasModded);\n"
                 "    private const int MaxBackupSlots = 10;\n"
                 "    private const long MaxSaveArchiveBytes = 128L * 1024 * 1024;\n"
+                "    private const long MaxBackupArchiveBytes = 256L * 1024 * 1024;\n"
+                "    private readonly string _userRoot;\n"
                 "    private readonly string _gamesRoot;\n"
+                "    public readonly FakePrefs _prefs = new();\n"
                 "    private string _currentAccountKey = \"local\";\n"
-                "    public SteaMuxMultiGameManager(string userRootOnDisk) { _gamesRoot = Path.Combine(userRootOnDisk, \"games\"); }\n"
+                "    public SteaMuxMultiGameManager(string userRootOnDisk) { _userRoot = userRootOnDisk; _gamesRoot = Path.Combine(userRootOnDisk, \"games\"); }\n"
+                "    private string ResolveSpire2SavesRoot() => Path.Combine(_userRoot, \"steam\", _currentAccountKey);\n"
                 + "\n\n".join(mgr_methods)
                 + "\n}\n"
             )
             (d / "MultiSaveSubset.cs").write_text(multi_cs, encoding="utf-8")
             (d / "DeviceStorageStub.cs").write_text(
-                "namespace STS2Mobile.Platform;\npublic static class DeviceStorage { public static bool ExcludeFromBackup(string path) => true; }\n",
+                "using System.Collections.Generic;\nnamespace STS2Mobile.Platform;\n"
+                "public static class DeviceStorage {\n"
+                "    public static readonly HashSet<string> Excluded = new();\n"
+                "    public static bool ExcludeFromBackup(string path) { Excluded.Add(path); return true; }\n"
+                "    public static bool IncludeInBackup(string path) { Excluded.Remove(path); return true; }\n"
+                "    public static bool IsExcludedFromBackup(string path) => Excluded.Contains(path);\n"
+                "}\n",
                 encoding="utf-8",
             )
 
@@ -590,10 +1025,12 @@ public class AndroidStoreRegressionCheck {{
 
             (d / "Program.cs").write_text(
                 """
+using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using STS2Mobile.FullGame;
 using STS2Mobile.Platform;
+using STS2Mobile.Steam.Auth;
 
 var tmp = Directory.CreateTempSubdirectory("SM-ios-proof-");
 try
@@ -606,7 +1043,7 @@ try
     Directory.CreateDirectory(Path.GetDirectoryName(stdPath)!);
     Directory.CreateDirectory(Path.GetDirectoryName(modPath)!);
 
-    // S1-A: Default unscoped Stage + Apply (exact Xinna repro!) -> Standard updated, Modded untouched!
+    // S1-A & S1-B: Cloud SaveImportStore Standard/Modded isolation + sidecar preservation
     File.WriteAllText(stdPath, "STD");
     File.WriteAllText(modPath, "MOD");
     File.WriteAllText(modSidecar, "SIDECAR");
@@ -618,7 +1055,6 @@ try
     Console.WriteLine($"S1-A unscoped/Standard apply: std={File.ReadAllText(stdPath)} mod={File.ReadAllText(modPath)} {(s1a ? "PASS" : "FAIL")}");
     failed |= !s1a;
 
-    // S1-B: Explicit Modded targetSet Stage + Apply -> Modded updated, Standard & sidecar untouched!
     File.WriteAllText(stdPath, "STD_KEEP");
     File.WriteAllText(modPath, "MOD_OLD");
     byte[] cloudMod = Encoding.UTF8.GetBytes("CLOUD_MOD");
@@ -628,7 +1064,130 @@ try
     Console.WriteLine($"S1-B Modded-only apply: std={File.ReadAllText(stdPath)} mod={File.ReadAllText(modPath)} {(s1b ? "PASS" : "FAIL")}");
     failed |= !s1b;
 
-    // S2: 9-slot oldest, 10-slot newest, AND 10-slot oldest restore + corrupt fail-closed + Account A/B isolation!
+    // Z1: STS2 SaveArchive.Import single-scope Standard-only and Modded-only ZIPs preserve unselected scope & mod_cfg.json
+    string z1UserRoot = Path.Combine(tmp.FullName, "z1_sts2");
+    string z1AcctDir = Path.Combine(z1UserRoot, "steam", acct);
+    string z1Std = Path.Combine(z1AcctDir, relName);
+    string z1Mod = Path.Combine(z1AcctDir, "modded", relName);
+    string z1Side = Path.Combine(z1AcctDir, "modded", "mod_cfg.json");
+    Directory.CreateDirectory(Path.GetDirectoryName(z1Std)!);
+    Directory.CreateDirectory(Path.GetDirectoryName(z1Mod)!);
+    File.WriteAllText(z1Std, "STD_ORIG");
+    File.WriteAllText(z1Mod, "MOD_ORIG");
+    File.WriteAllText(z1Side, "SIDE_ORIG");
+
+    string stdZip = Path.Combine(tmp.FullName, "std_only.zip");
+    using (var z = ZipFile.Open(stdZip, ZipArchiveMode.Create))
+    {
+        using var w = new StreamWriter(z.CreateEntry(relName).Open());
+        w.Write("STD_NEW");
+    }
+    var stdInsp = SaveArchive.Inspect(stdZip);
+    SaveArchive.Import(z1UserRoot, acct, stdZip, DateTime.UtcNow);
+    bool z1StdOk = stdInsp.HasStandard && !stdInsp.HasModded
+        && File.ReadAllText(z1Std) == "STD_NEW"
+        && File.ReadAllText(z1Mod) == "MOD_ORIG"
+        && File.ReadAllText(z1Side) == "SIDE_ORIG";
+
+    string modZip = Path.Combine(tmp.FullName, "mod_only.zip");
+    using (var z = ZipFile.Open(modZip, ZipArchiveMode.Create))
+    {
+        using var w = new StreamWriter(z.CreateEntry("modded/" + relName).Open());
+        w.Write("MOD_NEW");
+    }
+    var modInsp = SaveArchive.Inspect(modZip);
+    SaveArchive.Import(z1UserRoot, acct, modZip, DateTime.UtcNow.AddSeconds(2));
+    bool z1ModOk = !modInsp.HasStandard && modInsp.HasModded
+        && File.ReadAllText(z1Std) == "STD_NEW"
+        && File.ReadAllText(z1Mod) == "MOD_NEW"
+        && File.ReadAllText(z1Side) == "SIDE_ORIG";
+    Console.WriteLine($"Z1 STS2 scoped import: stdOnly={z1StdOk} modOnly={z1ModOk} {((z1StdOk && z1ModOk) ? "PASS" : "FAIL")}");
+    failed |= !(z1StdOk && z1ModOk);
+
+    // Z2: Brotato flat unprefixed save ZIP with Mods ON previews Standard & writes Standard, and README.txt is rejected!
+    string z2Root = Path.Combine(tmp.FullName, "z2_brotato");
+    var z2Mgr = new SteaMuxMultiGameManager(z2Root) { CurrentAccountKey = acct };
+    z2Mgr._prefs.ModsOn = true;
+    z2Mgr.EnsureIsolatedFolders(1942280u);
+    string bStd = Path.Combine(z2Mgr.GetSavesFolder(1942280u, false), "orig.save");
+    string bMod = Path.Combine(z2Mgr.GetSavesFolder(1942280u, true), "mod_keep.save");
+    File.WriteAllText(bStd, "B_STD_ORIG");
+    File.WriteAllText(bMod, "B_MOD_KEEP");
+
+    // Verify iCloud backup policy excludes ONLY depot & mods, NOT gameRoot or saves!
+    bool backupPolicyOk = !DeviceStorage.IsExcludedFromBackup(z2Mgr.GetSavesFolder(1942280u, false))
+        && !DeviceStorage.IsExcludedFromBackup(z2Mgr.GetGameRoot(1942280u))
+        && DeviceStorage.IsExcludedFromBackup(z2Mgr.GetDepotFolder(1942280u))
+        && DeviceStorage.IsExcludedFromBackup(z2Mgr.GetModsFolder(1942280u));
+    failed |= !backupPolicyOk;
+
+    string readmeZip = Path.Combine(tmp.FullName, "readme_only.zip");
+    using (var z = ZipFile.Open(readmeZip, ZipArchiveMode.Create))
+    {
+        using var w = new StreamWriter(z.CreateEntry("README.txt").Open());
+        w.Write("not a save");
+    }
+    bool readmeRejected = false;
+    try { z2Mgr.ImportSaveZip(1942280u, readmeZip); } catch (InvalidDataException) { readmeRejected = true; }
+    bool z2ReadmeOk = readmeRejected && z2Mgr.ListBackups(1942280u).Count == 0 && File.ReadAllText(bMod) == "B_MOD_KEEP";
+
+    string flatZip = Path.Combine(tmp.FullName, "flat_save.zip");
+    using (var z = ZipFile.Open(flatZip, ZipArchiveMode.Create))
+    {
+        using var w = new StreamWriter(z.CreateEntry("test.save").Open());
+        w.Write("FLAT_STD");
+    }
+    var flatInsp = z2Mgr.InspectSaveZip(1942280u, flatZip);
+    z2Mgr.ImportSaveZip(1942280u, flatZip);
+    bool z2FlatOk = flatInsp.HasStandard && !flatInsp.HasModded
+        && File.ReadAllText(Path.Combine(z2Mgr.GetSavesFolder(1942280u, false), "test.save")) == "FLAT_STD"
+        && File.ReadAllText(bMod) == "B_MOD_KEEP";
+    Console.WriteLine($"Z2 Brotato flat+README guard: readmeOk={z2ReadmeOk} flatOk={z2FlatOk} backupPolicyOk={backupPolicyOk} {((z2ReadmeOk && z2FlatOk && backupPolicyOk) ? "PASS" : "FAIL")}");
+    failed |= !(z2ReadmeOk && z2FlatOk && backupPolicyOk);
+
+    // Z3: 65 MiB standard + 65 MiB modded (130 MiB combined) backup AND restore roundtrip succeeds!
+    string z3Root = Path.Combine(tmp.FullName, "z3_130mb");
+    var z3Mgr = new SteaMuxMultiGameManager(z3Root) { CurrentAccountKey = acct };
+    z3Mgr.EnsureIsolatedFolders(413150u);
+    string s65 = Path.Combine(z3Mgr.GetSavesFolder(413150u, false), "std65.bin");
+    string m65 = Path.Combine(z3Mgr.GetSavesFolder(413150u, true), "mod65.bin");
+    byte[] buf65 = new byte[65 * 1024 * 1024];
+    buf65[0] = 0x5A; buf65[^1] = 0x33;
+    File.WriteAllBytes(s65, buf65);
+    File.WriteAllBytes(m65, buf65);
+    var slot130 = z3Mgr.CreateBackup(413150u, true)!;
+    File.WriteAllText(s65, "CHANGED");
+    int restoredFiles = z3Mgr.RestoreBackup(413150u, slot130.Id);
+    bool z3Ok = restoredFiles == 2 && new FileInfo(s65).Length == buf65.Length && new FileInfo(m65).Length == buf65.Length;
+    Console.WriteLine($"Z3 130MiB dual-scope backup+restore: files={restoredFiles} {(z3Ok ? "PASS" : "FAIL")}");
+    failed |= !z3Ok;
+
+    // Account cold-restart continuity for non-STS2 owner + fallback alias migration!
+    string credDir = Path.Combine(tmp.FullName, "cred_dir");
+    Directory.CreateDirectory(credDir);
+    var sec = new FakeSec();
+    var vlt = new FakeVault();
+    var log = new QuietLog();
+    var c1 = new SteamCredentialStore(credDir, sec, vlt, log);
+    c1.Load();
+    c1.Save("test_reviewer", "refresh-tok");
+    c1.RecordAccountIdentity(76561198012345678UL);
+    c1.ForgetOwnership();
+    var cCold = new SteamCredentialStore(credDir, sec, vlt, log);
+    cCold.Load();
+    bool acctColdOk = cCold.HasCredentials && !cCold.OwnershipConfirmed && cCold.SteamId == null && cCold.AccountSteamId == 76561198012345678UL;
+
+    string migRoot = Path.Combine(tmp.FullName, "mig");
+    var migMgr = new SteaMuxMultiGameManager(migRoot) { CurrentAccountKey = "test_reviewer" };
+    migMgr.EnsureIsolatedFolders(413150u);
+    File.WriteAllText(Path.Combine(migMgr.GetSavesFolder(413150u, false), "farm.save"), "PRE_RC3_SAVE");
+    migMgr.CurrentAccountKey = "76561198012345678";
+    migMgr.MigrateFallbackAccountAliasIfNeeded("76561198012345678", "test_reviewer");
+    bool migOk = File.ReadAllText(Path.Combine(migMgr.GetSavesFolder(413150u, false), "farm.save")) == "PRE_RC3_SAVE";
+    Console.WriteLine($"Account cold-restart & alias migration: coldOk={acctColdOk} migOk={migOk} {((acctColdOk && migOk) ? "PASS" : "FAIL")}");
+    failed |= !(acctColdOk && migOk);
+
+    // S2: 9-slot oldest, 10-slot newest, AND 10-slot oldest restore + Account B isolation!
     foreach (var (n, pickNewest, appId) in new[] { (9, false, 413150u), (10, true, 1942280u), (10, false, 1942280u) })
     {
         string caseRoot = Path.Combine(tmp.FullName, $"case_{n}_{pickNewest}");
@@ -647,11 +1206,11 @@ try
         string expected = pickNewest ? $"SAVE-{n}" : "SAVE-1";
         mgr.RestoreBackup(appId, chosen.Id);
         var afterSlots = mgr.ListBackups(appId);
-        bool ok = File.ReadAllText(saveFile) == expected && afterSlots.Count <= 10;
+        bool sourcePresent = afterSlots.Any(s => s.Id == chosen.Id);
+        bool ok = File.ReadAllText(saveFile) == expected && afterSlots.Count <= 10 && sourcePresent;
         Console.WriteLine($"S2 N={n} pick={(pickNewest ? "newest" : "oldest")} active={File.ReadAllText(saveFile)} expected={expected} slotsAfter={afterSlots.Count} {(ok ? "PASS" : "FAIL")}");
         failed |= !ok;
 
-        // Account B must NOT see Account A's saves or backups!
         mgr.CurrentAccountKey = "acct_beta";
         bool isolated = mgr.ListBackups(appId).Count == 0 && !File.Exists(Path.Combine(mgr.GetSavesFolder(appId, false), "demo.txt"));
         failed |= !isolated;
@@ -671,6 +1230,10 @@ finally
             self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
             self.assertIn("S1-A unscoped/Standard apply: std=CLOUD_STD mod=MOD PASS", proc.stdout)
             self.assertIn("S1-B Modded-only apply: std=STD_KEEP mod=CLOUD_MOD PASS", proc.stdout)
+            self.assertIn("Z1 STS2 scoped import: stdOnly=True modOnly=True PASS", proc.stdout)
+            self.assertIn("Z2 Brotato flat+README guard: readmeOk=True flatOk=True backupPolicyOk=True PASS", proc.stdout)
+            self.assertIn("Z3 130MiB dual-scope backup+restore: files=2 PASS", proc.stdout)
+            self.assertIn("Account cold-restart & alias migration: coldOk=True migOk=True PASS", proc.stdout)
             self.assertIn("S2 N=10 pick=oldest active=SAVE-1 expected=SAVE-1 slotsAfter=10 PASS", proc.stdout)
 
 

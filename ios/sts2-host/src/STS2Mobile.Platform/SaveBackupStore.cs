@@ -88,9 +88,10 @@ public sealed class SaveBackupStore
     /// Restores <paramref name="backupId"/> for <paramref name="account"/> after backing up the
     /// current live saves to <c>&lt;stamp&gt;-before-restore</c>.
     /// </summary>
-    public RestoreResult Restore(string account, string backupId, DateTime utc)
+    public RestoreResult Restore(string account, string backupId, DateTime utc, CancellationToken cancellationToken = default)
     {
         ValidateAccount(account);
+        cancellationToken.ThrowIfCancellationRequested();
         string backupDir = ResolveBackupDirectory(backupId);
         var entry = Inspect(backupDir, backupId, account)
             ?? throw new FileNotFoundException($"Save backup '{backupId}' was not found for this account.");
@@ -99,7 +100,9 @@ public sealed class SaveBackupStore
         RecoverInterruptedRestore(savesDir);
         if (entry.Kind == SaveBackupKind.BeforeModdedSync)
             RecoverInterruptedRestore(Path.Combine(savesDir, ModdedDirectory));
+        cancellationToken.ThrowIfCancellationRequested();
         string? safetyId = CreateAccountBackup(account, savesDir, "-before-restore", utc);
+        cancellationToken.ThrowIfCancellationRequested();
         int restored;
         switch (entry.Kind)
         {

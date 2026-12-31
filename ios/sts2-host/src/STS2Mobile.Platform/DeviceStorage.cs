@@ -11,6 +11,8 @@ public static unsafe class DeviceStorage
     private const string FreeBytesOverride = "STS2_FREE_BYTES";
     private static readonly delegate* unmanaged<long> FreeFunction = (delegate* unmanaged<long>)NativeExports.Find("sts2_files_free_bytes");
     private static readonly delegate* unmanaged<byte*, int> ExcludeFunction = (delegate* unmanaged<byte*, int>)NativeExports.Find("sts2_files_exclude_from_backup");
+    private static readonly delegate* unmanaged<byte*, int> IncludeFunction = (delegate* unmanaged<byte*, int>)NativeExports.Find("sts2_files_include_in_backup");
+    private static readonly delegate* unmanaged<byte*, int> IsExcludedFunction = (delegate* unmanaged<byte*, int>)NativeExports.Find("sts2_files_is_excluded_from_backup");
     private static readonly delegate* unmanaged<byte*> CachesDirFunction = (delegate* unmanaged<byte*>)NativeExports.Find("sts2_files_caches_dir");
     private static readonly delegate* unmanaged<byte*> BundleIdFunction = (delegate* unmanaged<byte*>)NativeExports.Find("sts2_files_bundle_id");
 
@@ -28,6 +30,28 @@ public static unsafe class DeviceStorage
         if (ExcludeFunction == null) return false;
         nint path = Marshal.StringToCoTaskMemUTF8(folder);
         try { return ExcludeFunction((byte*)path) != 0; }
+        finally { Marshal.FreeCoTaskMem(path); }
+    }
+
+    /// <summary>Ensures a folder (such as local save/backup roots) is explicitly included in device backups.</summary>
+    public static bool IncludeInBackup(string folder)
+    {
+        if (IncludeFunction == null) return false;
+        nint path = Marshal.StringToCoTaskMemUTF8(folder);
+        try { return IncludeFunction((byte*)path) != 0; }
+        finally { Marshal.FreeCoTaskMem(path); }
+    }
+
+    /// <summary>Queries iOS NSURLIsExcludedFromBackupKey for <paramref name="folder"/>; null off iOS or if unreadable.</summary>
+    public static bool? IsExcludedFromBackup(string folder)
+    {
+        if (IsExcludedFunction == null) return null;
+        nint path = Marshal.StringToCoTaskMemUTF8(folder);
+        try
+        {
+            int rc = IsExcludedFunction((byte*)path);
+            return rc < 0 ? null : rc != 0;
+        }
         finally { Marshal.FreeCoTaskMem(path); }
     }
 

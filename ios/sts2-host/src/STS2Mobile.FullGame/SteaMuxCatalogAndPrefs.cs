@@ -263,6 +263,7 @@ public sealed class SteaMuxSelfUpdater
                 HasUpdate != nextHasUpdate ||
                 !string.Equals(LatestVersion, nextLatest, StringComparison.Ordinal) ||
                 !string.Equals(ReleaseTag, nextTag, StringComparison.Ordinal) ||
+                !string.Equals(RouteLabel, nextRoute, StringComparison.Ordinal) ||
                 !string.Equals(Message, nextMsg, StringComparison.Ordinal);
 
             State = nextState;
@@ -274,6 +275,8 @@ public sealed class SteaMuxSelfUpdater
                 RouteLabel = "待检测（优先 CNB 国内源）";
             else if (nextState == "checking")
                 RouteLabel = "正在探测双源...";
+            else if (nextState == "error")
+                RouteLabel = "更新源连接失败";
             else if (!string.IsNullOrEmpty(nextRoute))
                 RouteLabel = nextRoute;
             PreferCnb = nextPreferCnb;

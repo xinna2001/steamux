@@ -97,19 +97,42 @@ public static class SteamBuilds
         foreach (var (dlcAppId, depotId, manifestId) in candidates)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            try
+            SteamApps.DepotKeyCallback? keyRes = null;
+            Exception? lastQueryError = null;
+            for (int attempt = 1; attempt <= 2; attempt++)
             {
-                // Steam's authoritative license gate for DLC depots is GetDepotDecryptionKey(depotId, baseAppId):
-                // owned DLCs return EResult.OK + 32-byte AES key; unowned DLCs return AccessDenied.
-                var keyRes = await connection.Apps.GetDepotDecryptionKey(depotId, baseAppId).ToTask().WaitAsync(cancellationToken).ConfigureAwait(false);
-                if (keyRes.Result == EResult.OK && keyRes.DepotKey is { Length: > 0 })
+                cancellationToken.ThrowIfCancellationRequested();
+                try
                 {
-                    owned.Add(new OwnedDlcDepot(baseAppId, dlcAppId, depotId, branch, manifestId));
+                    keyRes = await connection.Apps.GetDepotDecryptionKey(depotId, baseAppId).ToTask().WaitAsync(cancellationToken).ConfigureAwait(false);
+                    if (keyRes.Result is EResult.Timeout or EResult.ServiceUnavailable or EResult.TryAnotherCM or EResult.Busy)
+                    {
+                        lastQueryError = new TimeoutException($"Steam DLC key check returned transient status {keyRes.Result} for depot {depotId}.");
+                        keyRes = null;
+                        if (attempt < 2)
+                            await Task.Delay(TimeSpan.FromSeconds(1), cancellationToken).ConfigureAwait(false);
+                        continue;
+                    }
+                    lastQueryError = null;
+                    break;
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException && !cancellationToken.IsCancellationRequested)
+                {
+                    lastQueryError = ex;
+                    if (attempt < 2)
+                        await Task.Delay(TimeSpan.FromSeconds(1), cancellationToken).ConfigureAwait(false);
                 }
             }
-            catch (Exception) when (!cancellationToken.IsCancellationRequested)
+
+            if (lastQueryError != null || keyRes == null)
             {
-                // Unowned or inaccessible optional DLC never blocks base game installation.
+                // Never treat a network/timeout DLC query failure as "player lost DLC ownership", which could overwrite a merged-DLC depot!
+                throw new IOException($"查询 DLC (#{dlcAppId}) 授权超时或连接中断，已中止覆盖以保护现有 DLC 数据，请稍后重试。", lastQueryError);
+            }
+
+            if (keyRes.Result == EResult.OK && keyRes.DepotKey is { Length: > 0 })
+            {
+                owned.Add(new OwnedDlcDepot(baseAppId, dlcAppId, depotId, branch, manifestId));
             }
         }
         return owned;

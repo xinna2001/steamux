@@ -432,6 +432,28 @@ public sealed class SignOutTests : IDisposable
         Assert.True(reread.HasCredentials);
         Assert.False(reread.OwnershipConfirmed);
         Assert.Null(reread.PersonaName);
+        Assert.Equal(Player, reread.AccountSteamId);
+    }
+
+    [Fact]
+    public void NonOwnerAccountIdentityPersistsAcrossColdRestartUntilReplacedOrDeleted()
+    {
+        var store = Store();
+        store.Save("stardew_only", "refresh-token");
+        Assert.True(store.RecordAccountIdentity(Player));
+        Assert.False(store.OwnershipConfirmed);
+        Assert.Null(store.SteamId);
+        Assert.Equal(Player, store.AccountSteamId);
+
+        var cold = Store();
+        Assert.True(cold.HasCredentials);
+        Assert.False(cold.OwnershipConfirmed);
+        Assert.Null(cold.SteamId);
+        Assert.Equal(Player, cold.AccountSteamId);
+
+        cold.Save("another_user", "other-token");
+        Assert.Null(cold.AccountSteamId);
+        Assert.Null(Store().AccountSteamId);
     }
 
     [Fact]

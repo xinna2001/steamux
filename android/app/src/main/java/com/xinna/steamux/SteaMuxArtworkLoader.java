@@ -119,9 +119,23 @@ public final class SteaMuxArtworkLoader {
                     if (cropKeyPct > 0 && baseBmp.getHeight() > 32 && baseBmp.getWidth() > 32) {
                         int bw = baseBmp.getWidth();
                         int bh = baseBmp.getHeight();
-                        int side = Math.max(16, Math.min(bh, Math.round(bw * 0.84f)));
+                        float sideScale = (appId == SteaMuxCatalogAndStore.APP_DST) ? 0.80f : 0.82f;
+                        int side = Math.max(16, Math.min(bh, Math.round(bw * sideScale)));
                         int xOff = Math.max(0, (bw - side) / 2);
-                        int yOff = Math.max(0, Math.min(bh - side, Math.round((bh - side) * 0.86f)));
+                        // Per-game squircle framing so no game's English logo is half-chopped on top/bottom edges:
+                        // - Brotato, Stardew & DST have upper title banners -> bottom-anchor (vWeight = 1.0f)
+                        // - Card Survival has a bottom title banner -> top-anchor (vWeight = 0.08f)
+                        final float vWeight;
+                        if (appId == SteaMuxCatalogAndStore.APP_CARD_SURVIVAL) {
+                            vWeight = 0.08f;
+                        } else if (appId == SteaMuxCatalogAndStore.APP_BROTATO
+                                || appId == SteaMuxCatalogAndStore.APP_STARDEW
+                                || appId == SteaMuxCatalogAndStore.APP_DST) {
+                            vWeight = 1.0f;
+                        } else {
+                            vWeight = 0.5f;
+                        }
+                        int yOff = Math.max(0, Math.min(bh - side, Math.round((bh - side) * vWeight)));
                         result = Bitmap.createBitmap(baseBmp, xOff, yOff, side, side);
                     } else {
                         result = baseBmp;

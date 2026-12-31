@@ -13,7 +13,8 @@ public sealed record SaveArchiveInspection(
     int FinishedRuns,
     long UncompressedBytes,
     bool HasModded,
-    string? ArchiveAccount);
+    string? ArchiveAccount,
+    bool HasStandard = true);
 
 /// <summary>Outcome of importing a validated save archive after creating a safety backup.</summary>
 public sealed record SaveImportArchiveResult(int FilesImported, string? SafetyBackupId);
@@ -44,7 +45,7 @@ public static class SaveArchive
 
     private sealed record ValidatedEntry(ZipArchiveEntry Entry, string RelativePath, bool IsModded, bool IsStandardImportable);
 
-    private sealed record ValidatedArchive(List<ValidatedEntry> Entries, string? ArchiveAccount, bool HasModded);
+    private sealed record ValidatedArchive(List<ValidatedEntry> Entries, string? ArchiveAccount, bool HasModded, bool HasStandard);
 
     /// <summary>
     /// Creates a dated <c>.zip</c> of <paramref name="account"/>'s local saves in <paramref name="outputFolder"/>,
@@ -136,16 +137,16 @@ public static class SaveArchive
         }
 
         var (profiles, runs) = SummarizeProfilesAndRuns(validated.Entries);
-        return new SaveArchiveInspection(validated.Entries.Count, profiles, runs, actualBytes, validated.HasModded, validated.ArchiveAccount);
+        return new SaveArchiveInspection(validated.Entries.Count, profiles, runs, actualBytes, validated.HasModded, validated.ArchiveAccount, validated.HasStandard);
     }
 
     /// <summary>
     /// Validates and extracts <paramref name="archivePath"/> into <paramref name="account"/>'s live save
-    /// folder after creating a <c>-before-import</c> safety backup. Preserves device-only settings files
-    /// and rolls back live saves if replacing fails.
+    /// folder after creating a <c>-before-import</c> safety backup. Preserves unselected save scopes,
+    /// mod sidecar configuration files, and device-only settings files, rolling back live saves if replacing fails.
     /// </summary>
-    public static SaveImportArchiveResult Import(string userRoot, string account, string archivePath, DateTime utc) =>
-        Import(userRoot, account, archivePath, utc, DefaultMaxEntries, DefaultMaxUncompressedBytes, beforeSwap: null);
+    public static SaveImportArchiveResult Import(string userRoot, string account, string archivePath, DateTime utc, CancellationToken cancellationToken = default) =>
+        Import(userRoot, account, archivePath, utc, DefaultMaxEntries, DefaultMaxUncompressedBytes, beforeSwap: null, cancellationToken);
 
     internal static SaveImportArchiveResult Import(
         string userRoot,
@@ -154,9 +155,11 @@ public static class SaveArchive
         DateTime utc,
         int maxEntries,
         long maxBytes,
-        Action? beforeSwap = null)
+        Action? beforeSwap = null,
+        CancellationToken cancellationToken = default)
     {
         ValidateAccount(account);
+        cancellationToken.ThrowIfCancellationRequested();
         string root = Path.GetFullPath(userRoot);
         string savesDir = Path.Combine(root, SavesFolder, account);
 
@@ -173,20 +176,69 @@ public static class SaveArchive
                 if (existing != null) keptSettings[deviceFile] = File.ReadAllBytes(existing);
             }
 
+            var incomingPaths = new HashSet<string>(
+                validated.Entries.Select(e => e.RelativePath),
+                StringComparer.OrdinalIgnoreCase);
+
+            // Preserve any save scope (Standard vs Modded) NOT included in the archive, as well as
+            // non-profile mod configuration sidecars (e.g. modded/mod_cfg.json) unless explicitly in the archive.
+            if (SaveBackupStore.TryGetRealDirectory(savesDir) != null)
+            {
+                foreach (FileInfo existing in SaveBackupStore.EnumerateRegularFiles(savesDir))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    string rel = Path.GetRelativePath(savesDir, existing.FullName).Replace(Path.DirectorySeparatorChar, '/');
+                    if (IsDeviceSetting(rel) || incomingPaths.Contains(rel)) continue;
+
+                    bool existingIsModded = rel.StartsWith(ModdedDirectory + "/", StringComparison.OrdinalIgnoreCase);
+                    bool keepExisting = false;
+                    if (existingIsModded)
+                    {
+                        if (!validated.HasModded)
+                        {
+                            keepExisting = true;
+                        }
+                        else
+                        {
+                            string innerRel = rel[(ModdedDirectory.Length + 1)..];
+                            if (!SaveImportStore.IsProfileFile(innerRel)
+                                && !innerRel.Equals("profile.save.backup", StringComparison.OrdinalIgnoreCase))
+                            {
+                                keepExisting = true;
+                            }
+                        }
+                    }
+                    else if (!validated.HasStandard)
+                    {
+                        keepExisting = true;
+                    }
+
+                    if (keepExisting)
+                    {
+                        string preservedDest = Path.Combine(staging, rel.Replace('/', Path.DirectorySeparatorChar));
+                        Directory.CreateDirectory(Path.GetDirectoryName(preservedDest)!);
+                        File.Copy(existing.FullName, preservedDest, overwrite: true);
+                        File.SetLastWriteTimeUtc(preservedDest, existing.LastWriteTimeUtc);
+                    }
+                }
+            }
+
             string stagingRootWithSep = Path.GetFullPath(staging).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
             long actualBytes = 0;
             byte[] buffer = new byte[16 * 1024];
             foreach (var item in validated.Entries)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 string dest = Path.GetFullPath(Path.Combine(staging, item.RelativePath.Replace('/', Path.DirectorySeparatorChar)));
                 if (!dest.StartsWith(stagingRootWithSep, StringComparison.Ordinal))
                     throw new InvalidDataException($"The zip entry escapes the save folder ({item.RelativePath}).");
                 Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
                 using (Stream source = item.Entry.Open())
-                using (var output = new FileStream(dest, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                using (var output = new FileStream(dest, FileMode.Create, FileAccess.Write, FileShare.None))
                 {
                     while (true)
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
                         int read = source.Read(buffer, 0, buffer.Length);
                         if (read == 0) break;
                         if (read > maxBytes - actualBytes)
@@ -202,11 +254,16 @@ public static class SaveArchive
             foreach (var (deviceFile, bytes) in keptSettings)
                 File.WriteAllBytes(Path.Combine(staging, deviceFile), bytes);
 
+            cancellationToken.ThrowIfCancellationRequested();
             // Create the safety backup only after all entries have extracted into staging without an error,
             // immediately before the atomic swap touches live saves.
             safetyBackupId = new SaveBackupStore(root).CreateSafetyBackup(account, utc, "-before-import");
             return validated.Entries.Count;
-        }, beforeSwap);
+        }, () =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            beforeSwap?.Invoke();
+        });
 
         return new SaveImportArchiveResult(imported, safetyBackupId);
     }
@@ -288,6 +345,7 @@ public static class SaveArchive
         var entries = new List<ValidatedEntry>();
         bool hasCoreSave = false;
         bool hasModded = false;
+        bool hasStandard = false;
 
         foreach (var (entry, fullPath) in rawFiles)
         {
@@ -304,6 +362,7 @@ public static class SaveArchive
             if (isDeviceSettings) continue;
 
             if (isModded) hasModded = true;
+            else hasStandard = true;
             if (isCoreSave) hasCoreSave = true;
             entries.Add(new ValidatedEntry(entry, rel, isModded, !isModded && SaveImportStore.IsImportable(rel)));
         }
@@ -311,7 +370,7 @@ public static class SaveArchive
         if (!hasCoreSave || entries.Count == 0)
             throw new InvalidDataException("The zip does not contain Slay the Spire 2 save files.");
 
-        return new ValidatedArchive(entries, archiveAccount, hasModded);
+        return new ValidatedArchive(entries, archiveAccount, hasModded, hasStandard);
     }
 
     private static (string Prefix, string? Account) DetectPrefix(List<(ZipArchiveEntry Entry, string Path)> files)

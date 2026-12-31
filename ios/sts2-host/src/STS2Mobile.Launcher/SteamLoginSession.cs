@@ -121,6 +121,11 @@ public sealed class SteamLoginSession : IDisposable
     /// <summary>The account's Steam ID: the one kept when Steam confirmed the sign-in owns the game, so no connection is needed.</summary>
     public ulong SteamId => _credentials.SteamId ?? LiveSteamId ?? _authenticatedSteamId ?? throw new InvalidOperationException("No authenticated Steam ID.");
 
+    /// <summary>
+    /// Stable authenticated Steam ID for multi-game save/backup folders across cold restarts, even when the account does not own Slay the Spire 2.
+    /// </summary>
+    public ulong? AuthenticatedAccountSteamId => _credentials.AccountSteamId ?? LiveSteamId ?? _authenticatedSteamId;
+
     private ulong? LiveSteamId =>
         _connection != null &&
         string.Equals(_connectedAccountName, _credentials.AccountName, StringComparison.OrdinalIgnoreCase) &&
@@ -278,8 +283,13 @@ public sealed class SteamLoginSession : IDisposable
         }
         if (!owns)
         {
-            // For example a refund: this sign-in no longer starts the game without asking Steam.
+            // For example a refund: this sign-in no longer starts the game without asking Steam, while retaining stable account ID for other games.
             _credentials.ForgetOwnership();
+            if (LiveSteamId is { } nonOwnerSid)
+            {
+                _authenticatedSteamId = nonOwnerSid;
+                _credentials.RecordAccountIdentity(nonOwnerSid);
+            }
             throw new UnauthorizedAccessException("The signed-in Steam account does not own Slay the Spire 2.");
         }
         ulong steamId = LiveSteamId ?? throw new InvalidOperationException("Steam did not provide an authenticated account identity.");
@@ -380,9 +390,14 @@ public sealed class SteamLoginSession : IDisposable
             _authenticatedSteamId = sid;
             _authenticatedPersonaName = _connection?.PersonaName;
             if (ownsSts2)
+            {
                 _credentials.RecordOwnership(sid, _connection!.PersonaName);
+            }
             else
+            {
                 _credentials.ForgetOwnership();
+                _credentials.RecordAccountIdentity(sid);
+            }
         }
     }
 

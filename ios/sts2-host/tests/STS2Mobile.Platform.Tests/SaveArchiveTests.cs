@@ -235,6 +235,37 @@ public sealed class SaveArchiveTests : IDisposable
         Assert.False(Directory.Exists(Path.Combine(_sandbox, $"steam/{Account}.restore-previous")));
     }
 
+    [Fact]
+    public void SingleScopeImportsPreserveUnselectedScopeAndModSidecars()
+    {
+        Put($"steam/{Account}/modded/mod_cfg.json", "SIDE");
+        string standardOnlyZip = WriteZip("standard-only.zip", [
+            ("profile1/saves/progress.save", "ZIP_STD", 0),
+        ]);
+        var stdInspect = SaveArchive.Inspect(standardOnlyZip);
+        Assert.True(stdInspect.HasStandard);
+        Assert.False(stdInspect.HasModded);
+
+        var stdRes = SaveArchive.Import(_sandbox, Account, standardOnlyZip, new DateTime(2026, 12, 31, 1, 0, 0, DateTimeKind.Utc));
+        Assert.NotNull(stdRes.SafetyBackupId);
+        Assert.Equal("ZIP_STD", Read($"steam/{Account}/profile1/saves/progress.save"));
+        Assert.Equal("live modded", Read($"steam/{Account}/modded/profile1/saves/progress.save"));
+        Assert.Equal("SIDE", Read($"steam/{Account}/modded/mod_cfg.json"));
+
+        string moddedOnlyZip = WriteZip("modded-only.zip", [
+            ("modded/profile1/saves/progress.save", "ZIP_MOD", 0),
+        ]);
+        var modInspect = SaveArchive.Inspect(moddedOnlyZip);
+        Assert.False(modInspect.HasStandard);
+        Assert.True(modInspect.HasModded);
+
+        var modRes = SaveArchive.Import(_sandbox, Account, moddedOnlyZip, new DateTime(2026, 12, 31, 1, 5, 0, DateTimeKind.Utc));
+        Assert.NotNull(modRes.SafetyBackupId);
+        Assert.Equal("ZIP_STD", Read($"steam/{Account}/profile1/saves/progress.save"));
+        Assert.Equal("ZIP_MOD", Read($"steam/{Account}/modded/profile1/saves/progress.save"));
+        Assert.Equal("SIDE", Read($"steam/{Account}/modded/mod_cfg.json"));
+    }
+
     private void AssertLiveSavesUntouched()
     {
         Assert.Equal("live progress", Read($"steam/{Account}/profile1/saves/progress.save"));

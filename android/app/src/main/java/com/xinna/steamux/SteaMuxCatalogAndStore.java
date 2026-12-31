@@ -29,10 +29,12 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
@@ -188,14 +190,20 @@ public final class SteaMuxCatalogAndStore {
         public final int fileCount;
         public final long totalBytes;
         public final File directory;
+        public final String accountKey;
 
         public BackupEntry(String id, String kindLabel, String timeLabel, int fileCount, long totalBytes, File directory) {
+            this(id, kindLabel, timeLabel, fileCount, totalBytes, directory, null);
+        }
+
+        public BackupEntry(String id, String kindLabel, String timeLabel, int fileCount, long totalBytes, File directory, String accountKey) {
             this.id = id;
             this.kindLabel = kindLabel;
             this.timeLabel = timeLabel;
             this.fileCount = fileCount;
             this.totalBytes = totalBytes;
             this.directory = directory;
+            this.accountKey = accountKey;
         }
     }
 
@@ -218,12 +226,18 @@ public final class SteaMuxCatalogAndStore {
         public final long totalBytes;
         public final boolean hasModded;
         public final boolean singleJsonFile;
+        public final boolean hasStandard;
 
         public ZipSaveInspection(int fileCount, long totalBytes, boolean hasModded, boolean singleJsonFile) {
+            this(fileCount, totalBytes, hasModded, singleJsonFile, !hasModded || singleJsonFile);
+        }
+
+        public ZipSaveInspection(int fileCount, long totalBytes, boolean hasModded, boolean singleJsonFile, boolean hasStandard) {
             this.fileCount = fileCount;
             this.totalBytes = totalBytes;
             this.hasModded = hasModded;
             this.singleJsonFile = singleJsonFile;
+            this.hasStandard = hasStandard;
         }
     }
 
@@ -535,9 +549,8 @@ public final class SteaMuxCatalogAndStore {
     }
 
     public boolean isInstalled(int appId) {
-        if (appId == APP_STS2) {
-            return isSts2EngineApkInstalled() || hasValidBaseGameDepot(appId);
-        }
+        // Strictly separate external runner readiness from base-game installation so having a runner APK
+        // without a validated base depot NEVER reports the game as installed!
         return hasValidBaseGameDepot(appId);
     }
 
@@ -583,11 +596,17 @@ public final class SteaMuxCatalogAndStore {
             String ver = getSts2EngineVersionName();
             File pck = findFirstFileBySuffix(depot, ".pck");
             File dll = findFirstFileNamed(depot, "sts2.dll");
-            String pckNote = pck != null ? inspectGodotPackSummary(pck, 4, 5) : "未导入本地 .pck";
-            boolean ok = ver != null || (pck != null && dll != null && hasPeHeader(dll) && pckNote.contains("校验通过"));
-            return new DepotInspection(ok,
-                    ver != null ? ("Godot 4.5.1 + Mono 运行时 (" + ver + ") 已就绪") : pckNote,
-                    "隔离进程 :engine_sts2 · " + pckNote,
+            boolean baseOk = pck != null && dll != null && hasPeHeader(dll)
+                    && inspectGodotPackSummary(pck, 4, 5).contains("校验通过");
+            String pckNote = baseOk
+                    ? inspectGodotPackSummary(pck, 4, 5)
+                    : "尚未导入《杀戮尖塔 2》正版游戏本体";
+            String runnerNote = ver != null
+                    ? ("Godot 4.5.1 运行器 (" + ver + ") 已安装")
+                    : "待安装 Godot 4.5.1 运行器";
+            return new DepotInspection(baseOk,
+                    baseOk ? pckNote : (ver != null ? (runnerNote + " · 待导入游戏本体") : pckNote),
+                    runnerNote + " · " + pckNote,
                     Collections.<MergedDlcEntry>emptyList());
         }
 
@@ -667,7 +686,7 @@ public final class SteaMuxCatalogAndStore {
                     ? ("饥荒联机版 PC 构建 #" + buildVer + " 校验通过")
                     : "待导入 data/version.txt 与 bin64/dontstarve_steam_x64.exe";
             return new DepotInspection(ok, headline,
-                    "隔离进程 :engine_dst · modoverrides.lua 已同步",
+                    ok ? "独立运行环境 · modoverrides.lua 已同步" : headline,
                     Collections.<MergedDlcEntry>emptyList());
         }
 
@@ -1079,7 +1098,7 @@ public final class SteaMuxCatalogAndStore {
     // Per-Game Isolated Mod Parsers (SMAPI manifest.json / CSFF BepInEx / DST modinfo.lua)
     // =========================================================================
     public boolean isModsMasterEnabled(int appId) {
-        return prefs.getBoolean("mods_master_" + appId, true);
+        return prefs == null || prefs.getBoolean("mods_master_" + appId, true);
     }
 
     public void setModsMasterEnabled(int appId, boolean enabled) {
@@ -1295,6 +1314,67 @@ public final class SteaMuxCatalogAndStore {
         } catch (Exception ignored) {}
     }
 
+    /**
+     * Verifies and re-synchronizes each selected Mod ID on disk with full readback verification so One-Tap Update
+     * with Mod-only selections genuinely executes and validates every checked item.
+     */
+    public int verifyAndSyncSelectedMods(int appId, Set<String> selectedModIds) throws Exception {
+        if (selectedModIds == null || selectedModIds.isEmpty()) return 0;
+        File modsRoot = new File(gameRoot(appId), "mods");
+        int verified = 0;
+        for (String modId : selectedModIds) {
+            if (modId == null || modId.isEmpty()) continue;
+            File modDir = new File(modsRoot, new File(modId).getName());
+            if (!modDir.isDirectory() || countFilesRecursive(modDir) <= 0) {
+                throw new java.io.IOException("所选 Mod 目录缺失或为空：" + modId);
+            }
+            File meta = new File(modDir, "steamux-mod.json");
+            if (meta.isFile()) {
+                byte[] metaBytes = readAllBytesBounded(meta, 1024 * 1024);
+                if (!isValidStrictJson(metaBytes)) {
+                    throw new java.io.IOException("所选 Mod 元数据已损坏：" + modId);
+                }
+            }
+            verified++;
+        }
+
+        if (appId == APP_CARD_SURVIVAL) {
+            syncCsffBepInExPlugins();
+            if (isModsMasterEnabled(APP_CARD_SURVIVAL)) {
+                File pluginsOut = new File(modsRoot, "BepInEx/plugins");
+                for (ModItem m : listInstalledMods(APP_CARD_SURVIVAL)) {
+                    if (m.enabled && selectedModIds.contains(m.id)) {
+                        File slot = new File(pluginsOut, m.id);
+                        if (!slot.isDirectory() || countFilesRecursive(slot) <= 0) {
+                            throw new java.io.IOException("BepInEx 插件目录回读核验失败：" + m.name);
+                        }
+                    }
+                }
+            }
+        } else if (appId == APP_DST) {
+            stageDstModOverridesLua();
+            File lua = new File(runtimeCacheDir(APP_DST), "modoverrides.lua");
+            if (!lua.isFile() || lua.length() <= 0) {
+                throw new java.io.IOException("modoverrides.lua 回读核验失败");
+            }
+        } else {
+            // Stage verified active mod index in isolated runtime-cache/active-mods.tsv and read back!
+            File cache = runtimeCacheDir(appId);
+            File idxFile = new File(cache, "active-mods.tsv");
+            StringBuilder sb = new StringBuilder("STEAMUX_MOD_INDEX_V1\n");
+            for (ModItem m : listInstalledMods(appId)) {
+                if (selectedModIds.contains(m.id)) {
+                    sb.append(m.id).append('\t').append(m.version).append('\t').append(m.enabled ? "1" : "0").append('\n');
+                }
+            }
+            writeFileString(idxFile, sb.toString());
+            if (!idxFile.isFile() || !readFileString(idxFile).startsWith("STEAMUX_MOD_INDEX_V1")) {
+                throw new java.io.IOException("Mod 索引缓存回读核验失败");
+            }
+        }
+        return verified;
+    }
+
     private static JSONObject parseLenientJsonObject(String raw) throws Exception {
         if (raw == null) return new JSONObject();
         String s = raw.replace("\uFEFF", "");
@@ -1356,34 +1436,102 @@ public final class SteaMuxCatalogAndStore {
     // =========================================================================
     // Account-Partitioned Local Saves, Atomic 10-Slot Backups, JSON/ZIP Import & Export
     // =========================================================================
-    public File accountSaveScopeDir(int appId) {
+    public static final String BACKUP_MANIFEST_FILE = ".steamux-backup-manifest.tsv";
+
+    public String currentAccountKey() {
         String sid = vault != null ? vault.getSecret("steam_id64") : null;
         if (sid != null && sid.length() >= 15) {
-            return new File(gameRoot(appId), "accounts/" + sanitizeFolderId(sid));
+            return sanitizeFolderId(sid);
+        }
+        return "local";
+    }
+
+    private File scopeDirForAccount(int appId, String accountKey) {
+        if (accountKey != null && !"local".equals(accountKey)) {
+            return new File(gameRoot(appId), "accounts/" + sanitizeFolderId(accountKey));
         }
         return gameRoot(appId);
     }
 
-    public File savesDir(int appId, boolean modded) {
-        File d = new File(accountSaveScopeDir(appId), modded ? "saves/modded" : "saves/standard");
+    private File savesDirForAccount(int appId, String accountKey, boolean modded) {
+        File d = new File(scopeDirForAccount(appId, accountKey), modded ? "saves/modded" : "saves/standard");
         if (!d.exists()) d.mkdirs();
         return d;
     }
 
+    private File backupsDirForAccount(int appId, String accountKey) {
+        return new File(scopeDirForAccount(appId, accountKey), "backups");
+    }
+
+    public File accountSaveScopeDir(int appId) {
+        return scopeDirForAccount(appId, currentAccountKey());
+    }
+
+    public File savesDir(int appId, boolean modded) {
+        return savesDirForAccount(appId, currentAccountKey(), modded);
+    }
+
     public boolean hasAnySaves(int appId) {
-        return countFilesRecursive(savesDir(appId, false)) > 0
-                || countFilesRecursive(savesDir(appId, true)) > 0;
+        String acct = currentAccountKey();
+        return countSaveFilesRecursive(savesDirForAccount(appId, acct, false)) > 0
+                || countSaveFilesRecursive(savesDirForAccount(appId, acct, true)) > 0;
+    }
+
+    /**
+     * Checks whether unassigned local/guest saves exist under games/<appId>/saves while a Steam account is signed in.
+     * Unassigned saves are NEVER automatically assigned to an arbitrary signed-in user; they require explicit user claim.
+     */
+    public boolean hasUnassignedLocalSaves(int appId) {
+        String acct = currentAccountKey();
+        if ("local".equals(acct)) return false;
+        File guestStd = new File(gameRoot(appId), "saves/standard");
+        File guestMod = new File(gameRoot(appId), "saves/modded");
+        return countSaveFilesRecursive(guestStd) > 0 || countSaveFilesRecursive(guestMod) > 0;
+    }
+
+    /**
+     * Explicitly claims unassigned local/guest saves into the currently signed-in Steam account (backing up any existing
+     * account saves first, and keeping the guest copy intact on sign-out).
+     */
+    public int claimUnassignedLocalSavesToCurrentAccount(int appId) throws Exception {
+        final String lockedAcct = currentAccountKey();
+        if ("local".equals(lockedAcct)) {
+            throw new java.io.IOException("请先登录目标 Steam 账号后再认领未绑定存档");
+        }
+        File guestStd = new File(gameRoot(appId), "saves/standard");
+        File guestMod = new File(gameRoot(appId), "saves/modded");
+        int guestCount = countSaveFilesRecursive(guestStd) + countSaveFilesRecursive(guestMod);
+        if (guestCount <= 0) {
+            throw new java.io.IOException("未发现可认领的未登录本机存档");
+        }
+
+        File acctStd = savesDirForAccount(appId, lockedAcct, false);
+        File acctMod = savesDirForAccount(appId, lockedAcct, true);
+        if (countSaveFilesRecursive(acctStd) + countSaveFilesRecursive(acctMod) > 0) {
+            BackupEntry pre = createBackupInternalForAccount(appId, lockedAcct, false, false);
+            if (pre == null || pre.fileCount <= 0) {
+                throw new java.io.IOException("认领前自动备份当前账号存档失败，已中止操作");
+            }
+        }
+        if (!lockedAcct.equals(currentAccountKey())) {
+            throw new java.io.IOException("认领期间检测到账号已切换，已中止写入");
+        }
+        if (guestStd.isDirectory()) copyDirectory(guestStd, acctStd);
+        if (guestMod.isDirectory()) copyDirectory(guestMod, acctMod);
+        pruneBackupsToLimitForAccount(appId, lockedAcct, 10, null);
+        return guestCount;
     }
 
     public SaveSummary readSaveSummary(int appId) {
-        File std = savesDir(appId, false);
-        File mod = savesDir(appId, true);
-        int stdCount = countFilesRecursive(std);
-        int modCount = countFilesRecursive(mod);
+        String acct = currentAccountKey();
+        File std = savesDirForAccount(appId, acct, false);
+        File mod = savesDirForAccount(appId, acct, true);
+        int stdCount = countSaveFilesRecursive(std);
+        int modCount = countSaveFilesRecursive(mod);
         long newest = (stdCount + modCount) > 0
                 ? Math.max(newestModifiedRecursive(std), newestModifiedRecursive(mod))
                 : 0L;
-        int backups = listBackups(appId).size();
+        int backups = listBackupsForAccount(appId, acct).size();
         return new SaveSummary(stdCount, modCount, newest, backups);
     }
 
@@ -1405,7 +1553,7 @@ public final class SteaMuxCatalogAndStore {
         String mode = modsOn ? "Mod 存档" : "原版存档";
         int activeFiles = modsOn ? s.moddedFiles : s.standardFiles;
         if (s.standardFiles + s.moddedFiles <= 0) {
-            return mode + " · 暂无本机存档（开始游戏或导入后自动保存）";
+            return mode + " · 开始游戏或导入后自动保存在本机";
         }
         if (s.lastModifiedMs > 0 && activeFiles > 0) {
             String t = new SimpleDateFormat("MM-dd HH:mm", Locale.CHINA).format(new Date(s.lastModifiedMs));
@@ -1416,19 +1564,24 @@ public final class SteaMuxCatalogAndStore {
     }
 
     public List<BackupEntry> listBackups(int appId) {
+        return listBackupsForAccount(appId, currentAccountKey());
+    }
+
+    private List<BackupEntry> listBackupsForAccount(int appId, String lockedAcct) {
         List<BackupEntry> list = new ArrayList<>();
-        File root = new File(accountSaveScopeDir(appId), "backups");
+        File root = backupsDirForAccount(appId, lockedAcct);
         File[] dirs = root.listFiles();
         if (dirs == null) return list;
         Arrays.sort(dirs, (a, b) -> b.getName().compareTo(a.getName()));
         for (File d : dirs) {
             if (!d.isDirectory()) continue;
-            int count = countFilesRecursive(d);
-            if (count == 0) continue;
-            long bytes = dirBytesRecursive(d);
+            if (d.getName().endsWith(".partial")) continue;
+            BackupManifestSummary summary = readAndVerifyBackupManifestQuick(d, lockedAcct);
+            if (summary == null || summary.fileCount <= 0) continue;
             String kind = d.getName().contains("manual") ? "手动备份" : "替换前自动备份";
             String time = new SimpleDateFormat("MM-dd HH:mm", Locale.CHINA).format(new Date(d.lastModified()));
-            list.add(new BackupEntry(d.getName(), kind, time, count, bytes, d));
+            list.add(new BackupEntry(d.getName(), kind, time, summary.fileCount, summary.totalBytes, d, lockedAcct));
+            if (list.size() >= 10) break;
         }
         return list;
     }
@@ -1438,13 +1591,17 @@ public final class SteaMuxCatalogAndStore {
     }
 
     private BackupEntry createBackupInternal(int appId, boolean manual, boolean pruneOldest) throws Exception {
-        File std = savesDir(appId, false);
-        File mod = savesDir(appId, true);
-        int expectedTotal = countFilesRecursive(std) + countFilesRecursive(mod);
+        return createBackupInternalForAccount(appId, currentAccountKey(), manual, pruneOldest);
+    }
+
+    private BackupEntry createBackupInternalForAccount(int appId, String lockedAcct, boolean manual, boolean pruneOldest) throws Exception {
+        File std = savesDirForAccount(appId, lockedAcct, false);
+        File mod = savesDirForAccount(appId, lockedAcct, true);
+        int expectedTotal = countSaveFilesRecursive(std) + countSaveFilesRecursive(mod);
         if (expectedTotal == 0) {
             return null;
         }
-        File backupsRoot = new File(accountSaveScopeDir(appId), "backups");
+        File backupsRoot = backupsDirForAccount(appId, lockedAcct);
         if (!backupsRoot.exists() && !backupsRoot.mkdirs()) {
             throw new java.io.IOException("无法创建备份目录");
         }
@@ -1452,67 +1609,145 @@ public final class SteaMuxCatalogAndStore {
         String suffix = manual ? "_manual" : "_auto";
         String id = baseStamp + suffix;
         int seq = 1;
-        while (new File(backupsRoot, id).exists()) {
+        while (new File(backupsRoot, id).exists() || new File(backupsRoot, id + ".partial").exists()) {
             id = String.format(Locale.US, "%s_%02d%s", baseStamp, seq++, suffix);
         }
         File dest = new File(backupsRoot, id);
-        if (!dest.mkdirs()) {
-            throw new java.io.IOException("无法初始化备份快照槽位");
+        File partialDir = new File(backupsRoot, id + ".partial");
+        deleteRecursive(partialDir);
+        if (!partialDir.mkdirs()) {
+            throw new java.io.IOException("无法初始化临时备份快照目录");
         }
-        copyDirectory(std, new File(dest, "standard"));
-        copyDirectory(mod, new File(dest, "modded"));
-        int copiedTotal = countFilesRecursive(dest);
-        if (copiedTotal != expectedTotal) {
+
+        long totalBytes = 0L;
+        int copiedTotal = 0;
+        try {
+            copyDirectory(std, new File(partialDir, "standard"));
+            copyDirectory(mod, new File(partialDir, "modded"));
+
+            List<File> copiedFiles = new ArrayList<>();
+            collectRegularSaveFiles(new File(partialDir, "standard"), copiedFiles);
+            collectRegularSaveFiles(new File(partialDir, "modded"), copiedFiles);
+            copiedTotal = copiedFiles.size();
+            if (copiedTotal != expectedTotal || copiedTotal <= 0) {
+                throw new java.io.IOException("备份文件数量核验不一致，已中止");
+            }
+
+            Collections.sort(copiedFiles, Comparator.comparing(File::getAbsolutePath));
+            String partialPrefix = partialDir.getCanonicalPath() + File.separator;
+            StringBuilder manifest = new StringBuilder();
+            StringBuilder linesBuf = new StringBuilder();
+            for (File f : copiedFiles) {
+                long len = f.length();
+                totalBytes += len;
+                String rel = f.getCanonicalPath().substring(partialPrefix.length()).replace('\\', '/');
+                String sha = sha256HexLocal(f);
+                linesBuf.append(rel).append('\t').append(len).append('\t').append(sha).append('\n');
+            }
+            manifest.append("STEAMUX_BACKUP_V1|")
+                    .append(lockedAcct).append('|')
+                    .append(copiedTotal).append('|')
+                    .append(totalBytes).append('\n')
+                    .append(linesBuf);
+            writeFileString(new File(partialDir, BACKUP_MANIFEST_FILE), manifest.toString());
+
+            if (!partialDir.renameTo(dest)) {
+                copyDirectory(partialDir, dest);
+                deleteRecursive(partialDir);
+            }
+            if (readAndVerifyBackupManifestQuick(dest, lockedAcct) == null) {
+                deleteRecursive(dest);
+                throw new java.io.IOException("备份清单落盘校验失败");
+            }
+        } catch (Exception err) {
+            deleteRecursive(partialDir);
             deleteRecursive(dest);
-            throw new java.io.IOException("备份文件校验不一致，已中止");
+            throw err;
         }
 
         if (pruneOldest) {
-            pruneBackupsToLimit(appId, 10);
+            pruneBackupsToLimitForAccount(appId, lockedAcct, 10, id);
         }
 
         return new BackupEntry(id, manual ? "手动备份" : "替换前自动备份",
                 new SimpleDateFormat("MM-dd HH:mm", Locale.CHINA).format(new Date()),
-                copiedTotal, dirBytesRecursive(dest), dest);
+                copiedTotal, totalBytes, dest, lockedAcct);
     }
 
     private void pruneBackupsToLimit(int appId, int maxSlots) {
-        File backupsRoot = new File(accountSaveScopeDir(appId), "backups");
+        pruneBackupsToLimitForAccount(appId, currentAccountKey(), maxSlots, null);
+    }
+
+    private void pruneBackupsToLimitForAccount(int appId, String lockedAcct, int maxSlots, String protectedBackupId) {
+        File backupsRoot = backupsDirForAccount(appId, lockedAcct);
         File[] all = backupsRoot.listFiles();
         if (all == null) return;
         List<File> validDirs = new ArrayList<>();
         for (File f : all) {
-            if (f.isDirectory()) validDirs.add(f);
+            if (!f.isDirectory()) continue;
+            if (f.getName().endsWith(".partial")) {
+                deleteRecursive(f);
+                continue;
+            }
+            if (readAndVerifyBackupManifestQuick(f, lockedAcct) != null) {
+                validDirs.add(f);
+            }
         }
-        if (validDirs.size() > maxSlots) {
-            Collections.sort(validDirs, (a, b) -> b.getName().compareTo(a.getName()));
-            for (int i = maxSlots; i < validDirs.size(); i++) {
-                deleteRecursive(validDirs.get(i));
+        if (validDirs.size() <= maxSlots) return;
+        Collections.sort(validDirs, (a, b) -> b.getName().compareTo(a.getName()));
+
+        Set<String> keepNames = new HashSet<>();
+        if (protectedBackupId != null && !protectedBackupId.isEmpty()) {
+            for (File f : validDirs) {
+                if (protectedBackupId.equals(f.getName())) {
+                    keepNames.add(f.getName());
+                    break;
+                }
+            }
+        }
+        for (File f : validDirs) {
+            if (keepNames.size() >= maxSlots) break;
+            keepNames.add(f.getName());
+        }
+        for (File f : validDirs) {
+            if (!keepNames.contains(f.getName())) {
+                deleteRecursive(f);
             }
         }
     }
 
     /**
-     * Atomic, data-loss-proof restore even when all 10 backup slots are full and the user picks
-     * the 10th (oldest) slot:
-     * 1. Pin & validate selected backup into temporary staging BEFORE any backup or pruning runs;
-     * 2. Create pre-restore auto-backup with pruneOldest=false (fail-closed if current saves exist);
-     * 3. Swap staged standard/modded saves in with rollback protection;
-     * 4. Prune backups to 10 ONLY after live saves are verified restored!
+     * Atomic, account-pinned, manifest-verified restore:
+     * 1. Locks accountKey at entry and verifies backup belongs to the exact account & passes full SHA-256 manifest verification;
+     * 2. Stages standard/ & modded/ into isolated temporary folder;
+     * 3. Re-verifies active accountKey has NOT switched before creating pre-restore safety backup and before committing swap;
+     * 4. Protects the restored backup's own slot ID during 10-slot rotation so both the pre-restore snapshot and the restored source remain!
      */
     public void restoreBackup(int appId, BackupEntry entry) throws Exception {
+        final String lockedAcct = currentAccountKey();
         if (entry == null || entry.directory == null || !entry.directory.isDirectory()) {
             throw new java.io.IOException("所选备份快照不存在，未改动当前存档");
         }
-        File srcStd = new File(entry.directory, "standard");
-        File srcMod = new File(entry.directory, "modded");
-        int expectedStd = countFilesRecursive(srcStd);
-        int expectedMod = countFilesRecursive(srcMod);
-        if (expectedStd + expectedMod <= 0) {
-            throw new java.io.IOException("所选备份快照为空或已损坏，未改动当前存档");
+        if (entry.accountKey != null && !entry.accountKey.equals(lockedAcct)) {
+            throw new java.io.IOException("该备份快照属于其他 Steam 账号，已拒绝跨账号恢复");
         }
 
-        File scopeRoot = accountSaveScopeDir(appId);
+        File expectedBackupsRoot = backupsDirForAccount(appId, lockedAcct);
+        String expectedRootPrefix = expectedBackupsRoot.getCanonicalPath() + File.separator;
+        if (!entry.directory.getCanonicalPath().startsWith(expectedRootPrefix)) {
+            throw new java.io.IOException("备份目录不属于当前登录账号，已拒绝恢复");
+        }
+
+        BackupManifestSummary verifiedManifest = verifyBackupDirectoryFull(entry.directory, lockedAcct);
+        File srcStd = new File(entry.directory, "standard");
+        File srcMod = new File(entry.directory, "modded");
+        int expectedStd = countSaveFilesRecursive(srcStd);
+        int expectedMod = countSaveFilesRecursive(srcMod);
+        if (expectedStd + expectedMod != verifiedManifest.fileCount || verifiedManifest.fileCount <= 0) {
+            throw new java.io.IOException("所选备份快照不完整或已损坏，未改动当前存档");
+        }
+
+        File scopeRoot = scopeDirForAccount(appId, lockedAcct);
         File stageRoot = new File(scopeRoot, "restore_stage_" + System.nanoTime());
         File stageStd = new File(stageRoot, "standard");
         File stageMod = new File(stageRoot, "modded");
@@ -1522,18 +1757,29 @@ public final class SteaMuxCatalogAndStore {
         try {
             if (srcStd.isDirectory()) copyDirectory(srcStd, stageStd);
             if (srcMod.isDirectory()) copyDirectory(srcMod, stageMod);
-            if (countFilesRecursive(stageStd) != expectedStd || countFilesRecursive(stageMod) != expectedMod) {
+            if (countSaveFilesRecursive(stageStd) != expectedStd || countSaveFilesRecursive(stageMod) != expectedMod) {
                 throw new java.io.IOException("备份源读取校验未通过，未改动当前存档");
             }
 
-            File liveStd = savesDir(appId, false);
-            File liveMod = savesDir(appId, true);
-            int liveCount = countFilesRecursive(liveStd) + countFilesRecursive(liveMod);
+            // Re-verify account has NOT switched mid-restore BEFORE touching live saves or creating backups!
+            if (!lockedAcct.equals(currentAccountKey())) {
+                throw new java.io.IOException("恢复期间检测到 Steam 账号已切换，已中止写入以保护各账号存档");
+            }
+
+            File liveStd = savesDirForAccount(appId, lockedAcct, false);
+            File liveMod = savesDirForAccount(appId, lockedAcct, true);
+            int liveCount = countSaveFilesRecursive(liveStd) + countSaveFilesRecursive(liveMod);
+            BackupEntry preBackup = null;
             if (liveCount > 0) {
-                BackupEntry preBackup = createBackupInternal(appId, false, false);
+                preBackup = createBackupInternalForAccount(appId, lockedAcct, false, false);
                 if (preBackup == null || preBackup.fileCount != liveCount) {
                     throw new java.io.IOException("恢复前自动备份失败，已中止恢复以保护当前进度");
                 }
+            }
+
+            if (!lockedAcct.equals(currentAccountKey())) {
+                if (preBackup != null) deleteRecursive(preBackup.directory);
+                throw new java.io.IOException("恢复提交前检测到 Steam 账号已切换，已安全回滚");
             }
 
             File rollbackRoot = new File(scopeRoot, "restore_rollback_" + System.nanoTime());
@@ -1551,7 +1797,7 @@ public final class SteaMuxCatalogAndStore {
                 liveMod.mkdirs();
                 copyDirectory(stageStd, liveStd);
                 copyDirectory(stageMod, liveMod);
-                if (countFilesRecursive(liveStd) != expectedStd || countFilesRecursive(liveMod) != expectedMod) {
+                if (countSaveFilesRecursive(liveStd) != expectedStd || countSaveFilesRecursive(liveMod) != expectedMod) {
                     throw new java.io.IOException("恢复写入核验失败");
                 }
             } catch (Exception swapErr) {
@@ -1561,21 +1807,23 @@ public final class SteaMuxCatalogAndStore {
                 liveMod.mkdirs();
                 try { copyDirectory(rbStd, liveStd); } catch (Exception ignored) {}
                 try { copyDirectory(rbMod, liveMod); } catch (Exception ignored) {}
+                if (preBackup != null) deleteRecursive(preBackup.directory);
                 throw swapErr;
             } finally {
                 deleteRecursive(rollbackRoot);
             }
 
-            pruneBackupsToLimit(appId, 10);
+            pruneBackupsToLimitForAccount(appId, lockedAcct, 10, entry.id);
         } finally {
             deleteRecursive(stageRoot);
         }
     }
 
     public File exportSavesToZip(int appId) throws Exception {
-        File std = savesDir(appId, false);
-        File mod = savesDir(appId, true);
-        if (countFilesRecursive(std) == 0 && countFilesRecursive(mod) == 0) {
+        String acct = currentAccountKey();
+        File std = savesDirForAccount(appId, acct, false);
+        File mod = savesDirForAccount(appId, acct, true);
+        if (countSaveFilesRecursive(std) == 0 && countSaveFilesRecursive(mod) == 0) {
             return null;
         }
         String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
@@ -1588,60 +1836,116 @@ public final class SteaMuxCatalogAndStore {
     }
 
     public ZipSaveInspection inspectSaveZip(Uri uri) throws Exception {
-        String seg = uri.getLastPathSegment() != null ? uri.getLastPathSegment().toLowerCase(Locale.US) : "";
+        String seg = uri.getLastPathSegment() != null ? new File(uri.getLastPathSegment()).getName().toLowerCase(Locale.US) : "";
         if (seg.endsWith(".json")) {
             byte[] raw = readUriBytesBounded(uri, 16 * 1024 * 1024);
-            String txt = new String(raw, StandardCharsets.UTF_8).trim();
-            if (!txt.startsWith("{") && !txt.startsWith("[")) {
-                throw new java.io.IOException("所选 .json 存档文件格式无效");
+            if (!isValidStrictJson(raw)) {
+                throw new java.io.IOException("所选 .json 存档文件格式损坏或已截断");
             }
-            return new ZipSaveInspection(1, raw.length, false, true);
+            return new ZipSaveInspection(1, raw.length, false, true, true);
         }
 
         int count = 0;
         long total = 0;
         boolean hasModded = false;
+        boolean hasStandard = false;
+        boolean structured = false;
+        List<String> entryNames = new ArrayList<>();
         try (InputStream in = appContext.getContentResolver().openInputStream(uri);
              ZipInputStream zis = new ZipInputStream(in)) {
             ZipEntry entry;
             byte[] buf = new byte[8192];
             while ((entry = zis.getNextEntry()) != null) {
                 if (entry.isDirectory()) continue;
-                String name = entry.getName().replace('\\', '/');
-                if (name.contains("..")) throw new java.io.IOException("非法路径越界");
-                if (name.toLowerCase(Locale.ROOT).contains("modded")) hasModded = true;
+                String name = entry.getName().replace('\\', '/').replaceAll("^/+", "");
+                if (name.isEmpty() || name.contains("..") || name.contains(":")) {
+                    throw new java.io.IOException("存档压缩包包含非法越界路径");
+                }
+                if (name.startsWith("__MACOSX/") || name.endsWith(".DS_Store") || new File(name).getName().startsWith("._")) {
+                    continue;
+                }
+                String lower = name.toLowerCase(Locale.ROOT);
+                if (lower.startsWith("modded/")) {
+                    hasModded = true;
+                    structured = true;
+                } else if (lower.startsWith("standard/")) {
+                    hasStandard = true;
+                    structured = true;
+                } else {
+                    if (isRejectedRootNonSaveName(name)) {
+                        throw new java.io.IOException("所选压缩包包含非存档文件：" + name);
+                    }
+                    hasStandard = true;
+                }
+                if (lower.endsWith(".json")) {
+                    ByteArrayOutputStream jbos = new ByteArrayOutputStream();
+                    int r;
+                    while ((r = zis.read(buf)) != -1) {
+                        total += r;
+                        if (total > 128L * 1024L * 1024L) throw new java.io.IOException("存档解压体积超出上限");
+                        jbos.write(buf, 0, r);
+                    }
+                    if (!isValidStrictJson(jbos.toByteArray())) {
+                        throw new java.io.IOException("压缩包内 JSON 存档文件已截断或格式错误：" + name);
+                    }
+                } else {
+                    int n;
+                    while ((n = zis.read(buf)) != -1) {
+                        total += n;
+                        if (total > 128L * 1024L * 1024L) throw new java.io.IOException("存档解压体积超出上限");
+                    }
+                }
+                entryNames.add(name);
                 count++;
-                int n;
-                while ((n = zis.read(buf)) != -1) total += n;
+            }
+        }
+        if (structured) {
+            for (String nm : entryNames) {
+                String low = nm.toLowerCase(Locale.ROOT);
+                if (!low.startsWith("standard/") && !low.startsWith("modded/")) {
+                    throw new java.io.IOException("存档压缩包目录结构混杂：" + nm);
+                }
             }
         }
         if (count == 0) {
-            // Also accept raw JSON save file when ContentResolver URI segment lacks .json suffix
             byte[] raw = readUriBytesBounded(uri, 16 * 1024 * 1024);
-            String txt = new String(raw, StandardCharsets.UTF_8).trim();
-            if (raw.length > 2 && (txt.startsWith("{") || txt.startsWith("["))) {
-                return new ZipSaveInspection(1, raw.length, false, true);
+            if (isValidStrictJson(raw)) {
+                return new ZipSaveInspection(1, raw.length, false, true, true);
             }
             throw new java.io.IOException("所选文件中没有找到有效存档");
         }
-        return new ZipSaveInspection(count, total, hasModded, false);
+        return new ZipSaveInspection(count, total, hasModded, false, hasStandard);
     }
 
     public int importSaveZip(int appId, Uri uri) throws Exception {
+        final String lockedAcct = currentAccountKey();
         ZipSaveInspection check = inspectSaveZip(uri);
-        File scopeRoot = accountSaveScopeDir(appId);
+        File scopeRoot = scopeDirForAccount(appId, lockedAcct);
+        File liveStd = savesDirForAccount(appId, lockedAcct, false);
+        File liveMod = savesDirForAccount(appId, lockedAcct, true);
+
         File stageRoot = new File(scopeRoot, "save_import_stage_" + System.nanoTime());
-        File stageStd = new File(stageRoot, "standard");
-        File stageMod = new File(stageRoot, "modded");
-        stageStd.mkdirs();
-        stageMod.mkdirs();
+        File nextStd = new File(stageRoot, "standard");
+        File nextMod = new File(stageRoot, "modded");
+        nextStd.mkdirs();
+        nextMod.mkdirs();
 
         boolean modsOn = isModsMasterEnabled(appId);
         int stagedCount = 0;
         try {
+            // Seed BOTH nextStd and nextMod with current live saves & directory structure FIRST so:
+            // 1. Any unselected scope is 100% preserved;
+            // 2. Any file-vs-directory collision (such as modded/occupied colliding with directory occupied/)
+            //    fails immediately inside staging BEFORE creating backups or mutating live saves!
+            copyDirectoryWithEmptyDirs(liveStd, nextStd);
+            copyDirectoryWithEmptyDirs(liveMod, nextMod);
+
             if (check.singleJsonFile) {
                 byte[] raw = readUriBytesBounded(uri, 16 * 1024 * 1024);
-                File targetStage = modsOn ? stageMod : stageStd;
+                if (!isValidStrictJson(raw)) {
+                    throw new java.io.IOException("所选 JSON 存档文件已截断或格式无效");
+                }
+                File targetStage = modsOn ? nextMod : nextStd;
                 String fileName = appId == APP_CARD_SURVIVAL ? "AutoSave.json" : "save_imported.json";
                 String rawLast = uri.getLastPathSegment();
                 if (rawLast != null) {
@@ -1651,6 +1955,9 @@ public final class SteaMuxCatalogAndStore {
                     }
                 }
                 File out = new File(targetStage, fileName);
+                if (out.isDirectory()) {
+                    throw new java.io.IOException("目标存档路径与已有目录同名冲突：" + fileName);
+                }
                 try (FileOutputStream fos = new FileOutputStream(out)) {
                     fos.write(raw);
                 }
@@ -1663,16 +1970,33 @@ public final class SteaMuxCatalogAndStore {
                     while ((entry = zis.getNextEntry()) != null) {
                         if (entry.isDirectory()) continue;
                         String norm = entry.getName().replace('\\', '/').replaceAll("^/+", "");
-                        if (norm.contains("..")) continue;
-                        File base = norm.toLowerCase(Locale.ROOT).startsWith("modded/")
-                                ? stageMod
-                                : (norm.toLowerCase(Locale.ROOT).startsWith("standard/") ? stageStd : (modsOn ? stageMod : stageStd));
+                        if (norm.isEmpty() || norm.contains("..") || norm.contains(":")) {
+                            throw new java.io.IOException("存档路径越界");
+                        }
+                        if (norm.startsWith("__MACOSX/") || norm.endsWith(".DS_Store") || new File(norm).getName().startsWith("._")) {
+                            continue;
+                        }
+                        String lower = norm.toLowerCase(Locale.ROOT);
+                        File base = lower.startsWith("modded/")
+                                ? nextMod
+                                : (lower.startsWith("standard/") ? nextStd : (check.hasModded ? nextMod : nextStd));
                         String rel = norm.replaceFirst("^(?i)(standard|modded)/", "");
                         if (rel.isEmpty()) continue;
                         File out = new File(base, rel);
                         String canonicalBase = base.getCanonicalPath() + File.separator;
-                        if (!out.getCanonicalPath().startsWith(canonicalBase)) continue;
-                        out.getParentFile().mkdirs();
+                        if (!out.getCanonicalPath().startsWith(canonicalBase)) {
+                            throw new java.io.IOException("存档路径越界");
+                        }
+                        if (out.isDirectory()) {
+                            throw new java.io.IOException("导入文件与现有存档子目录同名冲突：" + norm);
+                        }
+                        File parent = out.getParentFile();
+                        if (parent != null) {
+                            if (parent.isFile()) {
+                                throw new java.io.IOException("导入目录与现有存档文件同名冲突：" + norm);
+                            }
+                            parent.mkdirs();
+                        }
                         try (FileOutputStream fos = new FileOutputStream(out)) {
                             int n;
                             while ((n = zis.read(buf)) != -1) fos.write(buf, 0, n);
@@ -1686,20 +2010,56 @@ public final class SteaMuxCatalogAndStore {
                 throw new java.io.IOException("所选文件中没有有效存档内容");
             }
 
-            if (hasAnySaves(appId)) {
-                BackupEntry pre = createBackupInternal(appId, false, false);
-                if (pre == null || pre.fileCount <= 0) {
+            if (!lockedAcct.equals(currentAccountKey())) {
+                throw new java.io.IOException("导入期间检测到 Steam 账号已切换，已中止写入");
+            }
+
+            int prevTotal = countSaveFilesRecursive(liveStd) + countSaveFilesRecursive(liveMod);
+            BackupEntry pre = null;
+            if (prevTotal > 0) {
+                pre = createBackupInternalForAccount(appId, lockedAcct, false, false);
+                if (pre == null || pre.fileCount != prevTotal) {
                     throw new java.io.IOException("导入前自动备份失败，已中止导入");
                 }
             }
 
-            if (countFilesRecursive(stageStd) > 0) {
-                copyDirectory(stageStd, savesDir(appId, false));
+            if (!lockedAcct.equals(currentAccountKey())) {
+                if (pre != null) deleteRecursive(pre.directory);
+                throw new java.io.IOException("导入提交前检测到 Steam 账号已切换，已安全回滚");
             }
-            if (countFilesRecursive(stageMod) > 0) {
-                copyDirectory(stageMod, savesDir(appId, true));
+
+            // Transactional swap of BOTH standard/ and modded/ with full rollback on failure!
+            File rbRoot = new File(scopeRoot, "save_import_rb_" + System.nanoTime());
+            File rbStd = new File(rbRoot, "standard");
+            File rbMod = new File(rbRoot, "modded");
+            rbStd.mkdirs();
+            rbMod.mkdirs();
+            copyDirectoryWithEmptyDirs(liveStd, rbStd);
+            copyDirectoryWithEmptyDirs(liveMod, rbMod);
+
+            try {
+                deleteRecursive(liveStd);
+                deleteRecursive(liveMod);
+                if (!nextStd.renameTo(liveStd)) {
+                    copyDirectoryWithEmptyDirs(nextStd, liveStd);
+                }
+                if (!nextMod.renameTo(liveMod)) {
+                    copyDirectoryWithEmptyDirs(nextMod, liveMod);
+                }
+            } catch (Exception swapErr) {
+                deleteRecursive(liveStd);
+                deleteRecursive(liveMod);
+                liveStd.mkdirs();
+                liveMod.mkdirs();
+                try { copyDirectoryWithEmptyDirs(rbStd, liveStd); } catch (Exception ignored) {}
+                try { copyDirectoryWithEmptyDirs(rbMod, liveMod); } catch (Exception ignored) {}
+                if (pre != null) deleteRecursive(pre.directory);
+                throw swapErr;
+            } finally {
+                deleteRecursive(rbRoot);
             }
-            pruneBackupsToLimit(appId, 10);
+
+            pruneBackupsToLimitForAccount(appId, lockedAcct, 10, null);
             return stagedCount;
         } finally {
             deleteRecursive(stageRoot);
@@ -1766,8 +2126,16 @@ public final class SteaMuxCatalogAndStore {
             return "本次合并 " + validNewTitles.size() + " 个 DLC，当前共 " + merged.size() + " 个 DLC（" + joinDlcTitles(merged) + "）";
         }
 
-        // Validate game-specific payload before committing
-        if (appId == APP_STARDEW) {
+        // Validate game-specific payload in staging BEFORE touching destDepot (including APP_STS2!)
+        if (appId == APP_STS2) {
+            File pck = findFirstFileBySuffix(staging, ".pck");
+            File dll = findFirstFileNamed(staging, "sts2.dll");
+            if (pck == null || dll == null || !hasPeHeader(dll)
+                    || !inspectGodotPackSummary(pck, 4, 5).contains("校验通过")) {
+                deleteRecursive(staging);
+                throw new java.io.IOException("校验未通过：需包含正版《杀戮尖塔 2》Godot 4.5 .pck 与 sts2.dll 本体文件");
+            }
+        } else if (appId == APP_STARDEW) {
             File sdvDll = findFirstFileNamed(staging, "Stardew Valley.dll");
             File content = findFirstDirNamed(staging, "Content");
             if (sdvDll == null || !hasPeHeader(sdvDll) || content == null) {
@@ -1823,10 +2191,9 @@ public final class SteaMuxCatalogAndStore {
             }
         }
 
-        deleteRecursive(destDepot);
-        if (!staging.renameTo(destDepot)) {
-            copyDirectory(staging, destDepot);
-            deleteRecursive(staging);
+        commitDirectorySwap(staging, destDepot);
+        if (!hasValidBaseGameDepot(appId)) {
+            throw new java.io.IOException("导入后本体完整性核验未通过");
         }
 
         // Remove legacy v1.0.0 game/ folder if migrated to depot/
@@ -2025,6 +2392,324 @@ public final class SteaMuxCatalogAndStore {
                 zos.closeEntry();
             }
         }
+    }
+
+    private static final class BackupManifestSummary {
+        final String accountKey;
+        final int fileCount;
+        final long totalBytes;
+        final Map<String, String> entriesByRelPath;
+
+        BackupManifestSummary(String accountKey, int fileCount, long totalBytes, Map<String, String> entriesByRelPath) {
+            this.accountKey = accountKey;
+            this.fileCount = fileCount;
+            this.totalBytes = totalBytes;
+            this.entriesByRelPath = entriesByRelPath;
+        }
+    }
+
+    private static BackupManifestSummary readAndVerifyBackupManifestQuick(File backupDir, String expectedAccountKey) {
+        if (backupDir == null || !backupDir.isDirectory() || backupDir.getName().endsWith(".partial")) return null;
+        File mf = new File(backupDir, BACKUP_MANIFEST_FILE);
+        if (!mf.isFile()) return null;
+        try {
+            String raw = readFileString(mf);
+            String[] lines = raw.split("\\r?\\n");
+            if (lines.length < 2 || !lines[0].startsWith("STEAMUX_BACKUP_V1|")) return null;
+            String[] hdr = lines[0].split("\\|", -1);
+            if (hdr.length < 4) return null;
+            String acct = hdr[1];
+            if (expectedAccountKey != null && !expectedAccountKey.equals(acct)) return null;
+            int expectedCount = Integer.parseInt(hdr[2]);
+            long expectedBytes = Long.parseLong(hdr[3]);
+            if (expectedCount <= 0) return null;
+
+            Map<String, String> map = new LinkedHashMap<>();
+            for (int i = 1; i < lines.length; i++) {
+                String ln = lines[i].trim();
+                if (ln.isEmpty()) continue;
+                String[] cols = ln.split("\\t", -1);
+                if (cols.length < 3) return null;
+                File target = new File(backupDir, cols[0].replace('/', File.separatorChar));
+                long expectedLen = Long.parseLong(cols[1]);
+                if (!target.isFile() || target.length() != expectedLen) return null;
+                map.put(cols[0], cols[1] + "\t" + cols[2]);
+            }
+            if (map.size() != expectedCount) return null;
+            int actualCount = countSaveFilesRecursive(new File(backupDir, "standard"))
+                    + countSaveFilesRecursive(new File(backupDir, "modded"));
+            if (actualCount != expectedCount) return null;
+            return new BackupManifestSummary(acct, expectedCount, expectedBytes, map);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static BackupManifestSummary verifyBackupDirectoryFull(File backupDir, String expectedAccountKey) throws Exception {
+        BackupManifestSummary quick = readAndVerifyBackupManifestQuick(backupDir, expectedAccountKey);
+        if (quick == null) {
+            throw new java.io.IOException("备份快照清单缺失、文件不完整或内容已变动，已拒绝恢复");
+        }
+        for (Map.Entry<String, String> e : quick.entriesByRelPath.entrySet()) {
+            File f = new File(backupDir, e.getKey().replace('/', File.separatorChar));
+            String[] parts = e.getValue().split("\\t", -1);
+            long expectedLen = Long.parseLong(parts[0]);
+            String expectedSha = parts[1];
+            if (!f.isFile() || f.length() != expectedLen) {
+                throw new java.io.IOException("备份文件缺失或字节长度不匹配：" + e.getKey());
+            }
+            String actualSha = sha256HexLocal(f);
+            if (!expectedSha.equalsIgnoreCase(actualSha)) {
+                throw new java.io.IOException("备份文件 SHA-256 完整性校验失败：" + e.getKey());
+            }
+        }
+        return quick;
+    }
+
+    private static String sha256HexLocal(File file) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        try (FileInputStream fis = new FileInputStream(file)) {
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = fis.read(buf)) != -1) {
+                md.update(buf, 0, n);
+            }
+        }
+        byte[] digest = md.digest();
+        StringBuilder sb = new StringBuilder(digest.length * 2);
+        for (byte b : digest) {
+            sb.append(String.format(Locale.US, "%02x", b & 0xff));
+        }
+        return sb.toString();
+    }
+
+    private static boolean isRejectedRootNonSaveName(String relPath) {
+        String name = new File(relPath).getName().toLowerCase(Locale.US);
+        if (name.startsWith("readme") || name.startsWith("license") || name.startsWith("changelog") || name.startsWith("notes.")) {
+            return true;
+        }
+        return name.endsWith(".dll") || name.endsWith(".exe") || name.endsWith(".pck")
+                || name.endsWith(".apk") || name.endsWith(".ipa") || name.endsWith(".so")
+                || name.endsWith(".md") || name.endsWith(".sh") || name.endsWith(".bat");
+    }
+
+    /**
+     * Self-contained strict RFC-8259 JSON object/array validator (zero org.json dependency so standalone JDK tests work).
+     */
+    public static boolean isValidStrictJson(byte[] raw) {
+        if (raw == null || raw.length < 2) return false;
+        String s;
+        try {
+            int off = (raw.length >= 3 && (raw[0] & 0xFF) == 0xEF && (raw[1] & 0xFF) == 0xBB && (raw[2] & 0xFF) == 0xBF) ? 3 : 0;
+            s = new String(raw, off, raw.length - off, StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            return false;
+        }
+        int[] idx = new int[]{0};
+        skipJsonWs(s, idx);
+        if (idx[0] >= s.length()) return false;
+        char first = s.charAt(idx[0]);
+        if (first != '{' && first != '[') return false;
+        if (!parseJsonValue(s, idx, 0)) return false;
+        skipJsonWs(s, idx);
+        return idx[0] == s.length();
+    }
+
+    private static void skipJsonWs(String s, int[] idx) {
+        while (idx[0] < s.length()) {
+            char c = s.charAt(idx[0]);
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') idx[0]++;
+            else break;
+        }
+    }
+
+    private static boolean parseJsonValue(String s, int[] idx, int depth) {
+        if (depth > 256) return false;
+        skipJsonWs(s, idx);
+        if (idx[0] >= s.length()) return false;
+        char c = s.charAt(idx[0]);
+        if (c == '{') {
+            idx[0]++;
+            skipJsonWs(s, idx);
+            if (idx[0] < s.length() && s.charAt(idx[0]) == '}') {
+                idx[0]++;
+                return true;
+            }
+            while (true) {
+                skipJsonWs(s, idx);
+                if (!parseJsonString(s, idx)) return false;
+                skipJsonWs(s, idx);
+                if (idx[0] >= s.length() || s.charAt(idx[0]) != ':') return false;
+                idx[0]++;
+                if (!parseJsonValue(s, idx, depth + 1)) return false;
+                skipJsonWs(s, idx);
+                if (idx[0] >= s.length()) return false;
+                char sep = s.charAt(idx[0]);
+                if (sep == '}') {
+                    idx[0]++;
+                    return true;
+                }
+                if (sep != ',') return false;
+                idx[0]++;
+            }
+        }
+        if (c == '[') {
+            idx[0]++;
+            skipJsonWs(s, idx);
+            if (idx[0] < s.length() && s.charAt(idx[0]) == ']') {
+                idx[0]++;
+                return true;
+            }
+            while (true) {
+                if (!parseJsonValue(s, idx, depth + 1)) return false;
+                skipJsonWs(s, idx);
+                if (idx[0] >= s.length()) return false;
+                char sep = s.charAt(idx[0]);
+                if (sep == ']') {
+                    idx[0]++;
+                    return true;
+                }
+                if (sep != ',') return false;
+                idx[0]++;
+            }
+        }
+        if (c == '"') return parseJsonString(s, idx);
+        if (c == 't') {
+            if (s.startsWith("true", idx[0])) { idx[0] += 4; return true; }
+            return false;
+        }
+        if (c == 'f') {
+            if (s.startsWith("false", idx[0])) { idx[0] += 5; return true; }
+            return false;
+        }
+        if (c == 'n') {
+            if (s.startsWith("null", idx[0])) { idx[0] += 4; return true; }
+            return false;
+        }
+        if (c == '-' || (c >= '0' && c <= '9')) return parseJsonNumber(s, idx);
+        return false;
+    }
+
+    private static boolean parseJsonString(String s, int[] idx) {
+        if (idx[0] >= s.length() || s.charAt(idx[0]) != '"') return false;
+        idx[0]++;
+        while (idx[0] < s.length()) {
+            char c = s.charAt(idx[0]++);
+            if (c == '"') return true;
+            if (c < 0x20) return false;
+            if (c == '\\') {
+                if (idx[0] >= s.length()) return false;
+                char esc = s.charAt(idx[0]++);
+                if (esc == 'u') {
+                    if (idx[0] + 4 > s.length()) return false;
+                    for (int k = 0; k < 4; k++) {
+                        char h = s.charAt(idx[0]++);
+                        boolean hex = (h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F');
+                        if (!hex) return false;
+                    }
+                } else if (esc != '"' && esc != '\\' && esc != '/' && esc != 'b'
+                        && esc != 'f' && esc != 'n' && esc != 'r' && esc != 't') {
+                    return false;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean parseJsonNumber(String s, int[] idx) {
+        int n = s.length();
+        if (s.charAt(idx[0]) == '-') idx[0]++;
+        if (idx[0] >= n) return false;
+        char d = s.charAt(idx[0]);
+        if (d == '0') {
+            idx[0]++;
+        } else if (d >= '1' && d <= '9') {
+            while (idx[0] < n && s.charAt(idx[0]) >= '0' && s.charAt(idx[0]) <= '9') idx[0]++;
+        } else {
+            return false;
+        }
+        if (idx[0] < n && s.charAt(idx[0]) == '.') {
+            idx[0]++;
+            if (idx[0] >= n || s.charAt(idx[0]) < '0' || s.charAt(idx[0]) > '9') return false;
+            while (idx[0] < n && s.charAt(idx[0]) >= '0' && s.charAt(idx[0]) <= '9') idx[0]++;
+        }
+        if (idx[0] < n && (s.charAt(idx[0]) == 'e' || s.charAt(idx[0]) == 'E')) {
+            idx[0]++;
+            if (idx[0] < n && (s.charAt(idx[0]) == '+' || s.charAt(idx[0]) == '-')) idx[0]++;
+            if (idx[0] >= n || s.charAt(idx[0]) < '0' || s.charAt(idx[0]) > '9') return false;
+            while (idx[0] < n && s.charAt(idx[0]) >= '0' && s.charAt(idx[0]) <= '9') idx[0]++;
+        }
+        return true;
+    }
+
+    private static void commitDirectorySwap(File staging, File dest) throws Exception {
+        File parent = dest.getParentFile();
+        if (parent != null && !parent.exists()) parent.mkdirs();
+        File rollback = new File(parent, dest.getName() + "_rollback_" + System.nanoTime());
+        deleteRecursive(rollback);
+        boolean hadLive = dest.exists();
+        if (hadLive && !dest.renameTo(rollback)) {
+            copyDirectoryWithEmptyDirs(dest, rollback);
+            deleteRecursive(dest);
+        }
+        try {
+            if (!staging.renameTo(dest)) {
+                copyDirectoryWithEmptyDirs(staging, dest);
+                deleteRecursive(staging);
+            }
+        } catch (Exception swapErr) {
+            deleteRecursive(dest);
+            if (hadLive && rollback.exists()) {
+                if (!rollback.renameTo(dest)) {
+                    try { copyDirectoryWithEmptyDirs(rollback, dest); } catch (Exception ignored) {}
+                }
+            }
+            throw swapErr;
+        } finally {
+            deleteRecursive(rollback);
+        }
+    }
+
+    private static void copyDirectoryWithEmptyDirs(File src, File dst) throws Exception {
+        if (src == null || !src.isDirectory()) return;
+        if (dst.isFile()) {
+            throw new java.io.IOException("目标路径已被同名文件占用：" + dst.getName());
+        }
+        dst.mkdirs();
+        File[] children = src.listFiles();
+        if (children == null) return;
+        for (File c : children) {
+            File target = new File(dst, c.getName());
+            if (c.isDirectory()) copyDirectoryWithEmptyDirs(c, target);
+            else {
+                if (target.isDirectory()) {
+                    throw new java.io.IOException("目标路径已被同名目录占用：" + target.getName());
+                }
+                copyFile(c, target);
+            }
+        }
+    }
+
+    private static void collectRegularSaveFiles(File dir, List<File> out) {
+        if (dir == null || !dir.isDirectory()) return;
+        File[] list = dir.listFiles();
+        if (list == null) return;
+        for (File f : list) {
+            if (f.isDirectory()) collectRegularSaveFiles(f, out);
+            else if (f.isFile() && !BACKUP_MANIFEST_FILE.equals(f.getName())) out.add(f);
+        }
+    }
+
+    public static int countSaveFilesRecursive(File dir) {
+        if (dir == null || !dir.isDirectory()) return 0;
+        File[] list = dir.listFiles();
+        if (list == null) return 0;
+        int c = 0;
+        for (File f : list) {
+            if (f.isDirectory()) c += countSaveFilesRecursive(f);
+            else if (f.isFile() && !BACKUP_MANIFEST_FILE.equals(f.getName())) c++;
+        }
+        return c;
     }
 
     public static void copyDirectory(File src, File dst) throws Exception {

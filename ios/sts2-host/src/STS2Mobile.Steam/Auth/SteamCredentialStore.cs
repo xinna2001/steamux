@@ -46,6 +46,12 @@ public sealed class SteamCredentialStore
     /// <summary>The account's Steam ID, kept only once Steam has confirmed this sign-in owns the game; null before then.</summary>
     public ulong? SteamId => HasCredentials && _profile!.SteamId is > 0 ? _profile.SteamId : null;
 
+    /// <summary>
+    /// The authenticated Steam ID of the signed-in account for multi-game directory partitioning, kept even when the account
+    /// does not own Slay the Spire 2 (for example, an account that owns Stardew Valley or Brotato), and cleared on sign-out or new sign-in.
+    /// </summary>
+    public ulong? AccountSteamId => HasCredentials && (_profile!.SteamId ?? _profile.AccountSteamId) is > 0 and var id ? id : null;
+
     /// <summary>The account's Steam name as Steam last sent it, kept with <see cref="SteamId"/>; null if Steam had not sent one.</summary>
     public string? PersonaName => HasCredentials ? _profile!.PersonaName : null;
 
@@ -95,7 +101,13 @@ public sealed class SteamCredentialStore
             File.Delete(_legacyPath);
             return;
         }
-        var profile = new SteamProfile { AccountName = legacy.AccountName, SteamId = legacy.SteamId, PersonaName = legacy.PersonaName };
+        var profile = new SteamProfile
+        {
+            AccountName = legacy.AccountName,
+            SteamId = legacy.SteamId,
+            AccountSteamId = legacy.AccountSteamId ?? legacy.SteamId,
+            PersonaName = legacy.PersonaName
+        };
         _profile = profile;
         _token = legacy.RefreshToken;
         if (SealToken(legacy.RefreshToken, profile) is not { } sealedProfile || !WriteProfile(sealedProfile)) return;
@@ -223,8 +235,22 @@ public sealed class SteamCredentialStore
         if (steamId == 0) throw new ArgumentException("Authenticated Steam ID required.", nameof(steamId));
         var current = _profile!;
         string? name = !string.IsNullOrWhiteSpace(personaName) ? personaName : current.SteamId == steamId ? current.PersonaName : null;
-        if (current.SteamId == steamId && current.PersonaName == name) return true;
-        _profile = current with { SteamId = steamId, PersonaName = name };
+        if (current.SteamId == steamId && current.AccountSteamId == steamId && current.PersonaName == name) return true;
+        _profile = current with { SteamId = steamId, AccountSteamId = steamId, PersonaName = name };
+        return WriteProfile(_profile);
+    }
+
+    /// <summary>
+    /// Records the authenticated Steam ID of the signed-in account without marking Slay the Spire 2 ownership confirmed,
+    /// ensuring other games' per-account save/backup directories stay bound to the stable Steam ID across cold restarts.
+    /// </summary>
+    public bool RecordAccountIdentity(ulong steamId)
+    {
+        if (!HasCredentials) throw new InvalidOperationException("No stored sign-in to record identity for.");
+        if (steamId == 0) throw new ArgumentException("Authenticated Steam ID required.", nameof(steamId));
+        var current = _profile!;
+        if (current.AccountSteamId == steamId) return true;
+        _profile = current with { AccountSteamId = steamId };
         return WriteProfile(_profile);
     }
 
@@ -235,7 +261,7 @@ public sealed class SteamCredentialStore
     public bool ForgetOwnership()
     {
         if (_profile is not { SteamId: not null } current) return true;
-        _profile = current with { SteamId = null, PersonaName = null };
+        _profile = current with { SteamId = null, AccountSteamId = current.AccountSteamId ?? current.SteamId, PersonaName = null };
         return WriteProfile(_profile);
     }
 
@@ -350,6 +376,8 @@ public sealed class SteamCredentialStore
 
         public ulong? SteamId { get; init; }
 
+        public ulong? AccountSteamId { get; init; }
+
         public string? PersonaName { get; init; }
 
         public bool? LockToken { get; init; }
@@ -368,6 +396,8 @@ public sealed class SteamCredentialStore
         public string? RefreshToken { get; set; }
 
         public ulong? SteamId { get; set; }
+
+        public ulong? AccountSteamId { get; set; }
 
         public string? PersonaName { get; set; }
     }

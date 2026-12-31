@@ -178,6 +178,51 @@ def main() -> int:
             adb_shell("input keyevent 4")
             time.sleep(0.8)
 
+    # Capture populated backups & 2-step restore confirmation on synthetic temporary save via adb root (zero APK test hooks)
+    root_res = adb("root", check=False)
+    if root_res.returncode == 0:
+        time.sleep(1.0)
+        adb("wait-for-device", check=False)
+        uid_gid = adb_shell("stat -c '%u:%g' /data/data/com.xinna.steamux/files", check=False)
+        if ":" in uid_gid:
+            seed_dir = "/data/data/com.xinna.steamux/files/games/2868840/saves/standard"
+            adb_shell(
+                f"mkdir -p {seed_dir} && printf '%s' '{{\"tour_seed\":1}}' > {seed_dir}/progress.json "
+                f"&& chown -R {uid_gid} /data/data/com.xinna.steamux/files/games",
+                check=False,
+            )
+            if tap_by_label(["杀戮尖塔 2", "杀戮尖塔"]):
+                time.sleep(1.0)
+                if tap_by_label(["导入与设置"]):
+                    for idx in (1, 2):
+                        adb_shell(
+                            f"printf '%s' '{{\"tour_seed\":{idx}}}' > {seed_dir}/progress.json "
+                            f"&& chown {uid_gid} {seed_dir}/progress.json",
+                            check=False,
+                        )
+                        if tap_by_label(["备份与恢复"]):
+                            tap_by_label(["备份当前进度"])
+                            time.sleep(1.0)
+                    if tap_by_label(["备份与恢复"]):
+                        time.sleep(0.8)
+                        shots.append(screencap(out_dir / "android-05b-backups-populated.png"))
+                        if tap_by_label(["恢复"]):
+                            time.sleep(0.8)
+                            shots.append(screencap(out_dir / "android-05c-restore-confirm.png"))
+                            if not tap_by_label(["取消", "关闭弹层"]):
+                                adb_shell("input keyevent 4")
+                                time.sleep(0.6)
+                        else:
+                            if not tap_by_label(["关闭弹层"]):
+                                adb_shell("input keyevent 4")
+                                time.sleep(0.6)
+                    adb_shell("input keyevent 4")
+                    time.sleep(0.7)
+                if not tap_by_label(["游戏库"]):
+                    adb_shell("input keyevent 4")
+                    time.sleep(0.7)
+            adb_shell("rm -rf /data/data/com.xinna.steamux/files/games/2868840", check=False)
+
     adb_shell("input swipe 540 1800 540 650 320")
     time.sleep(1.0)
     shots.append(screencap(out_dir / "android-06-poster-wall-lower.png"))

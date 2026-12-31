@@ -102,6 +102,8 @@ public final class MainActivity extends Activity {
     private SteaMuxCatalogAndStore store;
     private Screen currentScreen = Screen.LIBRARY;
     private int selectedAppId = SteaMuxCatalogAndStore.APP_STS2;
+    private int pendingPickAppId = SteaMuxCatalogAndStore.APP_STS2;
+    private String pendingPickAccountKey = "local";
     private boolean browseNexusTab = false;
     private String workshopQuery = "";
     private List<SteaMuxCatalogAndStore.WorkshopEntry> workshopResults = new ArrayList<>();
@@ -138,9 +140,38 @@ public final class MainActivity extends Activity {
             }
         }
         store = new SteaMuxCatalogAndStore(this);
+        if (savedInstanceState != null) {
+            String savedScreen = savedInstanceState.getString("state_screen");
+            if (savedScreen != null) {
+                try {
+                    currentScreen = Screen.valueOf(savedScreen);
+                } catch (IllegalArgumentException ignored) {}
+            }
+            selectedAppId = savedInstanceState.getInt("state_selected_app_id", SteaMuxCatalogAndStore.APP_STS2);
+            pendingPickAppId = savedInstanceState.getInt("state_pending_pick_app_id", selectedAppId);
+            String savedAcct = savedInstanceState.getString("state_pending_pick_acct");
+            pendingPickAccountKey = savedAcct != null ? savedAcct : store.currentAccountKey();
+            browseNexusTab = savedInstanceState.getBoolean("state_browse_nexus", false);
+            workshopQuery = savedInstanceState.getString("state_workshop_query", "");
+        } else {
+            pendingPickAccountKey = store.currentAccountKey();
+        }
         buildShell();
-        handleDeepLink(getIntent());
+        if (savedInstanceState == null) {
+            handleDeepLink(getIntent());
+        }
         triggerSilentSelfUpdateCheck(false);
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putString("state_screen", currentScreen.name());
+        outState.putInt("state_selected_app_id", selectedAppId);
+        outState.putInt("state_pending_pick_app_id", pendingPickAppId);
+        outState.putString("state_pending_pick_acct", pendingPickAccountKey);
+        outState.putBoolean("state_browse_nexus", browseNexusTab);
+        outState.putString("state_workshop_query", workshopQuery != null ? workshopQuery : "");
     }
 
     @Override
@@ -308,7 +339,11 @@ public final class MainActivity extends Activity {
         } else {
             LinearLayout body = new LinearLayout(this);
             body.setOrientation(LinearLayout.VERTICAL);
-            body.setPadding(dp(18), dp(14), dp(18), dp(28));
+            if (currentScreen == Screen.LIBRARY) {
+                body.setPadding(dp(18), dp(10), dp(18), dp(16));
+            } else {
+                body.setPadding(dp(18), dp(14), dp(18), dp(28));
+            }
             switch (currentScreen) {
                 case LIBRARY:
                     buildLibraryScreen(body);
@@ -415,12 +450,12 @@ public final class MainActivity extends Activity {
         header.addView(new View(this), new LinearLayout.LayoutParams(0, dp(1), 1f));
         header.addView(buildLayoutToggle(layoutMode));
         body.addView(header);
-        spacer(body, 14);
+        spacer(body, 10);
 
         // Featured Hero Banner Card
         SteaMuxCatalogAndStore.GameSpec heroGame = store.getHeroFeaturedGame();
         body.addView(buildHeroCard(heroGame, layoutMode == SteaMuxCatalogAndStore.LAYOUT_BANNER_ICONS));
-        spacer(body, 14);
+        spacer(body, 10);
 
         // Filter Pills: 已安装 X | 全部 5 (dark-cyan #0E2439 fill + #38BDF8 border when selected)
         LinearLayout chips = new LinearLayout(this);
@@ -440,7 +475,7 @@ public final class MainActivity extends Activity {
         clp.leftMargin = dp(10);
         chips.addView(chipAll, clp);
         body.addView(chips);
-        spacer(body, 14);
+        spacer(body, 10);
 
         List<SteaMuxCatalogAndStore.GameSpec> games = store.getGamesFiltered(filterInstalled);
         if (games.isEmpty()) {
@@ -471,7 +506,7 @@ public final class MainActivity extends Activity {
                 rlp.leftMargin = dp(12);
                 row.addView(right, rlp);
                 body.addView(row);
-                spacer(body, 12);
+                spacer(body, 10);
             }
         } else {
             for (int i = 0; i < games.size(); i += 3) {
@@ -536,7 +571,7 @@ public final class MainActivity extends Activity {
 
     private View buildHeroCard(SteaMuxCatalogAndStore.GameSpec game, boolean tall) {
         boolean installed = store.isInstalled(game.appId);
-        int heroH = tall ? 198 : 158;
+        int heroH = tall ? 192 : 122;
 
         FrameLayout frame = new FrameLayout(this);
         frame.setHapticFeedbackEnabled(false);
@@ -631,19 +666,20 @@ public final class MainActivity extends Activity {
         ImageView img = new ImageView(this);
         img.setScaleType(ImageView.ScaleType.CENTER_CROP);
         SteaMuxArtworkLoader.bind(this, game.appId, false, img);
-        art.addView(img, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(238)));
+        art.addView(img, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(192)));
         card.addView(art);
 
         LinearLayout meta = new LinearLayout(this);
         meta.setOrientation(LinearLayout.VERTICAL);
-        meta.setPadding(dp(12), dp(10), dp(12), dp(12));
-        TextView titleTv = label(game.titleZh, 14.5f, C_INK, true);
+        meta.setPadding(dp(11), dp(8), dp(11), dp(9));
+        TextView titleTv = label(game.titleZh, 14f, C_INK, true);
         titleTv.setSingleLine(true);
         titleTv.setEllipsize(TextUtils.TruncateAt.END);
         meta.addView(titleTv);
 
         TextView subTv = label(store.buildPosterCardSubtitle(game), 11.5f, C_SUB, false);
         subTv.setSingleLine(true);
+        subTv.setEllipsize(TextUtils.TruncateAt.END);
         subTv.setPadding(0, dp(2), 0, 0);
         meta.addView(subTv);
         card.addView(meta);
@@ -664,13 +700,14 @@ public final class MainActivity extends Activity {
         clipRounded(sq, 22);
         ImageView img = new ImageView(this);
         img.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        float topCrop = game.appId == SteaMuxCatalogAndStore.APP_STARDEW ? 0.14f : 0f;
+        float topCrop = (game.appId == SteaMuxCatalogAndStore.APP_STS2) ? 0f : 0.16f;
         SteaMuxArtworkLoader.bind(this, game.appId, false, topCrop, img);
         sq.addView(img, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(102)));
         col.addView(sq, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(102)));
 
         TextView t = label(game.shortGridTitleZh, 13f, C_INK, true);
         t.setSingleLine(true);
+        t.setEllipsize(TextUtils.TruncateAt.END);
         t.setGravity(Gravity.CENTER);
         t.setPadding(0, dp(7), 0, dp(1));
         col.addView(t);
@@ -685,6 +722,11 @@ public final class MainActivity extends Activity {
     }
 
     private void openDetail(int appId) {
+        if (selectedAppId != appId) {
+            workshopResults.clear();
+            workshopQuery = "";
+            workshopLoading = false;
+        }
         selectedAppId = appId;
         currentScreen = Screen.GAME_DETAIL;
         rebuild();
@@ -697,14 +739,14 @@ public final class MainActivity extends Activity {
         SteaMuxCatalogAndStore.GameSpec game = store.findGame(selectedAppId);
         boolean isSts2 = game.appId == SteaMuxCatalogAndStore.APP_STS2;
         boolean installed = store.isInstalled(game.appId);
+        boolean sts2RunnerOnly = isSts2 && !installed && store.isSts2EngineApkInstalled();
         boolean activeDl = isSts2 && downloadingEngine;
 
         // 1. Full-bleed Hero Artwork + Gradient Scrim + Floating "< 游戏库" + Overlapping 2:3 Mini Poster
-        // Dynamic ~43% viewport hero stage so primary CTA sits right at ~48-50% vertical proportion on 19.5:9 screens!
         FrameLayout heroStage = new FrameLayout(this);
         int screenHeightDp = Math.round(getResources().getDisplayMetrics().heightPixels
                 / Math.max(1f, getResources().getDisplayMetrics().density));
-        int stageHeightDp = Math.max(296, Math.min(420, Math.round(screenHeightDp * 0.43f)));
+        int stageHeightDp = Math.max(308, Math.min(436, Math.round(screenHeightDp * 0.455f)));
 
         ImageView heroImg = new ImageView(this);
         heroImg.setScaleType(ImageView.ScaleType.CENTER_CROP);
@@ -781,6 +823,11 @@ public final class MainActivity extends Activity {
             TextView st = label(store.formatLocalSaveStatus(game.appId), 12.5f, C_EMERALD, true);
             st.setPadding(dp(5), 0, 0, 0);
             statusRow.addView(st);
+        } else if (sts2RunnerOnly) {
+            statusRow.addView(SteaMuxIcons.create(this, SteaMuxIcons.Kind.FOLDER_IMPORT, C_CYAN, 14));
+            TextView st = label("运行器已安装 · 待导入正版游戏本体", 12.5f, C_CYAN_TEXT, true);
+            st.setPadding(dp(5), 0, 0, 0);
+            statusRow.addView(st);
         } else {
             statusRow.addView(SteaMuxIcons.create(this, SteaMuxIcons.Kind.DOWNLOAD, C_CYAN, 14));
             TextView st = label("尚未下载 · " + game.sizeEstimate, 12.5f, C_CYAN_TEXT, true);
@@ -803,10 +850,16 @@ public final class MainActivity extends Activity {
         if (activeDl) {
             content.addView(buildInlineProgressBox());
         } else {
-            content.addView(makeFullCtaButton("开始游戏", C_EMERALD, C_EMERALD_INK, SteaMuxIcons.Kind.PLAY,
+            String primaryLabel = sts2RunnerOnly ? "导入正版游戏文件" : "开始游戏";
+            SteaMuxIcons.Kind primaryIcon = sts2RunnerOnly ? SteaMuxIcons.Kind.FOLDER_IMPORT : SteaMuxIcons.Kind.PLAY;
+            content.addView(makeFullCtaButton(primaryLabel, C_EMERALD, C_EMERALD_INK, primaryIcon,
                     () -> handlePrimaryPlayOrDownload(game)));
             if (!installed) {
-                TextView cloudTip = label("支持在「导入与设置」导入正版游戏目录或存档压缩包", 12f, C_MUTED, false);
+                TextView cloudTip = label(
+                        sts2RunnerOnly
+                                ? "运行器已安装，导入正版 sts2.pck 与 sts2.dll 后即可标记为已安装"
+                                : "支持在「导入与设置」导入正版游戏目录或存档压缩包",
+                        12f, C_SUB, false);
                 cloudTip.setGravity(Gravity.CENTER);
                 cloudTip.setPadding(0, dp(10), 0, 0);
                 content.addView(cloudTip);
@@ -965,16 +1018,19 @@ public final class MainActivity extends Activity {
 
     private void handlePrimaryPlayOrDownload(SteaMuxCatalogAndStore.GameSpec game) {
         if (game.appId == SteaMuxCatalogAndStore.APP_STS2) {
-            if (store.isSts2EngineApkInstalled()) {
-                store.recordGameLaunched(game.appId);
-                Intent launch = store.getSts2EngineLaunchIntent();
-                if (launch != null) {
-                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    startActivity(launch);
+            if (store.isInstalled(game.appId)) {
+                if (store.isSts2EngineApkInstalled()) {
+                    launchSts2Engine(game);
                     return;
                 }
+                startSts2EngineDownloadAndInstall(game);
+                return;
             }
-            if (!store.isSteamSignedIn() && !store.hasLocalGamePayload(game.appId)) {
+            if (store.isSts2EngineApkInstalled()) {
+                showGameFileImportSheet(game);
+                return;
+            }
+            if (!store.isSteamSignedIn()) {
                 showSteamLoginPromptSheet(game);
                 return;
             }
@@ -996,6 +1052,17 @@ public final class MainActivity extends Activity {
         intent.putExtra("game_title", game.titleZh);
         intent.putExtra("process_name", game.processName);
         startActivity(intent);
+    }
+
+    private void launchSts2Engine(SteaMuxCatalogAndStore.GameSpec game) {
+        store.recordGameLaunched(game.appId);
+        Intent launch = store.getSts2EngineLaunchIntent();
+        if (launch != null) {
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(launch);
+        } else {
+            toast("未找到已安装的运行器入口，请重新安装运行器");
+        }
     }
 
     private void startSts2EngineDownloadAndInstall(SteaMuxCatalogAndStore.GameSpec game) {
@@ -1097,9 +1164,19 @@ public final class MainActivity extends Activity {
         sc.setPadding(dp(13), 0, 0, 0);
         sc.addView(label(store.formatLocalSaveStatus(game.appId), 15.5f, C_INK, true));
         sc.addView(label(store.formatDetailedSaveSubtitle(game.appId), 12f, C_SUB, false));
-        TextView techTv = label(dep.detail, 11.5f, hasSaves ? 0xFF6EE7B7 : C_CYAN_TEXT, false);
-        techTv.setPadding(0, dp(3), 0, 0);
-        sc.addView(techTv);
+        String extraLine = null;
+        if (dep.valid) {
+            extraLine = (game.appId == SteaMuxCatalogAndStore.APP_BROTATO && !dep.mergedDlcs.isEmpty())
+                    ? ("游戏本体已就绪 · 已合并 " + dep.mergedDlcs.size() + " 个 DLC")
+                    : "游戏本体文件已就绪";
+        } else if (game.appId == SteaMuxCatalogAndStore.APP_STS2 && store.isSts2EngineApkInstalled()) {
+            extraLine = "运行器已安装 · 待导入正版游戏本体";
+        }
+        if (extraLine != null) {
+            TextView techTv = label(extraLine, 11.5f, hasSaves ? 0xFF6EE7B7 : C_CYAN_TEXT, false);
+            techTv.setPadding(0, dp(3), 0, 0);
+            sc.addView(techTv);
+        }
         statusCard.addView(sc, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         body.addView(statusCard);
         spacer(body, 18);
@@ -1113,6 +1190,11 @@ public final class MainActivity extends Activity {
         phoneCard.addView(hairline());
         phoneCard.addView(makeBorderlessDetailRow(SteaMuxIcons.Kind.DOC_DOWN, "导出存档",
                 hasSaves ? "打包为 ZIP" : "暂无可导出存档", false, true, () -> exportSavesFlow(game)));
+        if (store.isSteamSignedIn() && store.hasUnassignedLocalSaves(game.appId)) {
+            phoneCard.addView(hairline());
+            phoneCard.addView(makeBorderlessDetailRow(SteaMuxIcons.Kind.TRAY_IMPORT, "认领未登录本机存档",
+                    "并入当前账号", true, true, () -> showClaimUnassignedSavesSheet(game)));
+        }
         body.addView(phoneCard);
         spacer(body, 7);
         body.addView(label("安卓端存档按 Steam 账号隔离保存在本机（原版与 Mod 存档互不覆盖）；与电脑端互传进度请使用「导出存档 / 导入存档文件」。", 11.5f, C_MUTED, false));
@@ -1319,33 +1401,33 @@ public final class MainActivity extends Activity {
         }));
         spacer(body, 14);
 
-        LinearLayout searchBox = new LinearLayout(this);
-        searchBox.setOrientation(LinearLayout.HORIZONTAL);
-        searchBox.setGravity(Gravity.CENTER_VERTICAL);
-        searchBox.setPadding(dp(14), dp(4), dp(8), dp(4));
-        searchBox.setBackground(box(C_CARD, 14, C_BORDER, 1));
-        searchBox.addView(SteaMuxIcons.create(this, SteaMuxIcons.Kind.SEARCH, C_MUTED, 17));
-
-        EditText input = new EditText(this);
-        input.setHapticFeedbackEnabled(false);
-        input.setText(workshopQuery);
-        input.setHint("搜索《" + game.titleZh + "》的 Mod");
-        input.setHintTextColor(C_MUTED);
-        input.setTextColor(C_INK);
-        input.setTextSize(14f);
-        input.setSingleLine(true);
-        input.setBackgroundColor(Color.TRANSPARENT);
-        input.setPadding(dp(10), dp(8), dp(10), dp(8));
-        searchBox.addView(input, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
         if (!browseNexusTab) {
+            LinearLayout searchBox = new LinearLayout(this);
+            searchBox.setOrientation(LinearLayout.HORIZONTAL);
+            searchBox.setGravity(Gravity.CENTER_VERTICAL);
+            searchBox.setPadding(dp(14), dp(4), dp(8), dp(4));
+            searchBox.setBackground(box(C_CARD, 14, C_BORDER, 1));
+            searchBox.addView(SteaMuxIcons.create(this, SteaMuxIcons.Kind.SEARCH, C_MUTED, 17));
+
+            EditText input = new EditText(this);
+            input.setHapticFeedbackEnabled(false);
+            input.setText(workshopQuery);
+            input.setHint("搜索《" + game.titleZh + "》的 Mod");
+            input.setHintTextColor(C_MUTED);
+            input.setTextColor(C_INK);
+            input.setTextSize(14f);
+            input.setSingleLine(true);
+            input.setBackgroundColor(Color.TRANSPARENT);
+            input.setPadding(dp(10), dp(8), dp(10), dp(8));
+            searchBox.addView(input, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
             searchBox.addView(makeCyanOutlinePill("搜索", () -> {
                 workshopQuery = input.getText().toString();
                 triggerWorkshopSearch();
             }));
+            body.addView(searchBox);
+            spacer(body, 12);
         }
-        body.addView(searchBox);
-        spacer(body, 12);
 
         // 2-Segment Switcher: 创意工坊 | Nexus Mods
         LinearLayout seg = new LinearLayout(this);
@@ -1882,7 +1964,7 @@ public final class MainActivity extends Activity {
         for (SteaMuxCatalogAndStore.ModItem m : mods) {
             listCard.addView(hairline());
             final String mid = m.id;
-            listCard.addView(makeGreenCheckboxRow(m.name, "v" + m.version + "  ·  " + m.source, "兼容核验", true, on -> {
+            listCard.addView(makeGreenCheckboxRow(m.name, "v" + m.version + "  ·  " + m.source, "完整性与挂载核验", true, on -> {
                 if (on) updModIds.add(mid);
                 else updModIds.remove(mid);
                 refreshBtnText.run();
@@ -1891,7 +1973,7 @@ public final class MainActivity extends Activity {
 
         c.addView(listCard);
         spacer(c, 12);
-        c.addView(makeShieldSafetyNote("更新前会强制自动备份当前存档；若备份失败将立即中止更新。"));
+        c.addView(makeShieldSafetyNote("更新前会强制自动备份当前存档；若备份或校验失败将立即中止。"));
         spacer(c, 16);
 
         refreshBtnText.run();
@@ -1910,25 +1992,29 @@ public final class MainActivity extends Activity {
                         }
                     }
                     if (doBase) {
-                        store.prepareAndInspectDepotForLaunch(game.appId);
-                    }
-                    if (!selectedMods.isEmpty()) {
-                        if (game.appId == SteaMuxCatalogAndStore.APP_CARD_SURVIVAL) {
-                            store.syncCsffBepInExPlugins();
-                        } else if (game.appId == SteaMuxCatalogAndStore.APP_DST) {
-                            store.stageDstModOverridesLua();
+                        SteaMuxCatalogAndStore.DepotInspection dep = store.prepareAndInspectDepotForLaunch(game.appId);
+                        if (game.appId != SteaMuxCatalogAndStore.APP_STS2 && !dep.valid) {
+                            throw new java.io.IOException(dep.headline);
                         }
                     }
+                    final int verifiedMods = !selectedMods.isEmpty()
+                            ? store.verifyAndSyncSelectedMods(game.appId, selectedMods)
+                            : 0;
                     uiHandler.post(() -> {
                         if (game.appId == SteaMuxCatalogAndStore.APP_STS2 && doBase) {
                             startSts2EngineDownloadAndInstall(game);
                         } else {
                             rebuild();
-                            toast("已完成存档备份与《" + game.titleZh + "》" + count + " 项勾选更新校验");
+                            String doneMsg = (doBase && verifiedMods > 0)
+                                    ? ("已完成存档备份、游戏本体与 " + verifiedMods + " 个勾选 Mod 挂载核验")
+                                    : (verifiedMods > 0
+                                            ? ("已完成存档备份与 " + verifiedMods + " 个勾选 Mod 完整性及挂载核验")
+                                            : ("已完成存档备份与《" + game.titleZh + "》本体核验"));
+                            toast(doneMsg);
                         }
                     });
                 } catch (Exception backupErr) {
-                    uiHandler.post(() -> toast("自动备份失败，已中止更新以保护存档：" + backupErr.getMessage()));
+                    uiHandler.post(() -> toast("更新核验未完成，已中止以保护当前数据：" + backupErr.getMessage()));
                 }
             });
         });
@@ -2009,18 +2095,9 @@ public final class MainActivity extends Activity {
                 tc.addView(label(b.fileCount + " 个文件 · " + SteaMuxCatalogAndStore.formatBytes(b.totalBytes), 11.5f, C_SUB, false));
                 item.addView(tc, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
                 item.addView(makeCyanOutlinePill("恢复", () -> {
+                    final String lockedAcct = store.currentAccountKey();
                     d.dismiss();
-                    bgPool.execute(() -> {
-                        try {
-                            store.restoreBackup(game.appId, b);
-                            uiHandler.post(() -> {
-                                rebuild();
-                                toast("已恢复 " + b.timeLabel + " 的进度（原进度已自动留存备份）");
-                            });
-                        } catch (Exception e) {
-                            uiHandler.post(() -> toast("恢复失败：" + e.getMessage()));
-                        }
-                    });
+                    showRestoreConfirmSheet(game, b, lockedAcct);
                 }));
                 LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -2048,6 +2125,97 @@ public final class MainActivity extends Activity {
                 }
             });
         }));
+        disableHapticsTree(c);
+        d.show();
+    }
+
+    /** 13b: 恢复备份二次确认弹层（明确展示游戏、账号、档位与时间，并保留现档自动备份与原快照） */
+    private void showRestoreConfirmSheet(
+            SteaMuxCatalogAndStore.GameSpec game,
+            SteaMuxCatalogAndStore.BackupEntry b,
+            final String lockedAcct
+    ) {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        Dialog d = createBottomSheet(c);
+
+        c.addView(buildSheetHeaderWithClose("确认恢复这份备份？", d));
+        spacer(c, 8);
+        c.addView(label("即将把《" + game.titleZh + "》恢复到所选时间点的存档状态。", 13f, C_SUB, false));
+        spacer(c, 12);
+
+        String acctLabel = store.isSteamSignedIn() ? store.getSteamAccountLabel() : "本机未登录存档";
+        LinearLayout metaCard = cardGroup();
+        metaCard.setBackground(box(0xFF111B28, 14, 0xFF213247, 1));
+        metaCard.addView(makeStackedCompareRow(SteaMuxIcons.Kind.TAB_USER, "所属游戏与账号",
+                acctLabel, game.titleZh));
+        metaCard.addView(hairline());
+        metaCard.addView(makeStackedCompareRow(SteaMuxIcons.Kind.CLOCK_HISTORY, b.kindLabel,
+                "覆盖范围：原版存档 + Mod 存档（共 " + b.fileCount + " 个文件）",
+                b.timeLabel));
+        c.addView(metaCard);
+        spacer(c, 12);
+
+        c.addView(makeShieldSafetyNote("恢复前会先自动备份当前手机进度，且本次选中的原快照也会保留；若账号发生变化会自动中止。"));
+        spacer(c, 16);
+
+        c.addView(makeFullCtaButton("确认恢复进度", C_EMERALD, C_EMERALD_INK, null, () -> {
+            d.dismiss();
+            bgPool.execute(() -> {
+                try {
+                    if (!lockedAcct.equals(store.currentAccountKey())) {
+                        throw new java.io.IOException("确认期间 Steam 账号已切换，已取消恢复");
+                    }
+                    store.restoreBackup(game.appId, b);
+                    uiHandler.post(() -> {
+                        rebuild();
+                        toast("已恢复 " + b.timeLabel + " 的进度（恢复前现档与原快照均已保留）");
+                    });
+                } catch (Exception e) {
+                    uiHandler.post(() -> toast("恢复失败：" + e.getMessage()));
+                }
+            });
+        }));
+        spacer(c, 10);
+        c.addView(makeCenteredTextCancel("取消", d::dismiss));
+        disableHapticsTree(c);
+        d.show();
+    }
+
+    private void showClaimUnassignedSavesSheet(SteaMuxCatalogAndStore.GameSpec game) {
+        final String lockedAcct = store.currentAccountKey();
+        final String acctLabel = store.getSteamAccountLabel();
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        Dialog d = createBottomSheet(c);
+
+        c.addView(buildSheetHeaderWithClose("认领未登录本机存档？", d));
+        spacer(c, 8);
+        c.addView(label("检测到你在未登录状态下保存过《" + game.titleZh + "》本机进度。确认后将其复制到当前账号（"
+                + acctLabel + "），退出账号后原有的未登录存档仍保留不动。", 13f, C_SUB, false));
+        spacer(c, 12);
+        c.addView(makeShieldSafetyNote("若当前账号已有本机进度，认领前会先自动创建安全备份。"));
+        spacer(c, 16);
+
+        c.addView(makeFullCtaButton("确认认领到当前账号", C_EMERALD, C_EMERALD_INK, null, () -> {
+            d.dismiss();
+            bgPool.execute(() -> {
+                try {
+                    if (!lockedAcct.equals(store.currentAccountKey())) {
+                        throw new java.io.IOException("确认期间 Steam 账号已切换，已取消认领");
+                    }
+                    int count = store.claimUnassignedLocalSavesToCurrentAccount(game.appId);
+                    uiHandler.post(() -> {
+                        rebuild();
+                        toast("已将 " + count + " 个未绑定存档文件认领到当前账号");
+                    });
+                } catch (Exception e) {
+                    uiHandler.post(() -> toast("认领失败：" + e.getMessage()));
+                }
+            });
+        }));
+        spacer(c, 10);
+        c.addView(makeCenteredTextCancel("取消", d::dismiss));
         disableHapticsTree(c);
         d.show();
     }
@@ -2081,6 +2249,13 @@ public final class MainActivity extends Activity {
             d.dismiss();
             openSystemArchivePicker(REQ_PICK_GAME_ZIP);
         }));
+        if (game.appId == SteaMuxCatalogAndStore.APP_STS2 && store.isSts2EngineApkInstalled()) {
+            spacer(c, 10);
+            c.addView(makeFullCtaButton("直接打开已安装的独立运行器", C_ELEVATED, C_CYAN_TEXT, SteaMuxIcons.Kind.PLAY, () -> {
+                d.dismiss();
+                launchSts2Engine(game);
+            }));
+        }
         if (game.appId == SteaMuxCatalogAndStore.APP_BROTATO && store.hasLocalGamePayload(SteaMuxCatalogAndStore.APP_BROTATO)) {
             spacer(c, 10);
             c.addView(makeFullCtaButton("仅追加合并 DLC 扩展包 (.pck / .zip)", C_ELEVATED, C_CYAN_TEXT, SteaMuxIcons.Kind.LAYERS, () -> {
@@ -2094,34 +2269,57 @@ public final class MainActivity extends Activity {
         d.show();
     }
 
-    /** 15: 导入这份存档？ Bottom Sheet */
-    private void showSaveImportConfirmSheet(Uri uri, SteaMuxCatalogAndStore.ZipSaveInspection info) {
+    /** 15: 导入这份存档？ Bottom Sheet（明确列出原版与 Mod 处理范围并固定所属游戏与账号） */
+    private void showSaveImportConfirmSheet(
+            final int targetAppId,
+            final String expectedAccountKey,
+            Uri uri,
+            SteaMuxCatalogAndStore.ZipSaveInspection info
+    ) {
+        SteaMuxCatalogAndStore.GameSpec targetGame = store.findGame(targetAppId);
+        boolean modsOn = store.isModsMasterEnabled(targetAppId);
+        boolean replaceStd = info.singleJsonFile ? !modsOn : info.hasStandard;
+        boolean replaceMod = info.singleJsonFile ? modsOn : info.hasModded;
+
         LinearLayout c = new LinearLayout(this);
         c.setOrientation(LinearLayout.VERTICAL);
         Dialog d = createBottomSheet(c);
 
         c.addView(buildSheetHeaderWithClose("导入这份存档？", d));
+        spacer(c, 8);
+        String acctLabel = store.isSteamSignedIn() ? store.getSteamAccountLabel() : "本机未登录存档";
+        c.addView(label("目标游戏：《" + targetGame.titleZh + "》 · " + acctLabel, 12.5f, C_SUB, false));
         spacer(c, 10);
 
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(14), dp(12), dp(14), dp(12));
-        box.setBackground(box(C_INPUT, 12, C_BORDER, 1));
-        box.addView(label(info.fileCount + " 个存档文件 · " + SteaMuxCatalogAndStore.formatBytes(info.totalBytes), 14.5f, C_INK, true));
-        String kindDesc = info.singleJsonFile
-                ? "单文件 JSON 存档进度"
-                : (info.hasModded ? "包含 Mod 存档与原版进度" : "原版存档进度");
-        box.addView(label(kindDesc, 12f, C_EMERALD, false));
+        LinearLayout box = cardGroup();
+        box.setBackground(box(0xFF111B28, 14, 0xFF213247, 1));
+        box.addView(makeStackedCompareRow(SteaMuxIcons.Kind.ZIP_ARCHIVE,
+                info.singleJsonFile ? "单文件 JSON 存档" : "存档压缩包校验通过",
+                "共 " + info.fileCount + " 个有效文件",
+                SteaMuxCatalogAndStore.formatBytes(info.totalBytes)));
+        box.addView(hairline());
+        box.addView(makeStackedCompareRow(SteaMuxIcons.Kind.PHONE,
+                "原版存档",
+                replaceStd ? "将写入并更新对应原版存档文件" : "未包含 · 现有原版存档保留不动",
+                replaceStd ? "本次更新" : "保留不变"));
+        box.addView(hairline());
+        box.addView(makeStackedCompareRow(SteaMuxIcons.Kind.PUZZLE,
+                "Mod 存档",
+                replaceMod ? "将写入并更新对应 Mod 存档文件" : "未包含 · 现有 Mod 存档保留不动",
+                replaceMod ? "本次更新" : "保留不变"));
         c.addView(box);
         spacer(c, 10);
-        c.addView(makeShieldSafetyNote("当前手机进度会先自动备份，备份成功后才导入这份存档。"));
+        c.addView(makeShieldSafetyNote("导入前会先自动备份当前手机进度，未选中的存档档位保持不变；若期间切换账号将自动中止。"));
         spacer(c, 16);
 
         c.addView(makeFullCtaButton("备份并导入", C_EMERALD, C_EMERALD_INK, null, () -> {
             d.dismiss();
             bgPool.execute(() -> {
                 try {
-                    int n = store.importSaveZip(selectedAppId, uri);
+                    if (!expectedAccountKey.equals(store.currentAccountKey())) {
+                        throw new java.io.IOException("确认期间 Steam 账号已切换，已取消导入以保护各账号存档");
+                    }
+                    int n = store.importSaveZip(targetAppId, uri);
                     uiHandler.post(() -> {
                         rebuild();
                         toast("已自动备份原进度，并导入 " + n + " 个存档文件");
@@ -2330,6 +2528,8 @@ public final class MainActivity extends Activity {
     // SAF File Pickers & Export Share
     // =========================================================================
     private void openSystemArchivePicker(int reqCode) {
+        pendingPickAppId = selectedAppId;
+        pendingPickAccountKey = store.currentAccountKey();
         Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         pick.addCategory(Intent.CATEGORY_OPENABLE);
         pick.setType("*/*");
@@ -2376,11 +2576,13 @@ public final class MainActivity extends Activity {
         }
         if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
         final Uri uri = data.getData();
+        final int targetAppId = pendingPickAppId;
+        final String expectedAcct = pendingPickAccountKey != null ? pendingPickAccountKey : store.currentAccountKey();
 
         if (requestCode == REQ_PICK_MOD_ZIP) {
             bgPool.execute(() -> {
                 try {
-                    String name = store.importModZip(selectedAppId, uri);
+                    String name = store.importModZip(targetAppId, uri);
                     uiHandler.post(() -> {
                         rebuild();
                         toast("已导入 Mod：" + name);
@@ -2390,10 +2592,20 @@ public final class MainActivity extends Activity {
                 }
             });
         } else if (requestCode == REQ_PICK_SAVE_ZIP) {
+            if (!expectedAcct.equals(store.currentAccountKey())) {
+                toast("选择文件期间 Steam 账号已切换，请重新选择存档文件");
+                return;
+            }
             bgPool.execute(() -> {
                 try {
                     SteaMuxCatalogAndStore.ZipSaveInspection info = store.inspectSaveZip(uri);
-                    uiHandler.post(() -> showSaveImportConfirmSheet(uri, info));
+                    uiHandler.post(() -> {
+                        if (!expectedAcct.equals(store.currentAccountKey())) {
+                            toast("校验期间 Steam 账号已切换，已取消导入");
+                            return;
+                        }
+                        showSaveImportConfirmSheet(targetAppId, expectedAcct, uri, info);
+                    });
                 } catch (Exception e) {
                     uiHandler.post(() -> toast("存档校验未通过：" + e.getMessage()));
                 }
@@ -2401,7 +2613,7 @@ public final class MainActivity extends Activity {
         } else if (requestCode == REQ_PICK_GAME_ZIP) {
             bgPool.execute(() -> {
                 try {
-                    String summary = store.importGameZip(selectedAppId, uri);
+                    String summary = store.importGameZip(targetAppId, uri);
                     uiHandler.post(() -> {
                         rebuild();
                         toast(summary);

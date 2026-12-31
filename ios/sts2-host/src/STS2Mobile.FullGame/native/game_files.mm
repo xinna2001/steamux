@@ -21,6 +21,20 @@ extern "C" __attribute__((visibility("default"))) int sts2_files_exclude_from_ba
 	return [url setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil] ? 1 : 0;
 }
 
+extern "C" __attribute__((visibility("default"))) int sts2_files_include_in_backup(const char *path) {
+	NSURL *url = [NSURL fileURLWithFileSystemRepresentation:path isDirectory:YES relativeToURL:nil];
+	return [url setResourceValue:@NO forKey:NSURLIsExcludedFromBackupKey error:nil] ? 1 : 0;
+}
+
+extern "C" __attribute__((visibility("default"))) int sts2_files_is_excluded_from_backup(const char *path) {
+	NSURL *url = [NSURL fileURLWithFileSystemRepresentation:path isDirectory:YES relativeToURL:nil];
+	NSNumber *val = nil;
+	if (![url getResourceValue:&val forKey:NSURLIsExcludedFromBackupKey error:nil] || val == nil) {
+		return -1;
+	}
+	return val.boolValue ? 1 : 0;
+}
+
 extern "C" __attribute__((visibility("default"))) const char *sts2_files_caches_dir(void) {
 	static char path[PATH_MAX];
 	static dispatch_once_t once;
@@ -49,5 +63,6 @@ extern "C" __attribute__((visibility("default"))) const char *sts2_files_bundle_
 // directly, the managed host finds them by name.
 __attribute__((used)) static void *volatile gFileExports[] = {
 	(void *)&sts2_files_free_bytes, (void *)&sts2_files_exclude_from_backup,
+	(void *)&sts2_files_include_in_backup, (void *)&sts2_files_is_excluded_from_backup,
 	(void *)&sts2_files_caches_dir, (void *)&sts2_files_bundle_id
 };
