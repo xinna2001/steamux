@@ -445,12 +445,19 @@ public static class SteaMuxGameZipImporter
         if (entries.Count == 0)
             return (false, "所选压缩包为空或路径格式无效。", 0, []);
 
-        if (appId == 2868840)
-            return ImportSpire2(entries, targetFolder, cancel);
-        if (appId == 413150)
-            return ImportStardewValley(entries, targetFolder, cancel);
-        if (appId == 1942280)
-            return ImportBrotato(entries, targetFolder, cancel);
+        try
+        {
+            if (appId == 2868840)
+                return ImportSpire2(entries, targetFolder, cancel);
+            if (appId == 413150)
+                return ImportStardewValley(entries, targetFolder, cancel);
+            if (appId == 1942280)
+                return ImportBrotato(entries, targetFolder, cancel);
+        }
+        catch (System.IO.InvalidDataException ex)
+        {
+            return (false, ex.Message, 0, []);
+        }
 
         return (false, "暂不支持该游戏的压缩包结构。", 0, []);
     }
@@ -476,10 +483,25 @@ public static class SteaMuxGameZipImporter
                     return (false, $"压缩包中缺少正版游戏文件：{fileName}。请将电脑 Steam 目录下的完整游戏文件夹打包为 ZIP 后重试。", 0, []);
                 continue;
             }
+            if (match.Entry.Length <= 0)
+                return (false, $"压缩包中的核心文件为空：{fileName}，已拒绝替换现有游戏目录。", 0, []);
             resolved.Add((match.Entry, spec.GamePath));
         }
 
-        ExtractAtomically(resolved, gameFolder, cancel);
+        ExtractAtomically(resolved, gameFolder, cancel, dir =>
+        {
+            foreach (var (_, rel) in resolved)
+            {
+                string f = System.IO.Path.Combine(dir, rel);
+                var fi = new System.IO.FileInfo(f);
+                if (!fi.Exists || fi.Length <= 0)
+                    throw new System.IO.InvalidDataException($"核心文件缺失或为空：{rel}");
+                if (rel.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) && !HasValidPeHeader(f))
+                    throw new System.IO.InvalidDataException($"程序集文件头无效：{rel}");
+                if (rel.EndsWith(".pck", StringComparison.OrdinalIgnoreCase) && !HasValidGodotPackHeader(f, expectedMajor: 4))
+                    throw new System.IO.InvalidDataException($"资源包文件头无效：{rel}");
+            }
+        });
         return (true, $"已校验并导入 {resolved.Count} 个正版游戏核心文件。", resolved.Count, []);
     }
 
@@ -494,16 +516,20 @@ public static class SteaMuxGameZipImporter
         {
             return (false, "压缩包中未找到 Stardew Valley.dll。请将电脑 Steam 目录下完整的 Stardew Valley 文件夹打包为 ZIP 后重试。", 0, []);
         }
+        if (dllMatch.Entry.Length < 64)
+        {
+            return (false, "压缩包中的 Stardew Valley.dll 为空或文件头不完整，已拒绝替换现有游戏目录。", 0, []);
+        }
 
         string rootPrefix = GetParentPrefix(dllMatch.Norm);
-        bool hasContent = entries.Any(e =>
+        bool hasNonEmptyContent = entries.Any(e =>
         {
             string rel = StripPrefix(e.Norm, rootPrefix);
-            return rel.StartsWith("Content/", StringComparison.OrdinalIgnoreCase);
+            return rel.StartsWith("Content/", StringComparison.OrdinalIgnoreCase) && e.Entry.Length > 0;
         });
-        if (!hasContent)
+        if (!hasNonEmptyContent)
         {
-            return (false, "压缩包中缺少 Content/ 游戏资源目录。请打包完整的《星露谷物语》正版目录后重试。", 0, []);
+            return (false, "压缩包中缺少有效的 Content/ 游戏资源文件。请打包完整的《星露谷物语》正版目录后重试。", 0, []);
         }
 
         var resolved = entries
@@ -512,7 +538,18 @@ public static class SteaMuxGameZipImporter
             .Where(pair => pair.Item2.Length > 0)
             .ToList();
 
-        ExtractAtomically(resolved, depotFolder, cancel);
+        ExtractAtomically(resolved, depotFolder, cancel, dir =>
+        {
+            string dllPath = System.IO.Path.Combine(dir, "Stardew Valley.dll");
+            if (!HasValidPeHeader(dllPath))
+                throw new System.IO.InvalidDataException("Stardew Valley.dll 非有效的 .NET/PE 程序集文件，已拒绝导入。");
+            string contentDir = System.IO.Path.Combine(dir, "Content");
+            if (!System.IO.Directory.Exists(contentDir) ||
+                !System.IO.Directory.EnumerateFiles(contentDir, "*", System.IO.SearchOption.AllDirectories).Any(f => new System.IO.FileInfo(f).Length > 0))
+            {
+                throw new System.IO.InvalidDataException("Content/ 目录缺少有效资源文件，已拒绝导入。");
+            }
+        });
         return (true, $"已校验并导入《星露谷物语》正版目录（共 {resolved.Count} 个文件）。", resolved.Count, []);
     }
 
@@ -526,6 +563,10 @@ public static class SteaMuxGameZipImporter
         if (pckMatch.Entry == null)
         {
             return (false, "压缩包中未找到 Brotato.pck。请将电脑 Steam 目录下完整的 Brotato 文件夹打包为 ZIP 后重试。", 0, []);
+        }
+        if (pckMatch.Entry.Length < 88)
+        {
+            return (false, "压缩包中的 Brotato.pck 为空或已截断损坏，已拒绝替换现有游戏目录。", 0, []);
         }
 
         string rootPrefix = GetParentPrefix(pckMatch.Norm);
@@ -558,7 +599,31 @@ public static class SteaMuxGameZipImporter
         }
 
         var distinctDlc = dlcPacks.Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).ToList();
-        ExtractAtomically(resolved, depotFolder, cancel);
+        ExtractAtomically(resolved, depotFolder, cancel, dir =>
+        {
+            string basePck = System.IO.Path.Combine(dir, "Brotato.pck");
+            if (!HasValidGodotPackHeader(basePck, expectedMajor: 3))
+                throw new System.IO.InvalidDataException("Brotato.pck 非有效的 Godot 3.5 (GDPC) 资源包，已拒绝替换现有目录。");
+            foreach (string pck in System.IO.Directory.EnumerateFiles(dir, "*.pck", System.IO.SearchOption.AllDirectories))
+            {
+                if (!HasValidGodotPackHeader(pck, expectedMajor: 3))
+                    throw new System.IO.InvalidDataException($"压缩包内包含损坏的扩展资源包（{System.IO.Path.GetFileName(pck)}），已拒绝导入。");
+            }
+        }, preserveExistingValidatedBrotatoDlcs: true);
+        if (System.IO.Directory.Exists(depotFolder))
+        {
+            foreach (string existingPck in System.IO.Directory.EnumerateFiles(depotFolder, "*.pck", System.IO.SearchOption.TopDirectoryOnly))
+            {
+                string fn = System.IO.Path.GetFileName(existingPck);
+                if (!string.Equals(fn, "Brotato.pck", StringComparison.OrdinalIgnoreCase) &&
+                    !distinctDlc.Contains(fn, StringComparer.OrdinalIgnoreCase) &&
+                    HasValidGodotPackHeader(existingPck, expectedMajor: 3))
+                {
+                    distinctDlc.Add(fn);
+                }
+            }
+            distinctDlc.Sort(StringComparer.OrdinalIgnoreCase);
+        }
         string dlcSuffix = distinctDlc.Count > 0 ? $"，并自动合入 {distinctDlc.Count} 个 DLC 扩展包" : "";
         return (true, $"已校验并导入《土豆兄弟》正版资源（共 {resolved.Count} 个文件{dlcSuffix}）。", resolved.Count, distinctDlc);
     }
@@ -566,7 +631,9 @@ public static class SteaMuxGameZipImporter
     private static void ExtractAtomically(
         List<(ZipArchiveEntry Entry, string TargetRelative)> resolved,
         string destinationFolder,
-        CancellationToken cancel)
+        CancellationToken cancel,
+        Action<string>? validateDirectory = null,
+        bool preserveExistingValidatedBrotatoDlcs = false)
     {
         string staging = destinationFolder.TrimEnd(System.IO.Path.DirectorySeparatorChar) + ".import-staging";
         if (System.IO.Directory.Exists(staging)) System.IO.Directory.Delete(staging, recursive: true);
@@ -585,6 +652,23 @@ public static class SteaMuxGameZipImporter
                 entry.ExtractToFile(dest, overwrite: true);
             }
 
+            if (preserveExistingValidatedBrotatoDlcs && System.IO.Directory.Exists(destinationFolder))
+            {
+                foreach (string existingPck in System.IO.Directory.EnumerateFiles(destinationFolder, "*.pck", System.IO.SearchOption.TopDirectoryOnly))
+                {
+                    string fn = System.IO.Path.GetFileName(existingPck);
+                    if (string.Equals(fn, "Brotato.pck", StringComparison.OrdinalIgnoreCase)) continue;
+                    string stagedCopy = System.IO.Path.Combine(staging, fn);
+                    if (!System.IO.File.Exists(stagedCopy) && HasValidGodotPackHeader(existingPck, expectedMajor: 3))
+                    {
+                        System.IO.File.Copy(existingPck, stagedCopy, overwrite: false);
+                    }
+                }
+            }
+
+            // Validate extracted staging directory BEFORE touching destinationFolder!
+            validateDirectory?.Invoke(staging);
+
             string? parent = System.IO.Path.GetDirectoryName(destinationFolder);
             if (!string.IsNullOrEmpty(parent)) System.IO.Directory.CreateDirectory(parent);
             string rollback = destinationFolder.TrimEnd(System.IO.Path.DirectorySeparatorChar) + ".import-rollback";
@@ -594,9 +678,15 @@ public static class SteaMuxGameZipImporter
             try
             {
                 System.IO.Directory.Move(staging, destinationFolder);
+                // Keep rollback alive until post-swap verification also succeeds!
+                validateDirectory?.Invoke(destinationFolder);
             }
             catch
             {
+                if (System.IO.Directory.Exists(destinationFolder))
+                {
+                    try { System.IO.Directory.Delete(destinationFolder, recursive: true); } catch { }
+                }
                 if (hadExisting && System.IO.Directory.Exists(rollback) && !System.IO.Directory.Exists(destinationFolder))
                     System.IO.Directory.Move(rollback, destinationFolder);
                 throw;
@@ -608,6 +698,42 @@ public static class SteaMuxGameZipImporter
         {
             try { if (System.IO.Directory.Exists(staging)) System.IO.Directory.Delete(staging, recursive: true); } catch { }
             throw;
+        }
+    }
+
+    internal static bool HasValidPeHeader(string path)
+    {
+        try
+        {
+            var fi = new System.IO.FileInfo(path);
+            if (!fi.Exists || fi.Length < 64) return false;
+            Span<byte> hdr = stackalloc byte[2];
+            using var fs = System.IO.File.OpenRead(path);
+            return fs.Read(hdr) == 2 && hdr[0] == 0x4D && hdr[1] == 0x5A;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    internal static bool HasValidGodotPackHeader(string path, int expectedMajor)
+    {
+        try
+        {
+            var fi = new System.IO.FileInfo(path);
+            if (!fi.Exists || fi.Length < 88) return false;
+            Span<byte> hdr = stackalloc byte[20];
+            using var fs = System.IO.File.OpenRead(path);
+            if (fs.Read(hdr) < 20) return false;
+            uint magic = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(hdr[..4]);
+            if (magic != 0x43504447u) return false;
+            int major = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(hdr.Slice(8, 4));
+            return major == expectedMajor;
+        }
+        catch
+        {
+            return false;
         }
     }
 

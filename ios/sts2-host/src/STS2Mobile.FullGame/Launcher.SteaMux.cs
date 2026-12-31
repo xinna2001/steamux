@@ -223,7 +223,7 @@ public partial class Launcher
 
     private void RefreshHall(string? bannerToast = null, bool isError = false)
     {
-        if (_hall == null || _gameStarted) return;
+        if (_hall == null || _gameStarted || _view.Step == SetupStep.Reopen) return;
         SyncHallAccountContext(clearTransientCaches: false);
         SetLegacyViewSuspended(true);
         _hall.Visible = true;
@@ -955,7 +955,7 @@ public partial class Launcher
     }
 
     /// <summary>Runs Spire 2 (2868840) Steam depot download + ASTC texture conversion with in-place button progress (Screen 05).</summary>
-    internal async Task<string?> HallRunDownloadSpire2Async(bool autoEnterAfter, string? forceBranch = null, bool quietSuccess = false)
+    internal async Task<string?> HallRunDownloadSpire2Async(bool autoEnterAfter, string? forceBranch = null, bool quietSuccess = false, bool allowInPlaceOverwriteWhenLowSpace = false)
     {
         if (_hallDownloadingAppId != null || _hallOp != null) return "当前已有下载任务进行中";
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
@@ -965,6 +965,15 @@ public partial class Launcher
         _hallDownloadTitle = "正在核验入库状态";
         _hallDownloadDetail = "直连 Steam 验证账号授权...";
         RefreshHall();
+
+        bool hadInstalledPlayableGame = HallIsAppInstalled(2868840);
+        string liveGameFolder = ActiveGameFolder.TrimEnd(System.IO.Path.DirectorySeparatorChar);
+        string stagedGameFolder = liveGameFolder + ".staging";
+        var stagedInstaller = new GameInstaller(
+            stagedGameFolder,
+            GameProfile.Known,
+            () => DeviceStorage.FreeBytes(System.IO.Path.GetDirectoryName(liveGameFolder)!),
+            folder => DeviceStorage.ExcludeFromBackup(folder));
 
         try
         {
@@ -976,6 +985,10 @@ public partial class Launcher
             if (_installer.Pending is { } pending && forceBranch == null)
             {
                 chosenCheck = _installer.CheckPending(pending);
+            }
+            else if (hadInstalledPlayableGame && stagedInstaller.Pending is { } stagedPending && forceBranch == null)
+            {
+                chosenCheck = stagedInstaller.CheckPending(stagedPending);
             }
             else
             {
@@ -990,29 +1003,59 @@ public partial class Launcher
 
             using var depot = await SteamDepot.OpenAsync(_login.Connection, SteamApp.Id, GameLayout.Depot,
                 chosenCheck.Build!.ManifestId, chosenCheck.Build.Branch, cts.Token);
-            var plan = _installer.Plan(chosenCheck.Profile, depot.Manifest);
-            chosenCheck = _installer.CheckSpace(chosenCheck, plan);
+
+            var livePlan = _installer.Plan(chosenCheck.Profile, depot.Manifest);
+            chosenCheck = _installer.CheckSpace(chosenCheck, livePlan);
             if (chosenCheck.Problem == GameVersionProblem.NotEnoughSpace)
             {
-                throw new System.IO.IOException($"手机剩余空间不足：需要约 {AppStorage.FormatBytes(chosenCheck.RequiredBytes)}。");
+                throw new SteaMuxInsufficientSpaceException($"手机剩余存储空间不足：需要约 {AppStorage.FormatBytes(chosenCheck.RequiredBytes)}。");
             }
+
+            // Prefer staged side-by-side update whenever an existing build is playable and free space can hold staging,
+            // so interrupting after Begin or mid-download NEVER removes or breaks the existing playable build!
+            bool useStagedInstaller = false;
+            if (hadInstalledPlayableGame && _installer.Pending == null)
+            {
+                var stagedPlanCheck = stagedInstaller.Plan(chosenCheck.Profile, depot.Manifest);
+                var stagedSpace = stagedInstaller.CheckSpace(chosenCheck, stagedPlanCheck);
+                if (stagedSpace.Problem == GameVersionProblem.None)
+                {
+                    useStagedInstaller = true;
+                }
+                else if (!allowInPlaceOverwriteWhenLowSpace)
+                {
+                    _hallDownloadingAppId = null;
+                    RefreshHall();
+                    _hall?.OpenConfirmSheet(
+                        "存储空间较紧，是否覆盖更新？",
+                        "当前剩余空间不足以同时保留新旧两版游戏本体。继续更新将先释放旧版文件并在下载完成后游玩（本机存档与 Mod 配置不受影响）。",
+                        "继续覆盖更新",
+                        Cyan,
+                        () => HallRunDownloadSpire2Async(autoEnterAfter, forceBranch, quietSuccess, allowInPlaceOverwriteWhenLowSpace: true)
+                            .FireAndForget("Hall Spire 2 low-space update"));
+                    return "待确认覆盖更新";
+                }
+            }
+
+            GameInstaller activeInstaller = useStagedInstaller ? stagedInstaller : _installer;
+            var plan = useStagedInstaller ? stagedInstaller.Plan(chosenCheck.Profile, depot.Manifest) : livePlan;
 
             if (!chosenCheck.Tested)
             {
                 UpdateInlineProgress(0.05, "正在预检兼容补丁", "核对新版程序集与移动端触控层...");
-                chosenCheck = await _installer.CheckCodeAsync(chosenCheck, plan, depot, GamePreparation.CheckCodeAsync, cts.Token);
+                chosenCheck = await activeInstaller.CheckCodeAsync(chosenCheck, plan, depot, GamePreparation.CheckCodeAsync, cts.Token);
                 if (chosenCheck.Problem != GameVersionProblem.None)
                     throw new InvalidOperationException("该游戏版本暂不兼容：" + chosenCheck.Reason);
             }
 
             await Task.Run(() =>
             {
-                _installer.Begin(chosenCheck.Build!.Branch, chosenCheck.Build.ManifestId, chosenCheck.Build.BuildId);
-                _installer.TakeCheckedCode(chosenCheck.Build.ManifestId, plan);
+                activeInstaller.Begin(chosenCheck.Build!.Branch, chosenCheck.Build.ManifestId, chosenCheck.Build.BuildId);
+                activeInstaller.TakeCheckedCode(chosenCheck.Build.ManifestId, plan);
             }, cts.Token);
 
             int lastPct = -1;
-            await _installer.DownloadAsync(plan, depot, (done, total) =>
+            await activeInstaller.DownloadAsync(plan, depot, (done, total) =>
             {
                 int pct = (int)(done * 100 / Math.Max(total, 1));
                 if (Interlocked.Exchange(ref lastPct, pct) == pct) return;
@@ -1025,6 +1068,11 @@ public partial class Launcher
                     }
                 }).CallDeferred();
             }, cts.Token);
+
+            if (useStagedInstaller)
+            {
+                CommitStagedSpire2GameFolder(liveGameFolder, stagedGameFolder);
+            }
 
             _noGameReason = NoGame;
             UpdateInlineProgress(0.76, "正在优化移动端贴图", "首次运行 ASTC 贴图转码与补丁编织...");
@@ -1049,8 +1097,8 @@ public partial class Launcher
             if (prepared.Status == PreparationStatus.Prepared)
             {
                 _hall?.Hide();
-                await FinishSetupAsync();
-                return null;
+                bool mounted = await FinishSetupAsync();
+                return mounted ? null : "游戏资源包挂载校验未通过，请重试";
             }
 
             if (!quietSuccess)
@@ -1062,7 +1110,12 @@ public partial class Launcher
         {
             _hallDownloadingAppId = null;
             if (!quietSuccess)
-                RefreshHall("已暂停下载，下次点击开始游戏可断点续传");
+            {
+                string cancelNote = HallIsAppInstalled(2868840)
+                    ? "已暂停更新下载，现有旧版仍可直接游玩，下次更新可断点续传"
+                    : "已暂停下载，下次点击开始游戏可断点续传";
+                RefreshHall(cancelNote);
+            }
             return "已取消下载";
         }
         catch (UnauthorizedAccessException)
@@ -1078,8 +1131,10 @@ public partial class Launcher
             if (!quietSuccess)
             {
                 RefreshHall("下载中断：" + error.Message, isError: true);
-                if (error is TimeoutException or System.IO.IOException)
-                    _hall?.OpenQueryFailureRetrySheet(2868840, error.Message, () => HallPrimaryPlayOrDownload(2868840, cellularConfirmed: true));
+                if (error is SteaMuxInsufficientSpaceException)
+                    _hall?.OpenInsufficientSpaceSheet(2868840, error.Message);
+                else if (error is TimeoutException or System.IO.IOException)
+                    _hall?.OpenQueryFailureRetrySheet(2868840, error.Message, () => HallPrimaryPlayOrDownload(2868840, cellularConfirmed: false));
             }
             return error.Message;
         }
@@ -1088,7 +1143,31 @@ public partial class Launcher
             _hallDownloadingAppId = null;
             _hallOp = null;
             try { _installer.DeleteCheckedCode(); } catch { }
+            try { stagedInstaller.DeleteCheckedCode(); } catch { }
         }
+    }
+
+    internal static void CommitStagedSpire2GameFolder(string liveGameFolder, string stagedGameFolder)
+    {
+        string rollback = liveGameFolder + ".rollback";
+        if (System.IO.Directory.Exists(rollback))
+            System.IO.Directory.Delete(rollback, recursive: true);
+        bool hadLive = System.IO.Directory.Exists(liveGameFolder);
+        if (hadLive)
+            System.IO.Directory.Move(liveGameFolder, rollback);
+        try
+        {
+            System.IO.Directory.Move(stagedGameFolder, liveGameFolder);
+            DeviceStorage.ExcludeFromBackup(liveGameFolder);
+        }
+        catch
+        {
+            if (hadLive && System.IO.Directory.Exists(rollback) && !System.IO.Directory.Exists(liveGameFolder))
+                System.IO.Directory.Move(rollback, liveGameFolder);
+            throw;
+        }
+        if (System.IO.Directory.Exists(rollback))
+            System.IO.Directory.Delete(rollback, recursive: true);
     }
 
     /// <summary>Runs Stardew Valley (413150) or Brotato (1942280) Steam depot + Multi-DLC auto-merge download.</summary>
@@ -1150,8 +1229,10 @@ public partial class Launcher
             if (!quietSuccess)
             {
                 RefreshHall("下载未完成：" + error.Message, isError: true);
-                if (error is TimeoutException or System.IO.IOException)
-                    _hall?.OpenQueryFailureRetrySheet(appId, error.Message, () => HallPrimaryPlayOrDownload(appId, cellularConfirmed: true));
+                if (error is SteaMuxInsufficientSpaceException)
+                    _hall?.OpenInsufficientSpaceSheet(appId, error.Message);
+                else if (error is TimeoutException or System.IO.IOException)
+                    _hall?.OpenQueryFailureRetrySheet(appId, error.Message, () => HallPrimaryPlayOrDownload(appId, cellularConfirmed: false));
             }
             return error.Message;
         }
@@ -1532,7 +1613,7 @@ public partial class Launcher
             if (appId == 2868840)
             {
                 var ins = await Task.Run(() => SaveArchive.Inspect(archivePath), cts.Token);
-                unified = new SteaMuxSaveZipInspection(appId, archivePath, ins.Files, ins.Profiles, ins.UncompressedBytes, ins.HasModded, ins.HasStandard);
+                unified = new SteaMuxSaveZipInspection(appId, archivePath, ins.Files, ins.Profiles, ins.UncompressedBytes, ins.HasModded, ins.HasStandard, !ins.HasModded && ins.HasModSidecars);
             }
             else
             {
@@ -2227,6 +2308,7 @@ public partial class Launcher
         }
 
         InvalidateHallDiskCaches();
+        if (_view.Step == SetupStep.Reopen) return;
 
         if (failures.Count > 0)
         {

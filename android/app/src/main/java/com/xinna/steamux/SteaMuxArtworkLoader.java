@@ -43,13 +43,23 @@ public final class SteaMuxArtworkLoader {
     private SteaMuxArtworkLoader() {}
 
     public static void bind(Context context, int appId, boolean hero, ImageView target) {
-        bind(context, appId, hero, 0f, target);
+        bind(context, appId, hero, 0f, false, target);
+    }
+
+    public static void bindPosterCard(Context context, int appId, ImageView target) {
+        bind(context, appId, false, 0f, appId == SteaMuxCatalogAndStore.APP_BROTATO, target);
     }
 
     public static void bind(Context context, int appId, boolean hero, float cropTopFraction, ImageView target) {
+        bind(context, appId, hero, cropTopFraction, false, target);
+    }
+
+    private static void bind(Context context, int appId, boolean hero, float cropTopFraction, boolean topAnchorPoster, ImageView target) {
         final int cropKeyPct = Math.max(0, Math.min(30, Math.round(cropTopFraction * 100f)));
         final String rawKey = appId + (hero ? "_hero" : "_poster");
-        final String memKey = cropKeyPct > 0 ? (rawKey + "_crop" + cropKeyPct) : rawKey;
+        final String memKey = cropKeyPct > 0
+                ? (rawKey + "_crop" + cropKeyPct)
+                : (topAnchorPoster ? (rawKey + "_topanchor") : rawKey);
         target.setTag(memKey);
 
         Bitmap cached = MEM_CACHE.get(memKey);
@@ -140,6 +150,11 @@ public final class SteaMuxArtworkLoader {
                         } else {
                             result = cropped;
                         }
+                    } else if (topAnchorPoster && baseBmp.getHeight() > 32 && baseBmp.getWidth() > 32) {
+                        int bw = baseBmp.getWidth();
+                        int bh = baseBmp.getHeight();
+                        int targetH = Math.max(32, Math.min(bh, Math.round(bw * 1.03f)));
+                        result = Bitmap.createBitmap(baseBmp, 0, 0, bw, targetH);
                     } else {
                         result = baseBmp;
                     }

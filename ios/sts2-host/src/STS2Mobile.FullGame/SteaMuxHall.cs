@@ -2246,7 +2246,7 @@ public sealed partial class SteaMuxHall : Control
 
         groupCard.AddChild(rows);
         _sheetContent.AddChild(groupCard);
-        _sheetContent.AddChild(MakeShieldNote("更新前强制自动备份存档和 Mod 配置；备份失败将立即中止更新。"));
+        _sheetContent.AddChild(MakeShieldNote("更新前强制自动备份存档和 Mod 配置；空间充足时先在暂存区下载新版，中断仍可继续游玩旧版。"));
 
         primaryBtn = MakeSheetPrimaryButtonWithRef("更新", out ctaLabel, () =>
         {
@@ -2566,8 +2566,13 @@ public sealed partial class SteaMuxHall : Control
         col.AddChild(MakeLabel(
             inspection.HasStandard ? "● 原版存档：将替换本机原版进度" : "○ 原版存档：压缩包未包含 · 本机原版存档保留不变",
             28, inspection.HasStandard ? Emerald : InkSecondary, bold: inspection.HasStandard, wrap: true));
+        string modDesc = inspection.HasModded
+            ? "● Mod 存档：将替换本机 Mod 进度（Mod 附属配置保留）"
+            : (inspection.HasModSidecarsOnly
+                ? "○ Mod 存档：未包含进度（仅含附属配置，本机 Mod 进度保留不变）"
+                : "○ Mod 存档：压缩包未包含 · 本机 Mod 存档保留不变");
         col.AddChild(MakeLabel(
-            inspection.HasModded ? "● Mod 存档：将替换本机 Mod 进度（Mod 附属配置保留）" : "○ Mod 存档：压缩包未包含 · 本机 Mod 存档保留不变",
+            modDesc,
             28, inspection.HasModded ? Cyan : InkSecondary, bold: inspection.HasModded, wrap: true));
         infoBox.AddChild(col);
         _sheetContent.AddChild(infoBox);
@@ -2649,7 +2654,7 @@ public sealed partial class SteaMuxHall : Control
 
         _sheetContent.AddChild(MakeSheetCancelTextButton("取消", () =>
         {
-            _launcher.HallCancelActiveOperation();
+            _launcher.HallCancelAuthIfPending();
             CloseSheet();
         }));
         PresentSheet();
@@ -2718,6 +2723,19 @@ public sealed partial class SteaMuxHall : Control
             SteaMuxExternalLinks.OpenSteamStore(appId);
         }, SteaMuxIconKind.ExternalLink, height: 118f, radius: 26));
         _sheetContent.AddChild(MakeSheetCancelTextButton("关闭", CloseSheet));
+        PresentSheet();
+    }
+
+    public void OpenInsufficientSpaceSheet(uint appId, string reason)
+    {
+        CloseSheet();
+        var game = SteaMuxCatalog.Find(appId);
+        _sheetContent.AddChild(MakeSheetHeader(
+            "手机剩余存储空间不足",
+            $"当前剩余空间不足以完成《{game.TitleZh}》的下载或解压准备，现有本机游戏与存档均未改动。"));
+        _sheetContent.AddChild(MakeLabel(reason, 28, Amber, wrap: true));
+        _sheetContent.AddChild(MakeLabel("请前往系统「设置 > 通用 > 存储空间」释放空间，或在「导入与设置」中移除不常玩的本地资源后再试。", 26, InkSecondary, wrap: true));
+        _sheetContent.AddChild(MakeSheetPrimaryButton("我知道了", CloseSheet));
         PresentSheet();
     }
 

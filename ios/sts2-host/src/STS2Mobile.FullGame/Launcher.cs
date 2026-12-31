@@ -325,13 +325,13 @@ public partial class Launcher : Control
     /// The pack is new, or the warmup did not finish: mounts what preparation made, warms up the shaders, and asks for the one reopen. The warmup runs before the
     /// reopen because the phone's GPU may stop drawing during it until the app starts again; after the reopen it would need a second one.
     /// </summary>
-    private async Task FinishSetupAsync()
+    private async Task<bool> FinishSetupAsync()
     {
         if (!GameMount.MountPrepared())
         {
             _noGameReason = Damaged;
             ShowEntry();
-            return;
+            return false;
         }
         if (ShaderWarmup.IsNeeded)
         {
@@ -340,16 +340,17 @@ public partial class Launcher : Control
             // Behind the launcher's own screen, which was there first.
             MoveChild(_warmup, 0);
             try { await WarmShadersAsync(_stop.Token); }
-            catch (OperationCanceledException) { return; }
+            catch (OperationCanceledException) { return false; }
             catch (Exception error)
             {
                 GD.PushError("Shader warmup stopped early: " + error.GetType().Name + ": " + error.Message);
                 ShowReopen("部分着色器特效未能提前完成预热。\n请关闭并重新打开 SteaMux 进入游戏（首次出现部分特效时可能短暂加载）。",
                     openGameNext: true, skipWarmup: true);
-                return;
+                return true;
             }
         }
         ShowReopen(Reopen, openGameNext: true);
+        return true;
     }
 
     /// <summary>The screen the player closes the app from.</summary>
@@ -462,6 +463,7 @@ public partial class Launcher : Control
             _attempt = null;
             _guard?.Dispose();
             _guard = null;
+            _hall?.SetBusyOverlay(null);
         }
     }
 
@@ -493,7 +495,7 @@ public partial class Launcher : Control
         _view.Step = SetupStep.Prepare;
         _view.ShowProgress($"Patching the game's code for this {LauncherTheme.DeviceNoun()}.", -1);
         var prepared = await PrepareGameAsync();
-        if (prepared.Status == PreparationStatus.Prepared) await FinishSetupAsync();
+        if (prepared.Status == PreparationStatus.Prepared) _ = await FinishSetupAsync();
         else
         {
             _view.SetNotice(Notice.Failure("Not prepared", prepared.Message ?? "The downloaded game could not be prepared. Download the game again."));

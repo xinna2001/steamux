@@ -68,7 +68,10 @@ public sealed record SteaMuxSaveZipInspection(
     int Profiles,
     long UncompressedBytes,
     bool HasModded,
-    bool HasStandard = true);
+    bool HasStandard = true,
+    bool HasModSidecarsOnly = false);
+
+public sealed class SteaMuxInsufficientSpaceException(string message) : System.IO.IOException(message);
 
 public sealed record SteaMuxUpdatePlan(
     uint AppId,
@@ -225,6 +228,31 @@ public sealed class SteaMuxMultiGameManager
                         }
                     }
                 }
+                string stableBackupsDir = System.IO.Path.Combine(stableRoot, "backups");
+                if (System.IO.Directory.Exists(stableBackupsDir))
+                {
+                    foreach (string metaPath in System.IO.Directory.EnumerateFiles(stableBackupsDir, "*.zip.json"))
+                    {
+                        try
+                        {
+                            string companionZip = metaPath[..^".json".Length];
+                            var zipInfo = new System.IO.FileInfo(companionZip);
+                            if (!zipInfo.Exists || zipInfo.Length <= 0) continue;
+                            var node = JsonNode.Parse(System.IO.File.ReadAllText(metaPath)) as JsonObject;
+                            if (node == null) continue;
+                            string? recordedAcct = node["account"]?.GetValue<string>();
+                            if (string.IsNullOrEmpty(recordedAcct) ||
+                                string.Equals(SanitizeAccountKey(recordedAcct), aliasKey, StringComparison.OrdinalIgnoreCase))
+                            {
+                                node["account"] = stableKey;
+                                node["migratedFrom"] = aliasKey;
+                                WriteJsonAtomically(metaPath, node);
+                            }
+                        }
+                        catch { }
+                    }
+                }
+
                 string archivedAlias = aliasRoot + ".migrated";
                 if (System.IO.Directory.Exists(archivedAlias))
                     System.IO.Directory.Delete(archivedAlias, recursive: true);
@@ -242,12 +270,19 @@ public sealed class SteaMuxMultiGameManager
         if (ReadInstalledMeta(appId) == null) return false;
 
         if (appId == 413150)
-            return System.IO.File.Exists(System.IO.Path.Combine(depot, "Stardew Valley.dll"));
+        {
+            string dll = System.IO.Path.Combine(depot, "Stardew Valley.dll");
+            string content = System.IO.Path.Combine(depot, "Content");
+            return SteaMuxGameZipImporter.HasValidPeHeader(dll)
+                && System.IO.Directory.Exists(content)
+                && System.IO.Directory.EnumerateFiles(content, "*", System.IO.SearchOption.AllDirectories)
+                    .Any(f => new System.IO.FileInfo(f).Length > 0);
+        }
         if (appId == 1942280)
-            return System.IO.File.Exists(System.IO.Path.Combine(depot, "Brotato.pck"));
+            return SteaMuxGameZipImporter.HasValidGodotPackHeader(System.IO.Path.Combine(depot, "Brotato.pck"), expectedMajor: 3);
 
         return System.IO.Directory.EnumerateFiles(depot, "*", System.IO.SearchOption.AllDirectories)
-            .Any(f => !f.EndsWith(DepotDownload.PartialSuffix, StringComparison.OrdinalIgnoreCase));
+            .Any(f => !f.EndsWith(DepotDownload.PartialSuffix, StringComparison.OrdinalIgnoreCase) && new System.IO.FileInfo(f).Length > 0);
     }
 
     public bool HasPartialDownload(uint appId)
@@ -442,7 +477,7 @@ public sealed class SteaMuxMultiGameManager
             long freeBytes = DeviceStorage.FreeBytes(GetGameRoot(entry.AppId));
             if (freeBytes > 0 && freeBytes < grandTotal + (64L << 20))
             {
-                throw new System.IO.IOException($"手机剩余存储空间不足：需要约 {AppStorage.FormatBytes(grandTotal)}。");
+                throw new SteaMuxInsufficientSpaceException($"手机剩余存储空间不足：需要约 {AppStorage.FormatBytes(grandTotal)}。");
             }
 
             // Stage into depot.staging so an interrupted update NEVER corrupts or mixes files into the live depot!
@@ -872,7 +907,8 @@ public sealed class SteaMuxMultiGameManager
             Math.Max(1, parsed.TopFolders.Count),
             parsed.TotalBytes,
             parsed.HasModded,
-            parsed.HasStandard);
+            parsed.HasStandard,
+            parsed.HasModSidecarsOnly);
     }
 
     public int ImportSaveZip(uint appId, string archivePath, CancellationToken ct = default)
@@ -919,8 +955,12 @@ public sealed class SteaMuxMultiGameManager
                         throw new System.IO.InvalidDataException("存档路径越界，已拒绝导入。");
                     if (System.IO.Directory.Exists(dest))
                         throw new System.IO.InvalidDataException($"存档文件与已有目录同名冲突：{item.InnerRelative}");
+                    // When an archive has Standard progress + Mod sidecar config (no Mod progress) and target already has its own Mod config,
+                    // preserve target's existing Mod config alongside target's Mod progress.
+                    if (item.IsModded && item.IsConfigSidecar && !parsed.HasModded && parsed.HasStandard && System.IO.File.Exists(dest))
+                        continue;
                     System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(dest)!);
-                    ExtractEntryVerified(item.Entry, dest, MaxSaveArchiveBytes, ref totalExtractedBytes);
+                    ExtractEntryVerified(item.Entry, dest, MaxBackupArchiveBytes, ref totalExtractedBytes);
                     imported++;
                 }
             }
@@ -988,14 +1028,15 @@ public sealed class SteaMuxMultiGameManager
         }
     }
 
-    private sealed record ValidatedMultiSaveEntry(ZipArchiveEntry Entry, string InnerRelative, bool IsModded);
+    private sealed record ValidatedMultiSaveEntry(ZipArchiveEntry Entry, string InnerRelative, bool IsModded, bool IsConfigSidecar);
 
     private sealed record ValidatedMultiSaveArchive(
         List<ValidatedMultiSaveEntry> Entries,
         HashSet<string> TopFolders,
         long TotalBytes,
         bool HasStandard,
-        bool HasModded);
+        bool HasModded,
+        bool HasModSidecarsOnly);
 
     private static readonly HashSet<string> AllowedMultiSaveExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -1079,7 +1120,8 @@ public sealed class SteaMuxMultiGameManager
                 ValidateAndDryRunMultiSaveEntry(appId, entry, inner, MaxSaveArchiveBytes, ref modBytes);
             else
                 ValidateAndDryRunMultiSaveEntry(appId, entry, inner, MaxSaveArchiveBytes, ref stdBytes);
-            entries.Add(new ValidatedMultiSaveEntry(entry, inner, isModded));
+            bool isConfigSidecar = IsMultiSaveConfigSidecar(inner);
+            entries.Add(new ValidatedMultiSaveEntry(entry, inner, isModded, isConfigSidecar));
             int slash = inner.IndexOf('/');
             if (slash > 0) topFolders.Add(inner[..slash]);
         }
@@ -1088,9 +1130,21 @@ public sealed class SteaMuxMultiGameManager
         if (totalBytes > MaxBackupArchiveBytes)
             throw new System.IO.InvalidDataException("存档压缩包总体积超出备份上限。");
 
-        bool hasStd = entries.Any(e => !e.IsModded);
-        bool hasMod = entries.Any(e => e.IsModded);
-        return new ValidatedMultiSaveArchive(entries, topFolders, totalBytes, hasStd, hasMod);
+        bool hasStd = entries.Any(e => !e.IsModded && !e.IsConfigSidecar);
+        bool hasMod = entries.Any(e => e.IsModded && !e.IsConfigSidecar);
+        bool hasModSidecarsOnly = !hasMod && entries.Any(e => e.IsModded && e.IsConfigSidecar);
+        return new ValidatedMultiSaveArchive(entries, topFolders, totalBytes, hasStd, hasMod, hasModSidecarsOnly);
+    }
+
+    private static bool IsMultiSaveConfigSidecar(string innerRel)
+    {
+        string fileName = System.IO.Path.GetFileName(innerRel);
+        string ext = System.IO.Path.GetExtension(fileName);
+        return fileName.Equals("mod_cfg.json", StringComparison.OrdinalIgnoreCase)
+            || fileName.Equals("mod_config.json", StringComparison.OrdinalIgnoreCase)
+            || fileName.Equals("mods-settings.json", StringComparison.OrdinalIgnoreCase)
+            || fileName.Equals("config.json", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".cfg", StringComparison.OrdinalIgnoreCase);
     }
 
     private static void ValidateAndDryRunMultiSaveEntry(uint appId, ZipArchiveEntry entry, string innerRel, long maxScopeBytes, ref long scopeBytes)
@@ -1131,6 +1185,8 @@ public sealed class SteaMuxMultiGameManager
                 ms.Write(buf, 0, r);
                 scopeBytes += r;
             }
+            if (ms.Length <= 0)
+                throw new System.IO.InvalidDataException($"存档文件为空（{innerRel}），已拒绝导入。");
             try
             {
                 ms.Position = 0;
@@ -1145,6 +1201,7 @@ public sealed class SteaMuxMultiGameManager
 
         byte[] buffer = new byte[16 * 1024];
         bool checkedHead = !checkXmlHead;
+        long entryBytes = 0;
         while (true)
         {
             int read = src.Read(buffer, 0, buffer.Length);
@@ -1161,9 +1218,10 @@ public sealed class SteaMuxMultiGameManager
                 checkedHead = true;
             }
             scopeBytes += read;
+            entryBytes += read;
         }
-        if (!checkedHead)
-            throw new System.IO.InvalidDataException($"存档文件为空（{innerRel}）。");
+        if (entryBytes <= 0 || !checkedHead)
+            throw new System.IO.InvalidDataException($"存档文件为空（{innerRel}），已拒绝导入。");
     }
 
     public string? ExportSavesZip(SteaMuxGameEntry entry)

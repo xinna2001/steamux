@@ -266,6 +266,51 @@ public sealed class SaveArchiveTests : IDisposable
         Assert.Equal("SIDE", Read($"steam/{Account}/modded/mod_cfg.json"));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NativeExportWithOnlyModConfigSidecarNeverWipesTargetModdedProgressOrConfig(bool includeModConfigInSource)
+    {
+        string srcRoot = Path.Combine(_sandbox, $"src-{includeModConfigInSource}");
+        string destRoot = Path.Combine(_sandbox, $"dest-{includeModConfigInSource}");
+        Directory.CreateDirectory(Path.Combine(destRoot, $"steam/{Account}/profile1/saves"));
+        Directory.CreateDirectory(Path.Combine(destRoot, $"steam/{Account}/modded/profile1/saves"));
+        File.WriteAllText(Path.Combine(destRoot, $"steam/{Account}/profile1/saves/progress.save"), "STD");
+        File.WriteAllText(Path.Combine(destRoot, $"steam/{Account}/modded/profile1/saves/progress.save"), "MOD");
+        File.WriteAllText(Path.Combine(destRoot, $"steam/{Account}/modded/mod_cfg.json"), "{\"setting\":2}");
+
+        Directory.CreateDirectory(Path.Combine(srcRoot, $"steam/{Account}/profile1/saves"));
+        File.WriteAllText(Path.Combine(srcRoot, $"steam/{Account}/profile1/saves/progress.save"), "NEW_STD");
+        if (includeModConfigInSource)
+        {
+            Directory.CreateDirectory(Path.Combine(srcRoot, $"steam/{Account}/modded"));
+            File.WriteAllText(Path.Combine(srcRoot, $"steam/{Account}/modded/mod_cfg.json"), "{\"setting\":1}");
+        }
+
+        var exported = SaveArchive.Export(srcRoot, Account, Path.Combine(_sandbox, $"transfer-{includeModConfigInSource}"), DateTime.UtcNow)!;
+        var inspection = SaveArchive.Inspect(exported.ArchivePath);
+        Assert.True(inspection.HasStandard);
+        Assert.False(inspection.HasModded);
+        Assert.Equal(includeModConfigInSource, inspection.HasModSidecars);
+
+        var imported = SaveArchive.Import(destRoot, Account, exported.ArchivePath, DateTime.UtcNow);
+        Assert.NotNull(imported.SafetyBackupId);
+        Assert.Equal("NEW_STD", File.ReadAllText(Path.Combine(destRoot, $"steam/{Account}/profile1/saves/progress.save")));
+        Assert.Equal("MOD", File.ReadAllText(Path.Combine(destRoot, $"steam/{Account}/modded/profile1/saves/progress.save")));
+        Assert.Equal("{\"setting\":2}", File.ReadAllText(Path.Combine(destRoot, $"steam/{Account}/modded/mod_cfg.json")));
+    }
+
+    [Fact]
+    public void RejectsZeroByteSaveEntriesWithoutTouchingLiveSaves()
+    {
+        string emptyEntryZip = WriteZip("zero-byte.zip", [
+            ("profile1/saves/progress.save", "", 0),
+        ]);
+        Assert.Throws<InvalidDataException>(() => SaveArchive.Inspect(emptyEntryZip));
+        Assert.Throws<InvalidDataException>(() => SaveArchive.Import(_sandbox, Account, emptyEntryZip, DateTime.UtcNow));
+        AssertLiveSavesUntouched();
+    }
+
     private void AssertLiveSavesUntouched()
     {
         Assert.Equal("live progress", Read($"steam/{Account}/profile1/saves/progress.save"));

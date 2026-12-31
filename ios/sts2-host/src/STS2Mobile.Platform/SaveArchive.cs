@@ -14,7 +14,8 @@ public sealed record SaveArchiveInspection(
     long UncompressedBytes,
     bool HasModded,
     string? ArchiveAccount,
-    bool HasStandard = true);
+    bool HasStandard = true,
+    bool HasModSidecars = false);
 
 /// <summary>Outcome of importing a validated save archive after creating a safety backup.</summary>
 public sealed record SaveImportArchiveResult(int FilesImported, string? SafetyBackupId);
@@ -28,7 +29,8 @@ public sealed record SaveImportArchiveResult(int FilesImported, string? SafetyBa
 public static class SaveArchive
 {
     public const int DefaultMaxEntries = 8192;
-    public const long DefaultMaxUncompressedBytes = 128L * 1024 * 1024;
+    public const long DefaultMaxScopeUncompressedBytes = 128L * 1024 * 1024;
+    public const long DefaultMaxUncompressedBytes = 256L * 1024 * 1024;
     private const string SavesFolder = "steam";
     private const string ModdedDirectory = "modded";
 
@@ -43,9 +45,9 @@ public static class SaveArchive
         ".txt",
     };
 
-    private sealed record ValidatedEntry(ZipArchiveEntry Entry, string RelativePath, bool IsModded, bool IsStandardImportable);
+    private sealed record ValidatedEntry(ZipArchiveEntry Entry, string RelativePath, bool IsModded, bool IsModdedProgress, bool IsStandardImportable);
 
-    private sealed record ValidatedArchive(List<ValidatedEntry> Entries, string? ArchiveAccount, bool HasModded, bool HasStandard);
+    private sealed record ValidatedArchive(List<ValidatedEntry> Entries, string? ArchiveAccount, bool HasModded, bool HasStandard, bool HasModSidecars);
 
     /// <summary>
     /// Creates a dated <c>.zip</c> of <paramref name="account"/>'s local saves in <paramref name="outputFolder"/>,
@@ -122,9 +124,13 @@ public static class SaveArchive
         var validated = ParseAndValidate(zip, maxEntries, maxBytes);
 
         long actualBytes = 0;
+        long actualStdBytes = 0;
+        long actualModBytes = 0;
+        long scopeLimit = Math.Min(maxBytes, DefaultMaxScopeUncompressedBytes);
         byte[] buffer = new byte[16 * 1024];
         foreach (var item in validated.Entries)
         {
+            long entryBytes = 0;
             using Stream stream = item.Entry.Open();
             while (true)
             {
@@ -132,12 +138,27 @@ public static class SaveArchive
                 if (read == 0) break;
                 if (read > maxBytes - actualBytes)
                     throw new InvalidDataException("The save zip exceeds the maximum allowed uncompressed size.");
+                if (item.IsModded)
+                {
+                    if (read > scopeLimit - actualModBytes)
+                        throw new InvalidDataException("The modded save scope exceeds the maximum allowed uncompressed size.");
+                    actualModBytes += read;
+                }
+                else
+                {
+                    if (read > scopeLimit - actualStdBytes)
+                        throw new InvalidDataException("The standard save scope exceeds the maximum allowed uncompressed size.");
+                    actualStdBytes += read;
+                }
                 actualBytes += read;
+                entryBytes += read;
             }
+            if (entryBytes <= 0)
+                throw new InvalidDataException($"The zip contains an empty save file ({item.RelativePath}).");
         }
 
         var (profiles, runs) = SummarizeProfilesAndRuns(validated.Entries);
-        return new SaveArchiveInspection(validated.Entries.Count, profiles, runs, actualBytes, validated.HasModded, validated.ArchiveAccount, validated.HasStandard);
+        return new SaveArchiveInspection(validated.Entries.Count, profiles, runs, actualBytes, validated.HasModded, validated.ArchiveAccount, validated.HasStandard, validated.HasModSidecars);
     }
 
     /// <summary>
@@ -181,14 +202,15 @@ public static class SaveArchive
                 StringComparer.OrdinalIgnoreCase);
 
             // Preserve any save scope (Standard vs Modded) NOT included in the archive, as well as
-            // non-profile mod configuration sidecars (e.g. modded/mod_cfg.json) unless explicitly in the archive.
+            // non-profile mod configuration sidecars (e.g. modded/mod_cfg.json) unless Modded progress is also being imported.
+            var preservedModSidecars = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             if (SaveBackupStore.TryGetRealDirectory(savesDir) != null)
             {
                 foreach (FileInfo existing in SaveBackupStore.EnumerateRegularFiles(savesDir))
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     string rel = Path.GetRelativePath(savesDir, existing.FullName).Replace(Path.DirectorySeparatorChar, '/');
-                    if (IsDeviceSetting(rel) || incomingPaths.Contains(rel)) continue;
+                    if (IsDeviceSetting(rel)) continue;
 
                     bool existingIsModded = rel.StartsWith(ModdedDirectory + "/", StringComparison.OrdinalIgnoreCase);
                     bool keepExisting = false;
@@ -196,9 +218,11 @@ public static class SaveArchive
                     {
                         if (!validated.HasModded)
                         {
+                            // Archive has NO Modded save progress: preserve ALL existing modded files (both progress AND existing mod_cfg.json)!
                             keepExisting = true;
+                            preservedModSidecars.Add(rel);
                         }
-                        else
+                        else if (!incomingPaths.Contains(rel))
                         {
                             string innerRel = rel[(ModdedDirectory.Length + 1)..];
                             if (!SaveImportStore.IsProfileFile(innerRel)
@@ -208,7 +232,7 @@ public static class SaveArchive
                             }
                         }
                     }
-                    else if (!validated.HasStandard)
+                    else if (!validated.HasStandard && !incomingPaths.Contains(rel))
                     {
                         keepExisting = true;
                     }
@@ -225,14 +249,24 @@ public static class SaveArchive
 
             string stagingRootWithSep = Path.GetFullPath(staging).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
             long actualBytes = 0;
+            long actualStdBytes = 0;
+            long actualModBytes = 0;
+            long scopeLimit = Math.Min(maxBytes, DefaultMaxScopeUncompressedBytes);
+            int writtenCount = 0;
             byte[] buffer = new byte[16 * 1024];
             foreach (var item in validated.Entries)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                // If the archive carries NO modded save progress and the target already had its own modded file/config at this path,
+                // keep the target's existing modded file untouched rather than overwriting it with a sidecar from a Standard-only export.
+                if (item.IsModded && !validated.HasModded && preservedModSidecars.Contains(item.RelativePath))
+                    continue;
+
                 string dest = Path.GetFullPath(Path.Combine(staging, item.RelativePath.Replace('/', Path.DirectorySeparatorChar)));
                 if (!dest.StartsWith(stagingRootWithSep, StringComparison.Ordinal))
                     throw new InvalidDataException($"The zip entry escapes the save folder ({item.RelativePath}).");
                 Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+                long entryBytes = 0;
                 using (Stream source = item.Entry.Open())
                 using (var output = new FileStream(dest, FileMode.Create, FileAccess.Write, FileShare.None))
                 {
@@ -243,12 +277,28 @@ public static class SaveArchive
                         if (read == 0) break;
                         if (read > maxBytes - actualBytes)
                             throw new InvalidDataException("The save zip exceeds the maximum allowed uncompressed size.");
+                        if (item.IsModded)
+                        {
+                            if (read > scopeLimit - actualModBytes)
+                                throw new InvalidDataException("The modded save scope exceeds the maximum allowed uncompressed size.");
+                            actualModBytes += read;
+                        }
+                        else
+                        {
+                            if (read > scopeLimit - actualStdBytes)
+                                throw new InvalidDataException("The standard save scope exceeds the maximum allowed uncompressed size.");
+                            actualStdBytes += read;
+                        }
                         output.Write(buffer, 0, read);
                         actualBytes += read;
+                        entryBytes += read;
                     }
                 }
+                if (entryBytes <= 0)
+                    throw new InvalidDataException($"The zip contains an empty save file ({item.RelativePath}).");
                 if (item.Entry.LastWriteTime.UtcDateTime.Year >= 1980)
                     File.SetLastWriteTimeUtc(dest, item.Entry.LastWriteTime.UtcDateTime);
+                writtenCount++;
             }
 
             foreach (var (deviceFile, bytes) in keptSettings)
@@ -258,7 +308,7 @@ public static class SaveArchive
             // Create the safety backup only after all entries have extracted into staging without an error,
             // immediately before the atomic swap touches live saves.
             safetyBackupId = new SaveBackupStore(root).CreateSafetyBackup(account, utc, "-before-import");
-            return validated.Entries.Count;
+            return writtenCount;
         }, () =>
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -345,7 +395,11 @@ public static class SaveArchive
         var entries = new List<ValidatedEntry>();
         bool hasCoreSave = false;
         bool hasModded = false;
+        bool hasModSidecars = false;
         bool hasStandard = false;
+        long declaredStd = 0;
+        long declaredMod = 0;
+        long scopeLimit = Math.Min(maxBytes, DefaultMaxScopeUncompressedBytes);
 
         foreach (var (entry, fullPath) in rawFiles)
         {
@@ -361,16 +415,45 @@ public static class SaveArchive
             ValidateSavePath(rel, out bool isDeviceSettings, out bool isModded, out bool isCoreSave);
             if (isDeviceSettings) continue;
 
-            if (isModded) hasModded = true;
-            else hasStandard = true;
+            if (entry.Length == 0)
+                throw new InvalidDataException($"The zip contains an empty save file ({rel}).");
+
+            bool isModdedProgress = isModded && IsModdedProfileProgressPath(rel);
+            if (isModded)
+            {
+                if (entry.Length > scopeLimit - declaredMod)
+                    throw new InvalidDataException("The modded save scope exceeds the maximum allowed uncompressed size.");
+                declaredMod += entry.Length;
+                if (isModdedProgress) hasModded = true;
+                else hasModSidecars = true;
+            }
+            else
+            {
+                if (entry.Length > scopeLimit - declaredStd)
+                    throw new InvalidDataException("The standard save scope exceeds the maximum allowed uncompressed size.");
+                declaredStd += entry.Length;
+                hasStandard = true;
+            }
             if (isCoreSave) hasCoreSave = true;
-            entries.Add(new ValidatedEntry(entry, rel, isModded, !isModded && SaveImportStore.IsImportable(rel)));
+            entries.Add(new ValidatedEntry(entry, rel, isModded, isModdedProgress, !isModded && SaveImportStore.IsImportable(rel)));
         }
 
         if (!hasCoreSave || entries.Count == 0)
             throw new InvalidDataException("The zip does not contain Slay the Spire 2 save files.");
 
-        return new ValidatedArchive(entries, archiveAccount, hasModded, hasStandard);
+        return new ValidatedArchive(entries, archiveAccount, hasModded, hasStandard, hasModSidecars);
+    }
+
+    private static bool IsModdedProfileProgressPath(string rel)
+    {
+        if (!rel.StartsWith(ModdedDirectory + "/", StringComparison.OrdinalIgnoreCase))
+            return false;
+        string inner = rel[(ModdedDirectory.Length + 1)..];
+        string[] parts = inner.Split('/');
+        if (parts.Length == 1)
+            return parts[0].Equals("profile.save", StringComparison.OrdinalIgnoreCase)
+                || parts[0].Equals("profile.save.backup", StringComparison.OrdinalIgnoreCase);
+        return IsProfileFolder(parts[0]);
     }
 
     private static (string Prefix, string? Account) DetectPrefix(List<(ZipArchiveEntry Entry, string Path)> files)

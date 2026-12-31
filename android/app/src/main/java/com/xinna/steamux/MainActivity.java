@@ -692,7 +692,7 @@ public final class MainActivity extends Activity {
         art.setBackgroundColor(0xFF0A111B);
         ImageView img = new ImageView(this);
         img.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        SteaMuxArtworkLoader.bind(this, game.appId, false, img);
+        SteaMuxArtworkLoader.bindPosterCard(this, game.appId, img);
         art.addView(img, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(189)));
         card.addView(art);
 
@@ -1221,6 +1221,11 @@ public final class MainActivity extends Activity {
             phoneCard.addView(hairline());
             phoneCard.addView(makeBorderlessDetailRow(SteaMuxIcons.Kind.TRAY_IMPORT, "认领未登录本机存档",
                     "并入当前账号", true, true, () -> showClaimUnassignedSavesSheet(game)));
+        }
+        if (store.isSteamSignedIn() && store.hasUnassignedLegacyBackups(game.appId)) {
+            phoneCard.addView(hairline());
+            phoneCard.addView(makeBorderlessDetailRow(SteaMuxIcons.Kind.DOC_DOWN, "导出旧版未绑定备份",
+                    "打包检查", false, true, () -> exportLegacyBackupsFlow(game)));
         }
         body.addView(phoneCard);
         spacer(body, 7);
@@ -1936,9 +1941,13 @@ public final class MainActivity extends Activity {
         c.setOrientation(LinearLayout.VERTICAL);
         Dialog d = createBottomSheet(c);
 
-        c.addView(buildSheetHeaderWithClose("一键更新", d));
+        final boolean isSts2OnlineEngine = (game.appId == SteaMuxCatalogAndStore.APP_STS2);
+        c.addView(buildSheetHeaderWithClose(isSts2OnlineEngine ? "一键更新与核验" : "本机文件与 Mod 核验", d));
         spacer(c, 6);
-        c.addView(label("只更新勾选的项目，不影响其他游戏。", 13f, C_SUB, false));
+        c.addView(label(isSts2OnlineEngine
+                ? "下载《杀戮尖塔 2》最新运行层并核验勾选的 Mod，不影响其他游戏。"
+                : "核验本机已导入的游戏文件、DLC 合包与勾选 Mod 的挂载配置（游戏本体升级请重新导入新版正版包）。",
+                13f, C_SUB, false));
         spacer(c, 14);
 
         final boolean[] updBase = new boolean[]{true};
@@ -1957,7 +1966,8 @@ public final class MainActivity extends Activity {
 
         Runnable refreshBtnText = () -> {
             int count = (updBase[0] ? 1 : 0) + updModIds.size();
-            submitBtn.setText(count > 0 ? ("更新 " + count + " 项") : "请至少勾选 1 项");
+            String actionVerb = (isSts2OnlineEngine && updBase[0]) ? "更新与核验 " : "开始核验 ";
+            submitBtn.setText(count > 0 ? (actionVerb + count + " 项") : "请至少勾选 1 项");
             submitBtn.setEnabled(count > 0);
             submitBtn.setAlpha(count > 0 ? 1.0f : 0.45f);
         };
@@ -2102,7 +2112,7 @@ public final class MainActivity extends Activity {
 
         List<SteaMuxCatalogAndStore.BackupEntry> backups = store.listBackups(game.appId);
         if (backups.isEmpty()) {
-            c.addView(label("当前还没有历史备份。每次导入或云存档替换前都会自动保留最近 10 份快照，也可点下方立即备份。", 13f, C_SUB, false));
+            c.addView(label("当前还没有历史备份。每次导入或恢复替换前都会自动保留最近 10 份本机快照，也可点下方立即备份。", 13f, C_SUB, false));
         } else {
             ScrollView sv = new ScrollView(this);
             sv.setHapticFeedbackEnabled(false);
@@ -2183,7 +2193,7 @@ public final class MainActivity extends Activity {
         c.addView(metaCard);
         spacer(c, 12);
 
-        c.addView(makeShieldSafetyNote("恢复前会先自动备份当前手机进度，且本次选中的原快照也会保留；若账号发生变化会自动中止。"));
+        c.addView(makeShieldSafetyNote("恢复前会先自动备份当前手机进度，且本次选中的原快照也会保留；满 10 份历史时自动轮转最旧的其他快照。"));
         spacer(c, 16);
 
         c.addView(makeFullCtaButton("确认恢复进度", C_EMERALD, C_EMERALD_INK, null, () -> {
@@ -2330,34 +2340,54 @@ public final class MainActivity extends Activity {
                 replaceStd ? "将写入并更新对应原版存档文件" : "未包含 · 现有原版存档保留不动",
                 replaceStd ? "本次更新" : "保留不变"));
         box.addView(hairline());
+        String modSubText = replaceMod
+                ? "将写入并更新对应 Mod 存档进度"
+                : (info.hasModConfigOnly ? "仅合并附属配置文件 · 现有 Mod 存档进度保留不动" : "未包含 · 现有 Mod 存档保留不动");
+        String modRightTag = replaceMod ? "本次更新" : (info.hasModConfigOnly ? "仅合配置" : "保留不变");
         box.addView(makeStackedCompareRow(SteaMuxIcons.Kind.PUZZLE,
                 "Mod 存档",
-                replaceMod ? "将写入并更新对应 Mod 存档文件" : "未包含 · 现有 Mod 存档保留不动",
-                replaceMod ? "本次更新" : "保留不变"));
+                modSubText,
+                modRightTag));
         c.addView(box);
         spacer(c, 10);
-        c.addView(makeShieldSafetyNote("导入前会先自动备份当前手机进度，未选中的存档档位保持不变；若期间切换账号将自动中止。"));
+        c.addView(makeShieldSafetyNote("预览校验副本已固定：导入前自动备份当前手机进度，未选中的存档档位保持不变；期间若切换账号或存档变更会自动中止。"));
         spacer(c, 16);
 
+        final boolean[] committedOrCancelled = new boolean[]{false};
+        d.setOnDismissListener(dlg -> {
+            if (!committedOrCancelled[0]) {
+                info.discardSnapshot();
+            }
+        });
+
         c.addView(makeFullCtaButton("备份并导入", C_EMERALD, C_EMERALD_INK, null, () -> {
+            committedOrCancelled[0] = true;
             d.dismiss();
             bgPool.execute(() -> {
                 try {
                     if (!expectedAccountKey.equals(store.currentAccountKey())) {
+                        info.discardSnapshot();
                         throw new java.io.IOException("确认期间 Steam 账号已切换，已取消导入以保护各账号存档");
                     }
-                    int n = store.importSaveZip(targetAppId, uri);
+                    int n = (info.snapshotFile != null && info.snapshotFile.isFile())
+                            ? store.importInspectedSaveZip(targetAppId, expectedAccountKey, uri, info)
+                            : store.importSaveZip(targetAppId, uri);
                     uiHandler.post(() -> {
                         rebuild();
                         toast("已自动备份原进度，并导入 " + n + " 个存档文件");
                     });
                 } catch (Exception e) {
+                    info.discardSnapshot();
                     uiHandler.post(() -> toast("导入存档失败：" + e.getMessage()));
                 }
             });
         }));
         spacer(c, 10);
-        c.addView(makeCenteredTextCancel("取消", d::dismiss));
+        c.addView(makeCenteredTextCancel("取消", () -> {
+            committedOrCancelled[0] = true;
+            info.discardSnapshot();
+            d.dismiss();
+        }));
         disableHapticsTree(c);
         d.show();
     }
@@ -2370,7 +2400,7 @@ public final class MainActivity extends Activity {
 
         c.addView(buildSheetHeaderWithClose("登录 Steam", d));
         spacer(c, 8);
-        c.addView(label("验证正版入库、浏览订阅创意工坊和手动传输云存档需要先登录。你也可以直接从本地导入已有的正版游戏文件。", 13f, C_SUB, false));
+        c.addView(label("验证正版入库与浏览创意工坊需要先登录 Steam（各账号本机存档自动独立隔离）。你也可以直接从本地导入已有的正版游戏文件。", 13f, C_SUB, false));
         spacer(c, 16);
 
         c.addView(makeFullCtaButton("去登录 Steam", C_EMERALD, C_EMERALD_INK, null, () -> {
@@ -2592,6 +2622,28 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private void exportLegacyBackupsFlow(SteaMuxCatalogAndStore.GameSpec game) {
+        bgPool.execute(() -> {
+            try {
+                File zip = store.exportUnassignedLegacyBackupsToZip(game.appId);
+                uiHandler.post(() -> {
+                    if (zip == null) {
+                        toast("未发现可导出的旧版未绑定备份");
+                        return;
+                    }
+                    Uri uri = SteaMuxApkFileProvider.uriForFile(this, zip);
+                    Intent share = new Intent(Intent.ACTION_SEND);
+                    share.setType("application/zip");
+                    share.putExtra(Intent.EXTRA_STREAM, uri);
+                    share.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    startActivity(Intent.createChooser(share, "导出旧版未绑定备份"));
+                });
+            } catch (Exception e) {
+                uiHandler.post(() -> toast("导出旧版备份失败：" + e.getMessage()));
+            }
+        });
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
@@ -2625,9 +2677,10 @@ public final class MainActivity extends Activity {
             }
             bgPool.execute(() -> {
                 try {
-                    SteaMuxCatalogAndStore.ZipSaveInspection info = store.inspectSaveZip(uri);
+                    SteaMuxCatalogAndStore.ZipSaveInspection info = store.inspectSaveZipForAccount(targetAppId, expectedAcct, uri);
                     uiHandler.post(() -> {
                         if (!expectedAcct.equals(store.currentAccountKey())) {
+                            info.discardSnapshot();
                             toast("校验期间 Steam 账号已切换，已取消导入");
                             return;
                         }
