@@ -1711,10 +1711,10 @@ public final class SteaMuxCatalogAndStore {
     }
 
     private List<BackupEntry> listBackupsForAccount(int appId, String lockedAcct) {
-        List<BackupEntry> list = new ArrayList<>();
+        List<BackupEntry> rawList = new ArrayList<>();
         File root = backupsDirForAccount(appId, lockedAcct);
         File[] dirs = root.listFiles();
-        if (dirs == null) return list;
+        if (dirs == null) return rawList;
         Arrays.sort(dirs, (a, b) -> b.getName().compareTo(a.getName()));
         for (File d : dirs) {
             if (!d.isDirectory()) continue;
@@ -1726,10 +1726,28 @@ public final class SteaMuxCatalogAndStore {
             if (summary == null || summary.fileCount <= 0) continue;
             String kind = d.getName().contains("manual") ? "手动备份" : "替换前自动备份";
             String time = formatBackupTimestampLabel(d);
-            list.add(new BackupEntry(d.getName(), kind, time, summary.fileCount, summary.totalBytes, d, lockedAcct));
-            if (list.size() >= 10) break;
+            rawList.add(new BackupEntry(d.getName(), kind, time, summary.fileCount, summary.totalBytes, d, lockedAcct));
+            if (rawList.size() >= 10) break;
         }
-        return list;
+
+        Map<String, Integer> sameSecondCounts = new LinkedHashMap<>();
+        for (BackupEntry e : rawList) {
+            Integer prev = sameSecondCounts.get(e.timeLabel);
+            sameSecondCounts.put(e.timeLabel, prev == null ? 1 : (prev + 1));
+        }
+        Map<String, Integer> remainingOrdinal = new LinkedHashMap<>(sameSecondCounts);
+        List<BackupEntry> out = new ArrayList<>(rawList.size());
+        for (BackupEntry e : rawList) {
+            int totalWithSameTime = sameSecondCounts.get(e.timeLabel);
+            if (totalWithSameTime > 1) {
+                int ord = remainingOrdinal.get(e.timeLabel);
+                remainingOrdinal.put(e.timeLabel, ord - 1);
+                out.add(new BackupEntry(e.id, e.kindLabel, e.timeLabel + " · #" + ord, e.fileCount, e.totalBytes, e.directory, e.accountKey));
+            } else {
+                out.add(e);
+            }
+        }
+        return out;
     }
 
     private static String formatBackupTimestampLabel(File backupDir) {

@@ -303,9 +303,12 @@ public sealed class SaveArchiveTests : IDisposable
     [Fact]
     public void RejectsZeroByteSaveEntriesWithoutTouchingLiveSaves()
     {
-        string emptyEntryZip = WriteZip("zero-byte.zip", [
-            ("profile1/saves/progress.save", "", 0),
-        ]);
+        string emptyEntryZip = Path.Combine(_sandbox, "zero-byte.zip");
+        using (var stream = new FileStream(emptyEntryZip, FileMode.Create, FileAccess.Write, FileShare.None))
+        using (var zip = new ZipArchive(stream, ZipArchiveMode.Create, leaveOpen: false))
+        {
+            using var _ = zip.CreateEntry("profile1/saves/progress.save", CompressionLevel.NoCompression).Open();
+        }
         Assert.Throws<InvalidDataException>(() => SaveArchive.Inspect(emptyEntryZip));
         Assert.Throws<InvalidDataException>(() => SaveArchive.Import(_sandbox, Account, emptyEntryZip, DateTime.UtcNow));
         AssertLiveSavesUntouched();
