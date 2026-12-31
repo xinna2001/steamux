@@ -148,7 +148,7 @@ public static class SaveArchive
     public static SaveImportArchiveResult Import(string userRoot, string account, string archivePath, DateTime utc, CancellationToken cancellationToken = default) =>
         Import(userRoot, account, archivePath, utc, DefaultMaxEntries, DefaultMaxUncompressedBytes, beforeSwap: null, cancellationToken);
 
-    internal static SaveImportArchiveResult Import(
+    public static SaveImportArchiveResult Import(
         string userRoot,
         string account,
         string archivePath,

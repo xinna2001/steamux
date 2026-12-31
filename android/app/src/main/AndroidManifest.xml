@@ -101,5 +101,10 @@
             android:name=".SteamPresenceSyncService"
             android:exported="false"
             android:process=":steam_sync" />
+
+        <receiver
+            android:name=".SteaMuxAdbTourReceiver"
+            android:exported="true"
+            android:permission="android.permission.DUMP" />
     </application>
 </manifest>

@@ -41,6 +41,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.File;
+import java.lang.ref.WeakReference;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
@@ -127,6 +128,23 @@ public final class MainActivity extends Activity {
     private ProgressBar liveInlineBar;
     private TextView liveInlinePctText;
     private TextView liveInlineSubText;
+    private static WeakReference<MainActivity> activeTourInstance = new WeakReference<>(null);
+
+    static MainActivity getActiveInstanceForTour() {
+        return activeTourInstance.get();
+    }
+
+    void refreshFromAdbTour() {
+        if (!isFinishing() && !isDestroyed()) {
+            rebuild();
+        }
+    }
+
+    void openSaveImportPreviewFromAdbTour(int appId, Uri uri, SteaMuxCatalogAndStore.ZipSaveInspection info) {
+        if (!isFinishing() && !isDestroyed()) {
+            showSaveImportConfirmSheet(appId, store.currentAccountKey(), uri, info);
+        }
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -177,12 +195,21 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        activeTourInstance = new WeakReference<>(this);
         if (pendingEngineApkFile != null && store.isSts2EngineApkInstalled()) {
             pendingEngineApkFile = null;
             toast("《杀戮尖塔 2》Godot 4.5.1 运行时已安装就绪！");
         }
         SteaMuxSelfUpdater.resumePendingInstallIfPermitted(this);
         rebuild();
+    }
+
+    @Override
+    protected void onPause() {
+        if (activeTourInstance.get() == this) {
+            activeTourInstance = new WeakReference<>(null);
+        }
+        super.onPause();
     }
 
     @Override

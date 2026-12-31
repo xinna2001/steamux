@@ -20,20 +20,25 @@ import xml.etree.ElementTree as ET
 BOUNDS_RE = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
 
 
-def adb(*args: str, check: bool = True) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(["adb", *args], check=check, capture_output=True)
+def adb(*args: str, check: bool = True, timeout: float = 30.0) -> subprocess.CompletedProcess[bytes]:
+    try:
+        return subprocess.run(["adb", *args], check=check, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if check:
+            raise
+        return subprocess.CompletedProcess(["adb", *args], returncode=124, stdout=b"", stderr=b"timeout")
 
 
-def adb_shell(cmd: str, check: bool = True) -> str:
-    res = adb("shell", cmd, check=check)
+def adb_shell(cmd: str, check: bool = True, timeout: float = 25.0) -> str:
+    res = adb("shell", cmd, check=check, timeout=timeout)
     return res.stdout.decode("utf-8", errors="replace").strip()
 
 
 def wait_boot_ready(timeout_sec: int = 120) -> None:
-    adb("wait-for-device")
+    adb("wait-for-device", check=False, timeout=30.0)
     deadline = time.time() + timeout_sec
     while time.time() < deadline:
-        if adb_shell("getprop sys.boot_completed", check=False) == "1":
+        if adb_shell("getprop sys.boot_completed", check=False, timeout=10.0) == "1":
             break
         time.sleep(2)
     adb_shell("settings put global window_animation_scale 0", check=False)
@@ -46,8 +51,8 @@ def wait_boot_ready(timeout_sec: int = 120) -> None:
 
 def dump_ui_nodes() -> list[dict[str, object]]:
     for _ in range(3):
-        adb_shell("uiautomator dump /sdcard/steamux_ui.xml", check=False)
-        raw = adb_shell("cat /sdcard/steamux_ui.xml", check=False)
+        adb_shell("uiautomator dump /sdcard/steamux_ui.xml", check=False, timeout=15.0)
+        raw = adb_shell("cat /sdcard/steamux_ui.xml", check=False, timeout=10.0)
         idx = raw.find("<?xml")
         if idx >= 0:
             raw = raw[idx:]
@@ -101,21 +106,20 @@ def tap_by_label(substrings: list[str], *, prefer_bottom: bool = False) -> tuple
         matches.sort(key=lambda item: item["center"][1], reverse=True)  # type: ignore[index]
     chosen = matches[0]
     cx, cy = chosen["center"]  # type: ignore[misc]
-    adb_shell(f"input tap {cx} {cy}")
-    time.sleep(1.1)
+    adb_shell(f"input tap {cx} {cy}", check=False)
+    time.sleep(1.0)
     return (cx, cy)
 
 
 def screencap(out_path: pathlib.Path) -> dict[str, object]:
     data = b""
     for _ in range(3):
-        adb("wait-for-device", check=False)
-        res = adb("exec-out", "screencap", "-p", check=False)
+        res = adb("exec-out", "screencap", "-p", check=False, timeout=20.0)
         if res.returncode == 0 and len(res.stdout) >= 1024 and res.stdout[:8] == b"\x89PNG\r\n\x1a\n":
             data = res.stdout
             break
-        adb_shell("screencap -p /sdcard/steamux_cap.png", check=False)
-        pull = adb("pull", "/sdcard/steamux_cap.png", str(out_path), check=False)
+        adb_shell("screencap -p /sdcard/steamux_cap.png", check=False, timeout=20.0)
+        pull = adb("pull", "/sdcard/steamux_cap.png", str(out_path), check=False, timeout=20.0)
         if pull.returncode == 0 and out_path.is_file():
             cand = out_path.read_bytes()
             if len(cand) >= 1024 and cand[:8] == b"\x89PNG\r\n\x1a\n":
@@ -127,6 +131,7 @@ def screencap(out_path: pathlib.Path) -> dict[str, object]:
     out_path.write_bytes(data)
     width = int.from_bytes(data[16:20], "big")
     height = int.from_bytes(data[20:24], "big")
+    print(f"[android-ui-tour] saved {out_path.name} ({width}x{height}, {len(data)} bytes)", flush=True)
     return {"file": out_path.name, "bytes": len(data), "width": width, "height": height}
 
 
@@ -145,10 +150,10 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     wait_boot_ready()
-    adb("install", "-r", apk_path)
+    adb("install", "-r", apk_path, timeout=90.0)
 
     adb_shell("am force-stop com.xinna.steamux", check=False)
-    adb_shell("am start -W -n com.xinna.steamux/.MainActivity")
+    adb_shell("am start -W -n com.xinna.steamux/.MainActivity", timeout=30.0)
     # Allow async Steam CDN posters to warm into memory cache
     time.sleep(3.5)
 
@@ -169,61 +174,56 @@ def main() -> int:
             if tap_by_label(["备份与恢复"]):
                 shots.append(screencap(out_dir / "android-05-backups-sheet-dimmed.png"))
                 if not tap_by_label(["关闭弹层"]):
-                    adb_shell("input keyevent 4")
+                    adb_shell("input keyevent 4", check=False)
                     time.sleep(0.8)
-            adb_shell("input keyevent 4")
+
+            # Seed 2 synthetic snapshots via DUMP-protected ADB receiver (no adb root, fail-closed if real saves exist)
+            adb_shell(
+                "am broadcast -n com.xinna.steamux/.SteaMuxAdbTourReceiver --es op seed_empty",
+                check=False,
+                timeout=15.0,
+            )
+            time.sleep(1.0)
+            if tap_by_label(["备份与恢复"]):
+                time.sleep(0.8)
+                shots.append(screencap(out_dir / "android-05b-backups-populated.png"))
+                if tap_by_label(["恢复"]):
+                    time.sleep(0.8)
+                    shots.append(screencap(out_dir / "android-05c-restore-confirm.png"))
+                    if not tap_by_label(["取消", "关闭弹层"]):
+                        adb_shell("input keyevent 4", check=False)
+                        time.sleep(0.7)
+                else:
+                    if not tap_by_label(["关闭弹层"]):
+                        adb_shell("input keyevent 4", check=False)
+                        time.sleep(0.7)
+
+            adb_shell(
+                "am broadcast -n com.xinna.steamux/.SteaMuxAdbTourReceiver --es op preview_scoped_zip",
+                check=False,
+                timeout=15.0,
+            )
+            time.sleep(0.9)
+            shots.append(screencap(out_dir / "android-05d-save-import-confirm-scoped.png"))
+            if not tap_by_label(["取消", "关闭弹层"]):
+                adb_shell("input keyevent 4", check=False)
+                time.sleep(0.7)
+
+            adb_shell(
+                "am broadcast -n com.xinna.steamux/.SteaMuxAdbTourReceiver --es op clean_tour",
+                check=False,
+                timeout=15.0,
+            )
+            time.sleep(0.6)
+
+            adb_shell("input keyevent 4", check=False)
             time.sleep(0.8)
 
         if not tap_by_label(["游戏库"]):
-            adb_shell("input keyevent 4")
+            adb_shell("input keyevent 4", check=False)
             time.sleep(0.8)
 
-    # Capture populated backups & 2-step restore confirmation on synthetic temporary save via adb root (zero APK test hooks)
-    root_res = adb("root", check=False)
-    if root_res.returncode == 0:
-        time.sleep(1.0)
-        adb("wait-for-device", check=False)
-        uid_gid = adb_shell("stat -c '%u:%g' /data/data/com.xinna.steamux/files", check=False)
-        if ":" in uid_gid:
-            seed_dir = "/data/data/com.xinna.steamux/files/games/2868840/saves/standard"
-            adb_shell(
-                f"mkdir -p {seed_dir} && printf '%s' '{{\"tour_seed\":1}}' > {seed_dir}/progress.json "
-                f"&& chown -R {uid_gid} /data/data/com.xinna.steamux/files/games",
-                check=False,
-            )
-            if tap_by_label(["杀戮尖塔 2", "杀戮尖塔"]):
-                time.sleep(1.0)
-                if tap_by_label(["导入与设置"]):
-                    for idx in (1, 2):
-                        adb_shell(
-                            f"printf '%s' '{{\"tour_seed\":{idx}}}' > {seed_dir}/progress.json "
-                            f"&& chown {uid_gid} {seed_dir}/progress.json",
-                            check=False,
-                        )
-                        if tap_by_label(["备份与恢复"]):
-                            tap_by_label(["备份当前进度"])
-                            time.sleep(1.0)
-                    if tap_by_label(["备份与恢复"]):
-                        time.sleep(0.8)
-                        shots.append(screencap(out_dir / "android-05b-backups-populated.png"))
-                        if tap_by_label(["恢复"]):
-                            time.sleep(0.8)
-                            shots.append(screencap(out_dir / "android-05c-restore-confirm.png"))
-                            if not tap_by_label(["取消", "关闭弹层"]):
-                                adb_shell("input keyevent 4")
-                                time.sleep(0.6)
-                        else:
-                            if not tap_by_label(["关闭弹层"]):
-                                adb_shell("input keyevent 4")
-                                time.sleep(0.6)
-                    adb_shell("input keyevent 4")
-                    time.sleep(0.7)
-                if not tap_by_label(["游戏库"]):
-                    adb_shell("input keyevent 4")
-                    time.sleep(0.7)
-            adb_shell("rm -rf /data/data/com.xinna.steamux/files/games/2868840", check=False)
-
-    adb_shell("input swipe 540 1800 540 650 320")
+    adb_shell("input swipe 540 1800 540 650 320", check=False)
     time.sleep(1.0)
     shots.append(screencap(out_dir / "android-06-poster-wall-lower.png"))
 
@@ -231,16 +231,16 @@ def main() -> int:
         time.sleep(1.2)
         shots.append(screencap(out_dir / "android-07-game-detail-brotato-dlc.png"))
         if not tap_by_label(["游戏库"]):
-            adb_shell("input keyevent 4")
+            adb_shell("input keyevent 4", check=False)
         time.sleep(0.8)
 
-    adb_shell("input swipe 540 1800 540 650 320")
+    adb_shell("input swipe 540 1800 540 650 320", check=False)
     time.sleep(1.0)
     if tap_by_label(["卡牌生存: 奇幻森林", "卡牌生存：奇幻森林", "奇幻森林"]):
         time.sleep(1.2)
         shots.append(screencap(out_dir / "android-08-game-detail-cardsurvival.png"))
         if not tap_by_label(["游戏库"]):
-            adb_shell("input keyevent 4")
+            adb_shell("input keyevent 4", check=False)
         time.sleep(0.8)
 
     tap_by_label(["账号与设置"], prefer_bottom=True)
@@ -255,7 +255,7 @@ def main() -> int:
         json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
-    print(f"[android-ui-tour] Captured {len(shots)} real emulator screenshots into {out_dir}")
+    print(f"[android-ui-tour] Captured {len(shots)} real emulator screenshots into {out_dir}", flush=True)
     return 0
 
 
