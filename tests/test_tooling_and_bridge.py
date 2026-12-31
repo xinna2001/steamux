@@ -857,6 +857,15 @@ public class AndroidFullRegressionRunner {
         System.out.println("brotato_base_and_2dlc_merge=PASS");
     }
 
+    static void deleteTreeQuiet(File f) {
+        if (f == null || !f.exists()) return;
+        if (f.isDirectory()) {
+            File[] c = f.listFiles();
+            if (c != null) for (File x : c) deleteTreeQuiet(x);
+        }
+        f.delete();
+    }
+
     static Map<String, String> snapshotTree(File dir) throws Exception {
         Map<String, String> out = new TreeMap<>();
         if (!dir.isDirectory()) return out;
@@ -1050,6 +1059,65 @@ public class AndroidFullRegressionRunner {
                 }
             }
         }
+
+        // 4. RC7: >256 MiB (256 MiB + 1 B) equal-length first DLC overwritten before second DLC fails in read-only parent dir
+        // must stream-rollback byte-for-byte without hitting any 256 MiB buffer cap!
+        Context bigCtx = new Context(new File(base, "dlc_tx_over_256m"));
+        SteaMuxCatalogAndStore bigStore = new SteaMuxCatalogAndStore(bigCtx);
+        long over256m = (256L << 20) + 1L;
+        File seedBigZip = new File(base, "over256_seed.zip");
+        try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(seedBigZip))) {
+            zos.putNextEntry(new ZipEntry("Brotato.pck"));
+            zos.write(g35);
+            zos.closeEntry();
+            zos.putNextEntry(new ZipEntry("BrotatoAbyssalTerrors.pck"));
+            byte[] h1 = validGodotPck(1, 3, 5, 3);
+            ByteBuffer.wrap(h1).order(ByteOrder.LITTLE_ENDIAN).putLong(120, over256m - 144L);
+            zos.write(h1);
+            byte[] zeros = new byte[65536];
+            long rem = over256m - h1.length;
+            while (rem > 0) { int c = (int) Math.min(zeros.length, rem); zos.write(zeros, 0, c); rem -= c; }
+            zos.closeEntry();
+        }
+        bigStore.importGameZip(SteaMuxCatalogAndStore.APP_BROTATO, Uri.fromFile(seedBigZip));
+        seedBigZip.delete();
+        File bigDepot = new File(bigStore.gameRoot(SteaMuxCatalogAndStore.APP_BROTATO), "depot");
+        File bigSub = new File(bigDepot, "DLC");
+        bigSub.mkdirs();
+        String beforeFirstSha = SteaMuxSelfUpdater.sha256HexOfFile(new File(bigDepot, "BrotatoAbyssalTerrors.pck"));
+        String beforeMfSha = SteaMuxSelfUpdater.sha256HexOfFile(new File(bigDepot, SteaMuxCatalogAndStore.MERGED_DLC_MANIFEST_NAME));
+        if (bigSub.setWritable(false, false) && !bigSub.canWrite()) {
+            File updBigZip = new File(base, "over256_upd.zip");
+            try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(updBigZip))) {
+                zos.putNextEntry(new ZipEntry("BrotatoAbyssalTerrors.pck"));
+                byte[] h2 = validGodotPck(1, 3, 5, 4);
+                ByteBuffer.wrap(h2).order(ByteOrder.LITTLE_ENDIAN).putLong(120, over256m - 144L);
+                zos.write(h2);
+                byte[] zeros = new byte[65536];
+                long rem = over256m - h2.length;
+                while (rem > 0) { int c = (int) Math.min(zeros.length, rem); zos.write(zeros, 0, c); rem -= c; }
+                zos.closeEntry();
+                zos.putNextEntry(new ZipEntry("DLC/BrotatoNewDawn.pck"));
+                zos.write(g35v2);
+                zos.closeEntry();
+            }
+            boolean bigRejected = false;
+            try {
+                bigStore.importBrotatoDlcArchive(Uri.fromFile(updBigZip));
+            } catch (IOException expected) {
+                bigRejected = true;
+            } finally {
+                bigSub.setWritable(true, true);
+                updBigZip.delete();
+            }
+            String afterFirstSha = SteaMuxSelfUpdater.sha256HexOfFile(new File(bigDepot, "BrotatoAbyssalTerrors.pck"));
+            String afterMfSha = SteaMuxSelfUpdater.sha256HexOfFile(new File(bigDepot, SteaMuxCatalogAndStore.MERGED_DLC_MANIFEST_NAME));
+            if (!bigRejected || !beforeFirstSha.equals(afterFirstSha) || !beforeMfSha.equals(afterMfSha)
+                    || new File(bigSub, "BrotatoNewDawn.pck").exists()) {
+                throw new AssertionError("Over-256MiB equal-length DLC rollback failed!");
+            }
+        }
+        deleteTreeQuiet(bigCtx.getFilesDir());
         System.out.println("rc5_brotato_pck_and_mixed_dlc=PASS");
     }
 
@@ -1979,8 +2047,27 @@ foreach (string mode in new[] {
 
     if (mode is "download_error" or "low_confirm_error") {
         if (mode == "low_confirm_error") DeviceStorage.Available = 1000; // reflects freed old build bytes on disk
+        // RC7: Simulate switching from Wi-Fi to Cellular before tapping retry/continue!
+        // 1) Tapping retry MUST prompt OpenCellularConfirmSheet first WITHOUT starting download;
+        // 2) Declining cellular leaves pending state intact;
+        // 3) Confirming cellular resumes the exact original branch to completion!
         State.Mode = "retry_resume_ok";
+        State.Target = "none";
+        State.ObservedRetry = null;
+        State.AskCellular = true;
+        ui.CellularPrompts = 0;
+        ui.CellularConfirmAction = null;
         ui.RetryAction!();
+        if (ui.CellularPrompts != 1 || State.Target != "none" || State.ObservedRetry != null)
+            modeOk = false;
+        // Decline check: pending state must still exist!
+        bool pendingStillIntact = mode == "download_error"
+            ? File.Exists(root + ".staging.download.json")
+            : File.Exists(root + ".download.json");
+        if (!pendingStillIntact) modeOk = false;
+        // Confirm cellular -> resumes download to completion!
+        ui.CellularConfirmAction!();
+        State.AskCellular = false;
         if (State.ObservedRetry == null) modeOk = false;
         else await State.ObservedRetry;
         if (State.Played || File.Exists(root + ".staging.download.json") || File.Exists(root + ".download.json") || l._view.Step != SetupStep.Reopen)
@@ -1995,7 +2082,7 @@ return allPassed ? 0 : 1;
 
 static class State {
     public static string Mode = "", Target = "", OldMarker = "";
-    public static bool SheetOpenedCleanly = true, Played = false;
+    public static bool SheetOpenedCleanly = true, Played = false, AskCellular = false;
     public static Action Cancel = null!;
     public static Task<string?>? ObservedRetry;
     public static void FireAndForget(this Task<string?> task, string tag) => ObservedRetry = task;
@@ -2025,7 +2112,7 @@ class Launcher {
     void ShowReopen(string s, bool openGameNext = false, bool skipWarmup = false) { _view.Step = SetupStep.Reopen; }
     void AddChild(Ui c) {} void MoveChild(Ui c, int i) {}
     Task WarmShadersAsync(CancellationToken t) => Task.CompletedTask;
-    bool ShouldAskBeforeCellular() => false;
+    bool ShouldAskBeforeCellular() => State.AskCellular;
     void Play() => State.Played = true;
     void HallPrimaryPlayOrDownload(uint id, bool cellularConfirmed) { if (HallIsAppInstalled(id)) Play(); }
     void CreatePreUpdateBackupFailClosed(uint id) {}
@@ -2037,7 +2124,8 @@ class Ui {
     public SetupStep Step; public bool Visible;
     public string CurrentAccountKey = "", Toast = "-";
     public bool ToastIsError, RetryOpened, RetryIncompleteFlag, SpaceSheetOpened;
-    public Action? RetryAction;
+    public int CellularPrompts;
+    public Action? RetryAction, CellularConfirmAction;
     public object Connection => this;
     public Task ConnectAndVerifyAsync(CancellationToken t) => Task.CompletedTask;
     public Task<Builds> ReadBuildsAsync(CancellationToken t) => Task.FromResult(new Builds());
@@ -2049,7 +2137,7 @@ class Ui {
         });
     }
     public void ShowBannerToast(string t, bool isErr) { Toast = t; ToastIsError = isErr; }
-    public void OpenCellularConfirmSheet(string a, string b, Action f) => throw new NotSupportedException();
+    public void OpenCellularConfirmSheet(string a, string b, Action f) { CellularPrompts++; CellularConfirmAction = f; }
     public void SetBusyOverlay(string? s) {}
     public void CloseSheet() {}
     public void OpenNotOwnedSheet(uint id) {}
@@ -2063,6 +2151,7 @@ class Ui {
     public bool IsInstalled(uint id) => false;
 }
 enum SetupStep { None, Effects, Reopen }
+record SteaMuxCatalog(string TitleZh, string SizeEstimate) { public static SteaMuxCatalog Find(uint id) => new("杀戮尖塔 2", "1000 bytes"); }
 static class GameLoader { public static bool GameIsPresent => true; }
 static class ShaderWarmup { public static bool IsNeeded => false; }
 static class GameMount { public static bool MountPrepared() => State.Mode != "mount_failed"; }

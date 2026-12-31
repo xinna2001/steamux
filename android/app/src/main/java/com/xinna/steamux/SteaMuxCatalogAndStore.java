@@ -947,6 +947,7 @@ public final class SteaMuxCatalogAndStore {
             throw new java.io.IOException("无法创建 DLC 合并回滚快照：" + snapErr.getMessage(), snapErr);
         }
 
+        boolean keepRollbackSnapshot = false;
         try {
             if (!targetDepot.exists() && !targetDepot.mkdirs() && !targetDepot.isDirectory()) {
                 throw new java.io.IOException("无法创建目标 DLC 目录");
@@ -1057,35 +1058,58 @@ public final class SteaMuxCatalogAndStore {
             }
             return list;
         } catch (Exception txErr) {
-            restoreDepotSnapshotExact(rollbackDepot, targetDepot, hadTargetDepot);
+            try {
+                restoreDepotSnapshotExact(rollbackDepot, targetDepot, hadTargetDepot);
+            } catch (Exception restoreErr) {
+                keepRollbackSnapshot = true;
+                txErr.addSuppressed(restoreErr);
+            }
             if (txErr instanceof java.io.IOException) {
                 throw (java.io.IOException) txErr;
             }
             throw new java.io.IOException("DLC 合包事务提交失败：" + txErr.getMessage(), txErr);
         } finally {
-            deleteRecursive(rollbackDepot);
+            if (!keepRollbackSnapshot) {
+                deleteRecursive(rollbackDepot);
+            }
         }
     }
 
-    private static void restoreDepotSnapshotExact(File snapshotDir, File targetDir, boolean existedBefore) {
-        try {
-            if (!existedBefore || snapshotDir == null || !snapshotDir.isDirectory()) {
-                deleteRecursive(targetDir);
-                return;
+    private static void restoreDepotSnapshotExact(File snapshotDir, File targetDir, boolean existedBefore) throws java.io.IOException {
+        if (!existedBefore) {
+            deleteRecursive(targetDir);
+            if (targetDir.exists()) {
+                throw new java.io.IOException("回滚清理新建目录失败：" + targetDir.getName());
             }
+            return;
+        }
+        if (snapshotDir == null || !snapshotDir.isDirectory()) {
+            throw new java.io.IOException("回滚快照目录缺失");
+        }
+        try {
             pruneFilesNotInSnapshot(snapshotDir, targetDir);
             restoreChangedFilesFromSnapshot(snapshotDir, targetDir);
-        } catch (Exception ignored) {}
+            verifyDirectoryMatchesSnapshot(snapshotDir, targetDir);
+        } catch (Exception e) {
+            if (e instanceof java.io.IOException) throw (java.io.IOException) e;
+            throw new java.io.IOException("回滚恢复目录失败：" + e.getMessage(), e);
+        }
     }
 
-    private static void pruneFilesNotInSnapshot(File snapNode, File targetNode) {
+    private static void pruneFilesNotInSnapshot(File snapNode, File targetNode) throws java.io.IOException {
         if (targetNode == null || !targetNode.exists()) return;
         if (!snapNode.exists()) {
             deleteRecursive(targetNode);
+            if (targetNode.exists()) {
+                throw new java.io.IOException("无法移除未提交的新增文件：" + targetNode.getName());
+            }
             return;
         }
         if (targetNode.isDirectory() != snapNode.isDirectory()) {
             deleteRecursive(targetNode);
+            if (targetNode.exists()) {
+                throw new java.io.IOException("无法移除类型冲突节点：" + targetNode.getName());
+            }
             return;
         }
         if (targetNode.isDirectory()) {
@@ -1100,7 +1124,9 @@ public final class SteaMuxCatalogAndStore {
 
     private static void restoreChangedFilesFromSnapshot(File snapNode, File targetNode) throws Exception {
         if (snapNode.isDirectory()) {
-            if (!targetNode.exists()) targetNode.mkdirs();
+            if (!targetNode.exists() && !targetNode.mkdirs() && !targetNode.isDirectory()) {
+                throw new java.io.IOException("回滚恢复子目录失败：" + targetNode.getName());
+            }
             File[] children = snapNode.listFiles();
             if (children != null) {
                 for (File child : children) {
@@ -1109,15 +1135,56 @@ public final class SteaMuxCatalogAndStore {
             }
             return;
         }
-        if (targetNode.isFile() && targetNode.length() == snapNode.length()) {
-            byte[] a = readAllBytesBounded(snapNode, 256 * 1024 * 1024);
-            byte[] b = readAllBytesBounded(targetNode, 256 * 1024 * 1024);
-            if (Arrays.equals(a, b)) {
-                return;
-            }
+        if (targetNode.isFile() && filesEqualStreamed(snapNode, targetNode)) {
+            return;
         }
         copyFile(snapNode, targetNode);
         targetNode.setLastModified(snapNode.lastModified());
+    }
+
+    private static void verifyDirectoryMatchesSnapshot(File snapNode, File targetNode) throws java.io.IOException {
+        if (snapNode.isDirectory()) {
+            if (!targetNode.isDirectory()) {
+                throw new java.io.IOException("回滚校验目录缺失：" + targetNode.getName());
+            }
+            File[] snapChildren = snapNode.listFiles();
+            File[] targetChildren = targetNode.listFiles();
+            int snapCount = snapChildren == null ? 0 : snapChildren.length;
+            int targetCount = targetChildren == null ? 0 : targetChildren.length;
+            if (snapCount != targetCount) {
+                throw new java.io.IOException("回滚校验子节点数量不一致：" + targetNode.getName());
+            }
+            if (snapChildren != null) {
+                for (File child : snapChildren) {
+                    verifyDirectoryMatchesSnapshot(child, new File(targetNode, child.getName()));
+                }
+            }
+            return;
+        }
+        if (!targetNode.isFile() || !filesEqualStreamed(snapNode, targetNode)) {
+            throw new java.io.IOException("回滚校验文件内容不一致：" + targetNode.getName());
+        }
+    }
+
+    private static boolean filesEqualStreamed(File a, File b) throws java.io.IOException {
+        if (a.length() != b.length()) return false;
+        try (FileInputStream inA = new FileInputStream(a);
+             FileInputStream inB = new FileInputStream(b)) {
+            byte[] bufA = new byte[32768];
+            byte[] bufB = new byte[32768];
+            long remaining = a.length();
+            while (remaining > 0) {
+                int chunk = (int) Math.min(bufA.length, remaining);
+                if (!readFullyExact(inA, bufA, 0, chunk) || !readFullyExact(inB, bufB, 0, chunk)) {
+                    return false;
+                }
+                for (int i = 0; i < chunk; i++) {
+                    if (bufA[i] != bufB[i]) return false;
+                }
+                remaining -= chunk;
+            }
+            return true;
+        }
     }
 
     public List<MergedDlcEntry> readMergedDlcs(int appId) {

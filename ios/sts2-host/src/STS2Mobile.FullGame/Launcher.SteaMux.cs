@@ -1223,8 +1223,7 @@ public partial class Launcher
                 _hall?.OpenQueryFailureRetrySheet(
                     2868840,
                     error.Message,
-                    () => HallRunDownloadSpire2Async(autoEnterAfter, retryBranch, quietSuccess: false, allowInPlaceOverwriteWhenLowSpace: retryLowSpace)
-                        .FireAndForget("Retry Spire 2 download"),
+                    () => HallRetrySpire2Download(autoEnterAfter, retryBranch, retryLowSpace),
                     incompleteDownloadPending: incompleteLocalGame);
             }
             return error.Message;
@@ -1238,6 +1237,30 @@ public partial class Launcher
             try { _installer.DeleteCheckedCode(); } catch { }
             try { stagedInstaller.DeleteCheckedCode(); } catch { }
         }
+    }
+
+    private void HallRetrySpire2Download(
+        bool autoEnterAfter,
+        string? retryBranch,
+        bool allowInPlaceOverwriteWhenLowSpace,
+        bool cellularConfirmed = false)
+    {
+        if (!cellularConfirmed && ShouldAskBeforeCellular())
+        {
+            var entry = SteaMuxCatalog.Find(2868840);
+            _hall?.OpenCellularConfirmSheet(
+                $"使用移动数据继续《{entry.TitleZh}》下载？",
+                $"当前未连接 Wi-Fi，继续下载预计消耗移动数据流量（约 {entry.SizeEstimate} 以内，已下载分块将自动续传）。",
+                () => HallRetrySpire2Download(autoEnterAfter, retryBranch, allowInPlaceOverwriteWhenLowSpace, cellularConfirmed: true));
+            return;
+        }
+
+        HallRunDownloadSpire2Async(
+            autoEnterAfter,
+            retryBranch,
+            quietSuccess: false,
+            allowInPlaceOverwriteWhenLowSpace: allowInPlaceOverwriteWhenLowSpace)
+            .FireAndForget("Retry Spire 2 download");
     }
 
     internal static void SwapStagedSpire2GameFolderWithRollback(string liveGameFolder, string stagedGameFolder)
@@ -1363,8 +1386,7 @@ public partial class Launcher
                 _hall?.OpenQueryFailureRetrySheet(
                     appId,
                     error.Message,
-                    () => HallRunDownloadMultiGameAsync(appId, forceBranch, showReadySheetAfter, quietSuccess: false)
-                        .FireAndForget("Retry multi-game download"),
+                    () => HallRetryMultiGameDownload(appId, forceBranch, showReadySheetAfter),
                     incompleteDownloadPending: incompleteMulti);
             }
             return error.Message;
@@ -1374,6 +1396,26 @@ public partial class Launcher
             _hallDownloadingAppId = null;
             _hallOp = null;
         }
+    }
+
+    private void HallRetryMultiGameDownload(
+        uint appId,
+        string? forceBranch,
+        bool showReadySheetAfter,
+        bool cellularConfirmed = false)
+    {
+        if (!cellularConfirmed && ShouldAskBeforeCellular())
+        {
+            var entry = SteaMuxCatalog.Find(appId);
+            _hall?.OpenCellularConfirmSheet(
+                $"使用移动数据继续《{entry.TitleZh}》下载？",
+                $"当前未连接 Wi-Fi，继续下载预计消耗移动数据流量（约 {entry.SizeEstimate} 以内，已下载分块将自动续传）。",
+                () => HallRetryMultiGameDownload(appId, forceBranch, showReadySheetAfter, cellularConfirmed: true));
+            return;
+        }
+
+        HallRunDownloadMultiGameAsync(appId, forceBranch, showReadySheetAfter, quietSuccess: false)
+            .FireAndForget("Retry multi-game download");
     }
 
     private void UpdateInlineProgress(double fraction, string title, string detail)
