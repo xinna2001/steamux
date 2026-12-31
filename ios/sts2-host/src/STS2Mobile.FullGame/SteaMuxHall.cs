@@ -2726,6 +2726,21 @@ public sealed partial class SteaMuxHall : Control
         PresentSheet();
     }
 
+    public void OpenLowSpaceOverwriteConfirmSheet(Action onConfirm)
+    {
+        CloseSheet();
+        _sheetContent.AddChild(MakeSheetHeader(
+            "存储空间较紧，是否覆盖更新？",
+            "当前剩余空间不足以同时保留新旧两版《杀戮尖塔 2》游戏本体。继续更新将先释放旧版文件，需等待下载完成后才能进入游戏（本机存档与 Mod 配置不受影响）。"));
+        _sheetContent.AddChild(MakeSheetPrimaryButton("继续覆盖更新", () =>
+        {
+            CloseSheet();
+            onConfirm();
+        }));
+        _sheetContent.AddChild(MakeSheetCancelTextButton("取消", CloseSheet));
+        PresentSheet();
+    }
+
     public void OpenInsufficientSpaceSheet(uint appId, string reason)
     {
         CloseSheet();

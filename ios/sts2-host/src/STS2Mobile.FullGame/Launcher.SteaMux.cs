@@ -1026,11 +1026,7 @@ public partial class Launcher
                 {
                     _hallDownloadingAppId = null;
                     RefreshHall();
-                    _hall?.OpenConfirmSheet(
-                        "存储空间较紧，是否覆盖更新？",
-                        "当前剩余空间不足以同时保留新旧两版游戏本体。继续更新将先释放旧版文件并在下载完成后游玩（本机存档与 Mod 配置不受影响）。",
-                        "继续覆盖更新",
-                        Cyan,
+                    _hall?.OpenLowSpaceOverwriteConfirmSheet(
                         () => HallRunDownloadSpire2Async(autoEnterAfter, forceBranch, quietSuccess, allowInPlaceOverwriteWhenLowSpace: true)
                             .FireAndForget("Hall Spire 2 low-space update"));
                     return "待确认覆盖更新";
