@@ -1646,7 +1646,7 @@ public sealed partial class SteaMuxHall : Control
         masterCol.AddThemeConstantOverride("separation", 6);
         masterCol.AddChild(MakeLabel("启用 Mod", 38, InkPrimary, bold: true));
         string loaderHint = game.AppId == 413150
-            ? "SMAPI 加载器已内置自动挂载，关闭后使用原版存档"
+            ? "自动按 SMAPI 规范整理目录并检查前置依赖，关闭后切回原版存档"
             : "开启后使用独立 Mod 存档槽，关闭后切回原版存档";
         masterCol.AddChild(MakeLabel(loaderHint, 28, InkSecondary, wrap: true));
         masterRow.AddChild(masterCol);
@@ -3246,7 +3246,7 @@ public sealed partial class SteaMuxHall : Control
             _selectedAppId = 413150;
             _screen = HallScreen.GameDetail;
             Rebuild();
-            ShowBannerToast("已准备好星露谷 SMAPI 模组环境", isError: false);
+            ShowBannerToast("星露谷模组目录已就绪", isError: false);
             await CaptureAsync("11b-stardew-detail-uninstalled.png");
             _toastWrap.Visible = false;
 

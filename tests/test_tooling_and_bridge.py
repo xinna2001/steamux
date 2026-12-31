@@ -51,6 +51,18 @@ class SteaMuxCrossPlatformTestSuite(unittest.TestCase):
             res_bad = subprocess.run([sys.executable, str(scanner), str(bad_zip)], capture_output=True, text=True)
             self.assertEqual(res_bad.returncode, 1, "Scanner must reject archives bundling commercial game binaries")
 
+            good_host_ipa = pathlib.Path(td) / "good_host.ipa"
+            with zipfile.ZipFile(good_host_ipa, "w") as zf:
+                zf.writestr("Payload/FullGame.app/FullGame.pck", b"GDPC" + (b"\x00" * (6 * 1024 * 1024 + 512 * 1024)))
+            res_good_host = subprocess.run([sys.executable, str(scanner), str(good_host_ipa)], capture_output=True, text=True)
+            self.assertEqual(res_good_host.returncode, 0, msg=res_good_host.stderr)
+
+            oversized_host_ipa = pathlib.Path(td) / "oversized_host.ipa"
+            with zipfile.ZipFile(oversized_host_ipa, "w") as zf:
+                zf.writestr("Payload/FullGame.app/FullGame.pck", b"GDPC" + (b"\x00" * (10 * 1024 * 1024 + 1024)))
+            res_over = subprocess.run([sys.executable, str(scanner), str(oversized_host_ipa)], capture_output=True, text=True)
+            self.assertEqual(res_over.returncode, 1, "Scanner must reject >10MB host packs")
+
     def test_03_altstore_source_generator(self) -> None:
         maker = REPO_ROOT / "scripts" / "make_altstore_source.py"
         with tempfile.TemporaryDirectory() as td:
@@ -375,7 +387,9 @@ public class JSONObject {
         }
         java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\"([^\\"]+)\\"\\\\s*:\\\\s*\\"([^\\"]*)\\"").matcher(raw);
         while (m.find()) {
-            map.put(m.group(1), m.group(2));
+            if (!map.containsKey(m.group(1))) {
+                map.put(m.group(1), m.group(2));
+            }
         }
     }
     public JSONObject put(String k, Object v) { map.put(k, v); return this; }
@@ -1277,6 +1291,70 @@ public class AndroidFullRegressionRunner {
         testRc5BrotatoTruncatedPckAndMixedDlcAtomicity(new File(root, "brotato_rc5"));
         testGuestClaimCollisionAndLegacyBackups(new File(root, "claim_rc4"));
         testConcurrentOverlapChangingProviderAndLargeRoundtrip(new File(root, "conc_rc4"));
+        testSmapiDepsWrapperFlattenAndFailureRollback(new File(root, "smapi_rc8"));
+    }
+
+    static void testSmapiDepsWrapperFlattenAndFailureRollback(File base) throws Exception {
+        Context ctx = new Context(new File(base, "smapi_env"));
+        SteaMuxCatalogAndStore store = new SteaMuxCatalogAndStore(ctx);
+        int app = SteaMuxCatalogAndStore.APP_STARDEW;
+
+        Map<String, byte[]> modEntries = new LinkedHashMap<>();
+        String manifestWithComments =
+                "// SMAPI manifest with comment & trailing comma\\n"
+                + "{\\n"
+                + "  \\"Name\\": \\"NPC Map Locations\\",\\n"
+                + "  \\"Version\\": \\"3.3.1\\",\\n"
+                + "  \\"UniqueID\\": \\"Bouhm.NPCMapLocations\\",\\n"
+                + "  \\"Dependencies\\": [\\n"
+                + "    { \\"UniqueID\\": \\"Pathoschild.ContentPatcher\\" },\\n"
+                + "    { \\"UniqueID\\": \\"Optional.Helper\\", \\"IsRequired\\": false },\\n"
+                + "  ],\\n"
+                + "}\\n";
+        modEntries.put("NPCMapLocations/manifest.json", manifestWithComments.getBytes(StandardCharsets.UTF_8));
+        modEntries.put("NPCMapLocations/NPCMapLocations.dll", new byte[]{0x4D, 0x5A, 0x01, 0x02});
+        File modZip = makeZip(new File(ctx.getFilesDir(), "npc.zip"), modEntries);
+
+        String installedName = store.importModZipFile(app, modZip, "Nexus Mods", 239);
+        if (!"NPC Map Locations".equals(installedName)) {
+            throw new AssertionError("Unexpected installedName: " + installedName);
+        }
+        File flatManifest = new File(new File(store.gameRoot(app), "mods/Bouhm.NPCMapLocations"), "manifest.json");
+        if (!flatManifest.isFile()) {
+            throw new AssertionError("Outer wrapper directory was NOT flattened to mods/<UniqueID>/manifest.json!");
+        }
+        List<SteaMuxCatalogAndStore.ModItem> mods1 = store.listInstalledMods(app);
+        if (mods1.size() != 1 || !"缺少前置依赖：Pathoschild.ContentPatcher".equals(mods1.get(0).issueWarning)
+                || !store.getInstalledNexusModIds(app).contains(239)) {
+            throw new AssertionError("Expected missing dependency warning, got: " + (mods1.isEmpty() ? "empty" : mods1.get(0).issueWarning));
+        }
+
+        // Corrupt / non-SMAPI ZIP must fail closed AND preserve existing installed mod untouched!
+        Map<String, byte[]> badEntries = new LinkedHashMap<>();
+        badEntries.put("readme.txt", "not a smapi mod".getBytes(StandardCharsets.UTF_8));
+        File badZip = makeZip(new File(ctx.getFilesDir(), "bad_mod.zip"), badEntries);
+        boolean badRejected = false;
+        try {
+            store.importModZipFile(app, badZip, "Nexus Mods", 999);
+        } catch (IOException expected) {
+            badRejected = true;
+        }
+        if (!badRejected || !flatManifest.isFile() || store.listInstalledMods(app).size() != 1) {
+            throw new AssertionError("Invalid Stardew mod ZIP was not rejected cleanly!");
+        }
+
+        // Install required dependency -> warning must clear automatically!
+        Map<String, byte[]> cpEntries = new LinkedHashMap<>();
+        cpEntries.put("ContentPatcher/manifest.json",
+                "{\\"Name\\":\\"Content Patcher\\",\\"Version\\":\\"2.4.0\\",\\"UniqueID\\":\\"Pathoschild.ContentPatcher\\"}".getBytes(StandardCharsets.UTF_8));
+        File cpZip = makeZip(new File(ctx.getFilesDir(), "cp.zip"), cpEntries);
+        store.importModZipFile(app, cpZip, "Nexus Mods", 1915);
+        for (SteaMuxCatalogAndStore.ModItem item : store.listInstalledMods(app)) {
+            if (item.issueWarning != null) {
+                throw new AssertionError("Dependency warning did not clear after installing ContentPatcher: " + item.issueWarning);
+            }
+        }
+        System.out.println("smapi_deps_flatten_and_rollback=PASS");
     }
 }
 """,
@@ -1323,6 +1401,7 @@ public class AndroidFullRegressionRunner {
             self.assertIn("rc5_brotato_pck_and_mixed_dlc=PASS", proc.stdout)
             self.assertIn("guest_claim_collision_and_legacy_backup=PASS", proc.stdout)
             self.assertIn("concurrent_provider_and_130m_roundtrip=PASS", proc.stdout)
+            self.assertIn("smapi_deps_flatten_and_rollback=PASS", proc.stdout)
 
     def test_08_ios_scoped_cloud_apply_and_10slot_oldest_restore(self) -> None:
         dotnet = shutil.which("dotnet") or "/home/zhangjiaen.cpfo/miniconda3/envs/mini_tk/bin/dotnet"
@@ -1436,6 +1515,17 @@ public class AndroidFullRegressionRunner {
                 extract_cs_member("private static void CopyConfigSidecarsIfPresent(string fromDir, string toDir)"),
                 extract_cs_member("private static void ExtractEntryVerified(ZipArchiveEntry entry, string destPath, long maxTotalBytes, ref long runningTotal)"),
                 extract_cs_member("private static void WriteJsonAtomically(string path, JsonObject obj)"),
+                extract_cs_member("public (int EnabledCount, int TotalCount, IReadOnlyList<SteaMuxUnifiedModItem> Items, HashSet<ulong> WorkshopIds) ReadMods(uint appId)"),
+                extract_cs_member("public HashSet<int> ReadInstalledNexusIds(uint appId)"),
+                extract_cs_member("public (bool Ok, string DisplayName) ImportModZip(uint appId, string archivePath)"),
+                extract_cs_member("public (bool Ok, string DisplayName) ImportModZip(uint appId, string archivePath, string? sourceOverride, int? nexusModId = null)"),
+                extract_cs_member("private sealed record MultiGameWorkshopRecord"),
+                extract_cs_member("private MultiGameModsState LoadModsSettings(uint appId)"),
+                extract_cs_member("private void SaveModsSettings(uint appId, MultiGameModsState state)"),
+                extract_cs_member("private static void RecoverInterruptedModsSwap(string modsFolder)"),
+                extract_cs_member("private static void ExtractSmapiRequiredDependencies(JsonElement root, List<string> outRequired)"),
+                extract_cs_member("private static (string Name, string Version, string Source, ulong? WorkshopId, int? NexusModId, string UniqueId, IReadOnlyList<string> RequiredDeps) ReadSingleModMeta("),
+                extract_cs_member("private static string SanitizeModId(string raw)"),
             ]
 
             prefs_src = (base / "STS2Mobile.FullGame" / "SteaMuxCatalogAndPrefs.cs").read_text(encoding="utf-8")
@@ -1467,10 +1557,12 @@ public class AndroidFullRegressionRunner {
                 "    public bool IsModsMasterEnabled(uint appId) => ModsOn;\n"
                 "}\n"
                 "public sealed record SteaMuxBackupSlot(string Id, bool IsManual, DateTimeOffset CreatedUtc, int Files, long TotalBytes, SaveBackupEntry? NativeEntry = null);\n"
+                "public sealed record SteaMuxUnifiedModItem(string Id, string Name, string SourceLabel, string VersionLabel, bool On, string? IssueWarning, ulong? WorkshopItemId, int? NexusModId = null);\n"
                 "public sealed record SteaMuxSaveZipInspection(uint AppId, string ArchivePath, int Files, int Profiles, long UncompressedBytes, bool HasModded, bool HasStandard = true, bool HasModSidecarsOnly = false);\n"
                 "public sealed class SteaMuxMultiGameManager {\n"
                 "    private sealed record ValidatedMultiSaveEntry(ZipArchiveEntry Entry, string InnerRelative, bool IsModded, bool IsConfigSidecar);\n"
                 "    private sealed record ValidatedMultiSaveArchive(List<ValidatedMultiSaveEntry> Entries, HashSet<string> TopFolders, long TotalBytes, bool HasStandard, bool HasModded, bool HasModSidecarsOnly);\n"
+                "    private const string ModsSettingsFile = \"mods-settings.json\";\n"
                 "    private const int MaxBackupSlots = 10;\n"
                 "    private const long MaxSaveArchiveBytes = 128L * 1024 * 1024;\n"
                 "    private const long MaxBackupArchiveBytes = 256L * 1024 * 1024;\n"
@@ -1941,6 +2033,51 @@ try
     }
     Console.WriteLine($"Z6 iOS Brotato PCK bounds & nested DLC retention: {(z6Ok ? "PASS" : "FAIL")}");
     failed |= !z6Ok;
+
+    // Z7 (RC8): iOS SMAPI manifest.json comments/trailing-comma, wrapper flattening, Dependencies check & failure rollback!
+    bool z7Ok = true;
+    {
+        string z7Dir = Path.Combine(tmp.FullName, "z7_smapi");
+        var z7Mgr = new SteaMuxMultiGameManager(z7Dir) { CurrentAccountKey = acct };
+        string npcZip = Path.Combine(z7Dir, "npc.zip");
+        Directory.CreateDirectory(z7Dir);
+        using (var z = ZipFile.Open(npcZip, ZipArchiveMode.Create))
+        {
+            using (var w = new StreamWriter(z.CreateEntry("NPCMapLocations/manifest.json").Open()))
+            {
+                w.Write("// SMAPI comment\\n{\\n  \\"Name\\": \\"NPC Map Locations\\",\\n  \\"Version\\": \\"3.3.1\\",\\n  \\"UniqueID\\": \\"Bouhm.NPCMapLocations\\",\\n  \\"Dependencies\\": [{ \\"UniqueID\\": \\"Pathoschild.ContentPatcher\\" }, { \\"UniqueID\\": \\"Optional.Mod\\", \\"IsRequired\\": false }],\\n}\\n");
+            }
+            using (var s = z.CreateEntry("NPCMapLocations/NPCMapLocations.dll").Open()) s.Write([0x4D, 0x5A, 1, 2]);
+        }
+        var impNpc = z7Mgr.ImportModZip(413150u, npcZip, "Nexus Mods", 239);
+        var (_, tot1, list1, _) = z7Mgr.ReadMods(413150u);
+        z7Ok &= impNpc.Ok && tot1 == 1
+            && File.Exists(Path.Combine(z7Mgr.GetModsFolder(413150u), "Bouhm.NPCMapLocations", "manifest.json"))
+            && list1[0].IssueWarning == "缺少前置依赖：Pathoschild.ContentPatcher"
+            && z7Mgr.ReadInstalledNexusIds(413150u).Contains(239);
+
+        string badModZip = Path.Combine(z7Dir, "bad_mod.zip");
+        using (var z = ZipFile.Open(badModZip, ZipArchiveMode.Create))
+        {
+            using var w = new StreamWriter(z.CreateEntry("readme.txt").Open());
+            w.Write("not a mod");
+        }
+        bool badModRejected = false;
+        try { z7Mgr.ImportModZip(413150u, badModZip, "Nexus Mods", 999); } catch (InvalidDataException) { badModRejected = true; }
+        z7Ok &= badModRejected && z7Mgr.ReadMods(413150u).TotalCount == 1;
+
+        string cpZip = Path.Combine(z7Dir, "cp.zip");
+        using (var z = ZipFile.Open(cpZip, ZipArchiveMode.Create))
+        {
+            using var w = new StreamWriter(z.CreateEntry("ContentPatcher/manifest.json").Open());
+            w.Write("{\\"Name\\":\\"Content Patcher\\",\\"Version\\":\\"2.4.0\\",\\"UniqueID\\":\\"Pathoschild.ContentPatcher\\"}");
+        }
+        z7Mgr.ImportModZip(413150u, cpZip, "Nexus Mods", 1915);
+        var (_, tot2, list2, _) = z7Mgr.ReadMods(413150u);
+        z7Ok &= tot2 == 2 && list2.All(i => i.IssueWarning == null);
+    }
+    Console.WriteLine($"Z7 iOS SMAPI deps, wrapper flatten & failure rollback: {(z7Ok ? "PASS" : "FAIL")}");
+    failed |= !z7Ok;
 
     return failed ? 1 : 0;
 }

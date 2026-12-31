@@ -249,6 +249,44 @@ def main() -> int:
     tap_by_label(["账号与设置"], prefer_bottom=True)
     shots.append(screencap(out_dir / "android-09-account-and-settings.png"))
 
+    # Capture centered minimalist Steam Login Card (04) & Offline Retry Banner + Version Update Card (19)
+    adb_shell("am broadcast -n com.xinna.steamux/.SteaMuxAdbTourReceiver --es op open_login_card", check=False, timeout=15.0)
+    time.sleep(0.9)
+    shots.append(screencap(out_dir / "android-09b-steam-login-card.png"))
+    if not tap_by_label(["关闭弹层"]):
+        adb_shell("input keyevent 4", check=False)
+    time.sleep(0.7)
+
+    adb_shell(
+        "am broadcast -n com.xinna.steamux/.SteaMuxAdbTourReceiver --es op open_login_card --es offline true",
+        check=False,
+        timeout=15.0,
+    )
+    time.sleep(0.9)
+    shots.append(screencap(out_dir / "android-09c-steam-login-offline-retry.png"))
+    if not tap_by_label(["关闭弹层"]):
+        adb_shell("input keyevent 4", check=False)
+    time.sleep(0.7)
+
+    adb_shell("am broadcast -n com.xinna.steamux/.SteaMuxAdbTourReceiver --es op open_self_update_card", check=False, timeout=15.0)
+    time.sleep(0.9)
+    shots.append(screencap(out_dir / "android-09d-self-update-card.png"))
+    if not tap_by_label(["关闭弹层"]):
+        adb_shell("input keyevent 4", check=False)
+    time.sleep(0.7)
+
+    # Capture Stardew Valley Uninstalled Detail (no 一键更新) + Direct Nexus Mods Search List!
+    tap_by_label(["游戏库"], prefer_bottom=True)
+    time.sleep(0.9)
+    if tap_by_label(["星露谷物语"]):
+        time.sleep(1.0)
+        shots.append(screencap(out_dir / "android-10-stardew-detail-uninstalled.png"))
+        if tap_by_label(["Mod 配置"]):
+            time.sleep(0.9)
+            if tap_by_label(["浏览 Nexus 模组"]):
+                time.sleep(3.5)
+                shots.append(screencap(out_dir / "android-11-stardew-nexus-mods.png"))
+
     manifest = {
         "apk": pathlib.Path(apk_path).name,
         "count": len(shots),

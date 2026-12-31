@@ -18,14 +18,19 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
+import android.text.InputType;
 import android.text.TextUtils;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewOutlineProvider;
 import android.view.Window;
+import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
+import android.webkit.DownloadListener;
+import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebStorage;
@@ -101,6 +106,7 @@ public final class MainActivity extends Activity {
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
 
     private SteaMuxCatalogAndStore store;
+    private SteaMuxNexusClient nexusClient;
     private Screen currentScreen = Screen.LIBRARY;
     private int selectedAppId = SteaMuxCatalogAndStore.APP_STS2;
     private int pendingPickAppId = SteaMuxCatalogAndStore.APP_STS2;
@@ -109,6 +115,10 @@ public final class MainActivity extends Activity {
     private String workshopQuery = "";
     private List<SteaMuxCatalogAndStore.WorkshopEntry> workshopResults = new ArrayList<>();
     private boolean workshopLoading = false;
+    private String nexusQuery = "";
+    private List<SteaMuxNexusClient.NexusModEntry> nexusResults = new ArrayList<>();
+    private boolean nexusLoading = false;
+    private String nexusError = null;
 
     // STS2 runtime download state
     private boolean downloadingEngine = false;
@@ -119,9 +129,19 @@ public final class MainActivity extends Activity {
 
     // SteaMux ARMux-grade self-updater state
     private SteaMuxSelfUpdater.ReleaseInfo selfUpdateInfo = null;
+    private String selfUpdateError = null;
     private boolean checkingSelfUpdate = false;
     private boolean downloadingSelfUpdate = false;
     private int selfUpdatePercent = 0;
+
+    // Android 15 (API 35) edge-to-edge system bar insets & left-edge swipe-back state
+    private int topSystemInsetPx = 0;
+    private int bottomSystemInsetPx = 0;
+    private int leftSystemInsetPx = 0;
+    private int rightSystemInsetPx = 0;
+    private float edgeSwipeStartX = -1f;
+    private float edgeSwipeStartY = 0f;
+    private boolean edgeSwipeTracking = false;
 
     private FrameLayout pageHost;
     private LinearLayout bottomNav;
@@ -146,6 +166,18 @@ public final class MainActivity extends Activity {
         }
     }
 
+    void openSteamLoginCardFromAdbTour(boolean offlinePreview) {
+        if (!isFinishing() && !isDestroyed()) {
+            showSteamLoginCardSheet(false, offlinePreview);
+        }
+    }
+
+    void openSelfUpdateCardFromAdbTour() {
+        if (!isFinishing() && !isDestroyed()) {
+            showSelfUpdateSheet(selfUpdateInfo);
+        }
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -159,6 +191,7 @@ public final class MainActivity extends Activity {
         }
         SteaMuxArtworkLoader.warmBundledArtwork(this);
         store = new SteaMuxCatalogAndStore(this);
+        nexusClient = new SteaMuxNexusClient(this);
         if (savedInstanceState != null) {
             String savedScreen = savedInstanceState.getString("state_screen");
             if (savedScreen != null) {
@@ -172,6 +205,7 @@ public final class MainActivity extends Activity {
             pendingPickAccountKey = savedAcct != null ? savedAcct : store.currentAccountKey();
             browseNexusTab = savedInstanceState.getBoolean("state_browse_nexus", false);
             workshopQuery = savedInstanceState.getString("state_workshop_query", "");
+            nexusQuery = savedInstanceState.getString("state_nexus_query", "");
         } else {
             pendingPickAccountKey = store.currentAccountKey();
         }
@@ -191,6 +225,7 @@ public final class MainActivity extends Activity {
         outState.putString("state_pending_pick_acct", pendingPickAccountKey);
         outState.putBoolean("state_browse_nexus", browseNexusTab);
         outState.putString("state_workshop_query", workshopQuery != null ? workshopQuery : "");
+        outState.putString("state_nexus_query", nexusQuery != null ? nexusQuery : "");
     }
 
     @Override
@@ -242,14 +277,53 @@ public final class MainActivity extends Activity {
         }
     }
 
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent ev) {
+        if (ev != null && currentScreen != Screen.LIBRARY && currentScreen != Screen.ACCOUNT_AND_SETTINGS) {
+            int action = ev.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                if (ev.getX() <= dp(28)) {
+                    edgeSwipeTracking = true;
+                    edgeSwipeStartX = ev.getX();
+                    edgeSwipeStartY = ev.getY();
+                } else {
+                    edgeSwipeTracking = false;
+                }
+            } else if (action == MotionEvent.ACTION_MOVE && edgeSwipeTracking) {
+                float dx = ev.getX() - edgeSwipeStartX;
+                float dy = Math.abs(ev.getY() - edgeSwipeStartY);
+                if (dy > dp(44) && dy > dx) {
+                    edgeSwipeTracking = false;
+                } else if (dx >= dp(64) && dy <= dx * 0.65f) {
+                    edgeSwipeTracking = false;
+                    MotionEvent cancel = MotionEvent.obtain(ev);
+                    cancel.setAction(MotionEvent.ACTION_CANCEL);
+                    super.dispatchTouchEvent(cancel);
+                    cancel.recycle();
+                    onBackPressed();
+                    return true;
+                }
+            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                edgeSwipeTracking = false;
+            }
+        }
+        return super.dispatchTouchEvent(ev);
+    }
+
     private void handleDeepLink(Intent intent) {
         if (intent == null || intent.getData() == null) return;
-        Uri uri = intent.getData();
+        final Uri uri = intent.getData();
         if ("nxm".equalsIgnoreCase(uri.getScheme())) {
+            String host = uri.getHost();
+            if ("cardsurvivalfantasyforest".equalsIgnoreCase(host)) {
+                selectedAppId = SteaMuxCatalogAndStore.APP_CARD_SURVIVAL;
+            } else {
+                selectedAppId = SteaMuxCatalogAndStore.APP_STARDEW;
+            }
             currentScreen = Screen.BROWSE_MODS;
             browseNexusTab = true;
             rebuild();
-            toast("已接收 Nexus Mods 链接，可直接在下方导入已下载的 ZIP 模组");
+            handleIncomingNxmUri(selectedAppId, uri);
         } else if ("steamux".equalsIgnoreCase(uri.getScheme()) && "import".equalsIgnoreCase(uri.getHost())) {
             String appParam = uri.getQueryParameter("app_id");
             if (appParam != null) {
@@ -258,6 +332,47 @@ public final class MainActivity extends Activity {
             currentScreen = Screen.IMPORT_AND_SETTINGS;
             rebuild();
         }
+    }
+
+    private void handleIncomingNxmUri(final int appId, final Uri nxmUri) {
+        int parsedModId = 0;
+        List<String> segs = nxmUri.getPathSegments();
+        if (segs != null && segs.size() >= 2 && "mods".equalsIgnoreCase(segs.get(0))) {
+            try { parsedModId = Integer.parseInt(segs.get(1)); } catch (NumberFormatException ignored) {}
+        }
+        final int modId = parsedModId;
+        if (!nexusClient.getAccountStatus().authorized) {
+            toast("已收到 Nexus 模组链接，请先绑定账号以自动接收安装");
+            showNexusAuthSheet();
+            return;
+        }
+        toast("正在自动接收并安装 Nexus 模组...");
+        bgPool.execute(() -> {
+            try {
+                File zip = nexusClient.downloadViaNexusApiIfPossible(appId, modId, nxmUri);
+                if (zip == null) {
+                    throw new java.io.IOException("无法获取 Nexus 下载地址，请检查网络或重新点击下载");
+                }
+                final String installedName = store.importModZipFile(appId, zip, "Nexus Mods", modId);
+                zip.delete();
+                final String depWarn = findModIssueWarning(appId, installedName);
+                uiHandler.post(() -> {
+                    rebuild();
+                    toast(depWarn != null ? ("已安装并启用 " + installedName + "（" + depWarn + "）") : ("已安装并启用：" + installedName));
+                });
+            } catch (Exception e) {
+                uiHandler.post(() -> toast("模组安装未完成：" + e.getMessage()));
+            }
+        });
+    }
+
+    private String findModIssueWarning(int appId, String displayName) {
+        for (SteaMuxCatalogAndStore.ModItem m : store.listInstalledMods(appId)) {
+            if (m.name.equals(displayName) && m.issueWarning != null) {
+                return m.issueWarning;
+            }
+        }
+        return null;
     }
 
     private boolean isActiveNetworkCellular() {
@@ -298,23 +413,28 @@ public final class MainActivity extends Activity {
     }
 
     private void triggerSilentSelfUpdateCheck(final boolean userInitiated) {
+        triggerSelfUpdateCheckInternal(userInitiated, null);
+    }
+
+    private void triggerSelfUpdateCheckInternal(final boolean userInitiated, final Runnable onCompleteUi) {
         if (checkingSelfUpdate) return;
         checkingSelfUpdate = true;
-        if (userInitiated) rebuild();
+        if (userInitiated) {
+            selfUpdateError = null;
+            rebuild();
+        }
 
         SteaMuxSelfUpdater.checkForUpdates(this, (info, error) -> {
             checkingSelfUpdate = false;
             if (info != null) {
                 selfUpdateInfo = info;
-                rebuild();
-                if (userInitiated) {
-                    showSelfUpdateSheet(info);
-                }
-            } else {
-                rebuild();
-                if (userInitiated) {
-                    toast("版本检查未完成：" + (error != null ? error : "请检查网络连接"));
-                }
+                selfUpdateError = null;
+            } else if (userInitiated) {
+                selfUpdateError = "连不上更新源，请检查网络后重试。";
+            }
+            rebuild();
+            if (onCompleteUi != null) {
+                onCompleteUi.run();
             }
         });
     }
@@ -337,9 +457,48 @@ public final class MainActivity extends Activity {
         root.addView(bottomNav, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
+        // Android 15 (API 35) forces edge-to-edge on targetSdk 35: apply status bar + nav bar + cutout insets cleanly!
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            int top, bottom, left, right;
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets sys = insets.getInsets(
+                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                top = sys.top;
+                bottom = sys.bottom;
+                left = sys.left;
+                right = sys.right;
+            } else {
+                top = insets.getSystemWindowInsetTop();
+                bottom = insets.getSystemWindowInsetBottom();
+                left = insets.getSystemWindowInsetLeft();
+                right = insets.getSystemWindowInsetRight();
+            }
+            if (top != topSystemInsetPx || bottom != bottomSystemInsetPx
+                    || left != leftSystemInsetPx || right != rightSystemInsetPx) {
+                topSystemInsetPx = top;
+                bottomSystemInsetPx = bottom;
+                leftSystemInsetPx = left;
+                rightSystemInsetPx = right;
+                applySystemInsetsToShell();
+                if (currentScreen == Screen.GAME_DETAIL) {
+                    rebuild();
+                }
+            }
+            return insets;
+        });
+
         setContentView(root);
         disableHapticsTree(root);
         rebuild();
+    }
+
+    private void applySystemInsetsToShell() {
+        if (pageHost == null || bottomNav == null) return;
+        boolean showTabs = currentScreen == Screen.LIBRARY || currentScreen == Screen.ACCOUNT_AND_SETTINGS;
+        int topPad = (currentScreen == Screen.GAME_DETAIL) ? 0 : topSystemInsetPx;
+        int bottomPad = showTabs ? 0 : bottomSystemInsetPx;
+        pageHost.setPadding(leftSystemInsetPx, topPad, rightSystemInsetPx, bottomPad);
+        bottomNav.setPadding(leftSystemInsetPx, 0, rightSystemInsetPx, bottomSystemInsetPx);
     }
 
     private void rebuild() {
@@ -350,6 +509,7 @@ public final class MainActivity extends Activity {
 
         boolean showTabs = currentScreen == Screen.LIBRARY || currentScreen == Screen.ACCOUNT_AND_SETTINGS;
         bottomNav.setVisibility(showTabs ? View.VISIBLE : View.GONE);
+        applySystemInsetsToShell();
         if (showTabs) {
             buildBottomTabs();
         }
@@ -754,6 +914,10 @@ public final class MainActivity extends Activity {
             workshopResults.clear();
             workshopQuery = "";
             workshopLoading = false;
+            nexusResults.clear();
+            nexusQuery = "";
+            nexusLoading = false;
+            nexusError = null;
         }
         selectedAppId = appId;
         currentScreen = Screen.GAME_DETAIL;
@@ -775,24 +939,26 @@ public final class MainActivity extends Activity {
         int screenHeightDp = Math.round(getResources().getDisplayMetrics().heightPixels
                 / Math.max(1f, getResources().getDisplayMetrics().density));
         int stageHeightDp = Math.max(308, Math.min(436, Math.round(screenHeightDp * 0.455f)));
+        int stageHeightPx = dp(stageHeightDp) + topSystemInsetPx;
 
         ImageView heroImg = new ImageView(this);
         heroImg.setScaleType(ImageView.ScaleType.CENTER_CROP);
         SteaMuxArtworkLoader.bind(this, game.appId, true, heroImg);
         heroStage.addView(heroImg, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(stageHeightDp)));
+                ViewGroup.LayoutParams.MATCH_PARENT, stageHeightPx));
 
         View gradientOverlay = new View(this);
         gradientOverlay.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
                 new int[]{0x22070C13, 0x66070C13, 0xD8070C13, C_CANVAS}));
         heroStage.addView(gradientOverlay, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(stageHeightDp)));
+                ViewGroup.LayoutParams.MATCH_PARENT, stageHeightPx));
 
-        // Floating "< 游戏库" pill at top-left (>= 44dp hit target)
+        // Floating "< 游戏库" pill at top-left (>= 44dp hit target, dynamically offset below status bar on API 35!)
         LinearLayout backPill = new LinearLayout(this);
         backPill.setHapticFeedbackEnabled(false);
         backPill.setOrientation(LinearLayout.HORIZONTAL);
         backPill.setGravity(Gravity.CENTER_VERTICAL);
+        backPill.setMinimumWidth(dp(88));
         backPill.setMinimumHeight(dp(44));
         backPill.setPadding(dp(14), dp(9), dp(16), dp(9));
         backPill.setBackground(box(0xBF0B121C, 99, 0x4D94A3B8, 1));
@@ -807,7 +973,7 @@ public final class MainActivity extends Activity {
         FrameLayout.LayoutParams backLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START);
         backLp.leftMargin = dp(16);
-        backLp.topMargin = dp(14);
+        backLp.topMargin = dp(12) + topSystemInsetPx;
         heroStage.addView(backPill, backLp);
 
         // Overlapping 2:3 mini poster + Title & Status anchored at bottom of hero stage
@@ -1289,25 +1455,29 @@ public final class MainActivity extends Activity {
         body.addView(masterCard);
         spacer(body, 14);
 
-        // Single unified Mod store card (no confusing dual-card split!)
+        // Single unified Mod store card (direct in-app Workshop or Nexus Mods list!)
         boolean usesNexus = (game.appId == SteaMuxCatalogAndStore.APP_STARDEW
                 || game.appId == SteaMuxCatalogAndStore.APP_CARD_SURVIVAL);
         LinearLayout portalCard = cardGroup();
         portalCard.addView(makeBorderlessSubRow(
                 usesNexus ? SteaMuxIcons.Kind.COMPASS : SteaMuxIcons.Kind.WORKSHOP_CUBES,
                 usesNexus ? "浏览 Nexus 模组" : "浏览创意工坊",
-                usesNexus ? "在线浏览并导入模组压缩包，自动配好加载器" : "搜索热门模组并一键导入启用",
+                usesNexus ? "在线搜索热门模组，点按即可自动下载启用" : "搜索热门模组并一键导入启用",
                 "",
                 () -> {
                     browseNexusTab = usesNexus;
                     currentScreen = Screen.BROWSE_MODS;
                     rebuild();
-                    if (!usesNexus) triggerWorkshopSearch();
+                    if (usesNexus) {
+                        if (nexusResults.isEmpty()) triggerNexusSearch();
+                    } else {
+                        if (workshopResults.isEmpty()) triggerWorkshopSearch();
+                    }
                 }));
         body.addView(portalCard);
         spacer(body, 18);
 
-        // Section: 我的 Mod X / Y 已启用   + 本地导入
+        // Section: 我的 Mod X / Y 已启用   + 本地导入 (>= 44dp hit target)
         LinearLayout myHdr = new LinearLayout(this);
         myHdr.setOrientation(LinearLayout.HORIZONTAL);
         myHdr.setGravity(Gravity.CENTER_VERTICAL);
@@ -1315,7 +1485,9 @@ public final class MainActivity extends Activity {
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         TextView importLink = label("+ 本地导入", 13f, C_CYAN_TEXT, true);
         importLink.setHapticFeedbackEnabled(false);
-        importLink.setPadding(dp(8), dp(4), dp(4), dp(4));
+        importLink.setGravity(Gravity.CENTER_VERTICAL);
+        importLink.setMinimumHeight(dp(44));
+        importLink.setPadding(dp(12), dp(6), dp(4), dp(6));
         importLink.setOnClickListener(v -> openSystemArchivePicker(REQ_PICK_MOD_ZIP));
         myHdr.addView(importLink);
         body.addView(myHdr);
@@ -1327,8 +1499,11 @@ public final class MainActivity extends Activity {
             emp.setOrientation(LinearLayout.VERTICAL);
             emp.setGravity(Gravity.CENTER);
             emp.setPadding(dp(18), dp(22), dp(18), dp(22));
-            emp.addView(label("尚未安装第三方 Mod", 15f, C_INK, true));
-            TextView sub = label("点上方「创意工坊 / Nexus Mods」浏览，或点「+ 本地导入」选择 Mod ZIP（自动识别 manifest.json / BepInEx / modinfo.lua）。", 12.5f, C_SUB, false);
+            emp.addView(label("尚未安装模组", 15f, C_INK, true));
+            String guide = usesNexus
+                    ? "点按上方「浏览 Nexus 模组」在线一键安装，或点「+ 本地导入」选择 ZIP。"
+                    : "点按上方「浏览创意工坊」浏览热门模组，或点「+ 本地导入」选择 ZIP。";
+            TextView sub = label(guide, 12.5f, C_SUB, false);
             sub.setGravity(Gravity.CENTER);
             sub.setPadding(0, dp(6), 0, 0);
             emp.addView(sub);
@@ -1351,13 +1526,18 @@ public final class MainActivity extends Activity {
                 tc.setOrientation(LinearLayout.VERTICAL);
                 tc.setPadding(dp(12), 0, dp(8), 0);
                 tc.addView(label(m.name, 15f, C_INK, true));
-                tc.addView(label(m.source + "  ·  v" + m.version, 12f, C_SUB, false));
+                String subLine = (m.issueWarning != null)
+                        ? m.issueWarning
+                        : (m.source + "  ·  v" + m.version);
+                tc.addView(label(subLine, 12f, m.issueWarning != null ? C_AMBER : C_SUB, m.issueWarning != null));
                 row.addView(tc, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
                 FrameLayout delBtn = new FrameLayout(this);
                 delBtn.setHapticFeedbackEnabled(false);
-                delBtn.setPadding(dp(8), dp(8), dp(10), dp(8));
-                delBtn.addView(SteaMuxIcons.create(this, SteaMuxIcons.Kind.TRASH, C_MUTED, 17));
+                delBtn.setMinimumWidth(dp(44));
+                delBtn.setMinimumHeight(dp(44));
+                FrameLayout.LayoutParams delIconLp = new FrameLayout.LayoutParams(dp(17), dp(17), Gravity.CENTER);
+                delBtn.addView(new SteaMuxIcons(this, SteaMuxIcons.Kind.TRASH, C_MUTED, 1.75f), delIconLp);
                 delBtn.setOnClickListener(v -> {
                     store.deleteMod(game.appId, m.id);
                     rebuild();
@@ -1395,29 +1575,8 @@ public final class MainActivity extends Activity {
         body.addView(label("更改在下次开始游戏时生效。", 11.5f, C_MUTED, false));
     }
 
-    private View makeModPortalCard(String title, SteaMuxIcons.Kind icon, int bg, int border, int accent, Runnable onTap) {
-        LinearLayout c = new LinearLayout(this);
-        c.setHapticFeedbackEnabled(false);
-        c.setOrientation(LinearLayout.VERTICAL);
-        c.setPadding(dp(15), dp(14), dp(15), dp(15));
-        c.setBackground(box(bg, 16, border, 1));
-
-        LinearLayout top = new LinearLayout(this);
-        top.setOrientation(LinearLayout.HORIZONTAL);
-        top.setGravity(Gravity.CENTER_VERTICAL);
-        top.addView(SteaMuxIcons.create(this, icon, accent, 22));
-        top.addView(new View(this), new LinearLayout.LayoutParams(0, dp(1), 1f));
-        top.addView(SteaMuxIcons.create(this, SteaMuxIcons.Kind.EXTERNAL_LINK, accent, 15));
-        c.addView(top);
-
-        spacer(c, 16);
-        c.addView(label(title, 15f, C_INK, true));
-        c.setOnClickListener(v -> onTap.run());
-        return c;
-    }
-
     // =========================================================================
-    // 06 Left: 逛 Mod (创意工坊实时搜索 + Nexus Mods 内置浏览导入)
+    // 06 Left: 逛 Mod (创意工坊实时搜索 + Nexus Mods GraphQL v2 直连搜索与一键安装)
     // =========================================================================
     private void buildBrowseModsScreen(LinearLayout body) {
         SteaMuxCatalogAndStore.GameSpec game = store.findGame(selectedAppId);
@@ -1456,19 +1615,18 @@ public final class MainActivity extends Activity {
 
             LinearLayout hdr = new LinearLayout(this);
             hdr.setOrientation(LinearLayout.HORIZONTAL);
-            hdr.addView(sectionTitle("热门 Mod"), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            hdr.addView(sectionTitle("热门模组"), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             hdr.addView(label("按热度", 12f, C_SUB, false));
             body.addView(hdr);
             spacer(body, 8);
 
             if (workshopLoading) {
-                body.addView(label("正在从 Steam 创意工坊拉取实时列表...", 13.5f, C_CYAN_TEXT, false));
+                body.addView(label("正在加载创意工坊模组列表...", 13.5f, C_CYAN_TEXT, false));
             } else if (workshopResults.isEmpty()) {
                 LinearLayout card = cardColumn(16, 18);
-                card.addView(label("点上方「搜索」拉取《" + game.titleZh + "》实时创意工坊热门模组，或直接在内置浏览器打开工坊。", 13f, C_SUB, false));
+                card.addView(label("连不上 Steam 创意工坊，请检查网络后重试。", 13.5f, C_AMBER, true));
                 spacer(card, 12);
-                card.addView(makeFullCtaButton("打开 Steam 创意工坊页面", C_ELEVATED, C_CYAN_TEXT, SteaMuxIcons.Kind.EXTERNAL_LINK,
-                        () -> showInAppWebSheet("Steam 创意工坊", "https://steamcommunity.com/app/" + game.appId + "/workshop/")));
+                card.addView(makeFullCtaButton("重试", C_EMERALD, C_EMERALD_INK, null, this::triggerWorkshopSearch));
                 body.addView(card);
             } else {
                 LinearLayout listCard = cardGroup();
@@ -1493,36 +1651,151 @@ public final class MainActivity extends Activity {
                     listCard.addView(row);
                 }
                 body.addView(listCard);
-                spacer(body, 10);
-                body.addView(label("点开条目查看版本和依赖。下载后，回到「Mod 配置」选择是否启用。", 11.5f, C_MUTED, false));
             }
         } else {
-            LinearLayout nxCard = cardColumn(16, 18);
-            nxCard.addView(label("Nexus Mods 专区与模组导入", 16f, C_INK, true));
-            TextView desc = label("内置浏览器会保持你的 Nexus Mods 登录态。下载《" + game.titleZh + "》模组 ZIP 后，点下方按钮直接导入独立模组目录。", 13f, C_SUB, false);
-            desc.setPadding(0, dp(6), 0, dp(14));
-            nxCard.addView(desc);
+            // Direct In-App Nexus Mods Search + Auth Pill + One-Tap Install List (1:1 with 11-browse-mods-nexus.png)
+            LinearLayout searchBox = new LinearLayout(this);
+            searchBox.setOrientation(LinearLayout.HORIZONTAL);
+            searchBox.setGravity(Gravity.CENTER_VERTICAL);
+            searchBox.setPadding(dp(14), dp(4), dp(8), dp(4));
+            searchBox.setBackground(box(C_CARD, 14, C_BORDER, 1));
+            searchBox.addView(SteaMuxIcons.create(this, SteaMuxIcons.Kind.SEARCH, C_MUTED, 17));
 
-            String nxUrl;
-            if (game.appId == SteaMuxCatalogAndStore.APP_STARDEW) {
-                nxUrl = "https://www.nexusmods.com/stardewvalley/mods";
-            } else if (game.appId == SteaMuxCatalogAndStore.APP_CARD_SURVIVAL) {
-                nxUrl = "https://www.nexusmods.com/cardsurvivalfantasyforest/mods";
-            } else if (game.appId == SteaMuxCatalogAndStore.APP_BROTATO) {
-                nxUrl = "https://www.nexusmods.com/brotato/mods";
-            } else if (game.appId == SteaMuxCatalogAndStore.APP_DST) {
-                nxUrl = "https://www.nexusmods.com/dontstarvetogether/mods";
+            EditText nxInput = new EditText(this);
+            nxInput.setHapticFeedbackEnabled(false);
+            nxInput.setText(nexusQuery);
+            nxInput.setHint("搜索《" + game.titleZh + "》SMAPI 模组");
+            nxInput.setHintTextColor(C_MUTED);
+            nxInput.setTextColor(C_INK);
+            nxInput.setTextSize(14f);
+            nxInput.setSingleLine(true);
+            nxInput.setBackgroundColor(Color.TRANSPARENT);
+            nxInput.setPadding(dp(10), dp(8), dp(10), dp(8));
+            searchBox.addView(nxInput, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            searchBox.addView(makeCyanOutlinePill("搜索", () -> {
+                nexusQuery = nxInput.getText().toString();
+                triggerNexusSearch();
+            }));
+            body.addView(searchBox);
+            spacer(body, 14);
+
+            SteaMuxNexusClient.AccountStatus acctStatus = nexusClient.getAccountStatus();
+            LinearLayout hdr = new LinearLayout(this);
+            hdr.setOrientation(LinearLayout.HORIZONTAL);
+            hdr.setGravity(Gravity.CENTER_VERTICAL);
+            hdr.addView(sectionTitle(nexusQuery.trim().isEmpty() ? "热门模组" : "搜索结果"),
+                    new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            TextView authPill = label(
+                    acctStatus.authorized ? ("● 已授权 · " + acctStatus.userName) : "绑定账号",
+                    12f,
+                    acctStatus.authorized ? C_EMERALD : C_CYAN_TEXT,
+                    true);
+            authPill.setHapticFeedbackEnabled(false);
+            authPill.setPadding(dp(12), dp(5), dp(12), dp(5));
+            authPill.setBackground(box(
+                    acctStatus.authorized ? 0xFF0A241E : C_CYAN_PILL_BG,
+                    99,
+                    acctStatus.authorized ? 0xFF1A5E4B : 0xFF285F8E,
+                    1));
+            authPill.setOnClickListener(v -> showNexusAuthSheet());
+            hdr.addView(authPill);
+            body.addView(hdr);
+            spacer(body, 10);
+
+            if (nexusLoading) {
+                body.addView(label("正在加载 Nexus 模组列表...", 13.5f, C_CYAN_TEXT, false));
+            } else if (nexusError != null) {
+                LinearLayout errCard = cardColumn(16, 18);
+                errCard.addView(label(nexusError, 14f, C_AMBER, true));
+                spacer(errCard, 14);
+                errCard.addView(makeFullCtaButton("重试", C_EMERALD, C_EMERALD_INK, null, this::triggerNexusSearch));
+                spacer(errCard, 10);
+                errCard.addView(makeSheetBtn("从本机导入已下载的 Mod ZIP", C_ELEVATED, C_INK,
+                        () -> openSystemArchivePicker(REQ_PICK_MOD_ZIP)));
+                body.addView(errCard);
+            } else if (nexusResults.isEmpty()) {
+                LinearLayout empCard = cardColumn(16, 18);
+                empCard.addView(label("未找到匹配的模组，请更换关键词重试。", 13.5f, C_SUB, false));
+                body.addView(empCard);
             } else {
-                nxUrl = "https://www.nexusmods.com/games/slaythespire2/mods";
-            }
+                Set<Integer> installedIds = store.getInstalledNexusModIds(game.appId);
+                int[] tints = new int[]{C_AMBER, C_EMERALD, C_CYAN, 0xFFA78BFA};
+                int[] bgs = new int[]{0xFF241B11, 0xFF0D261F, 0xFF0E2235, 0xFF1B1630};
+                LinearLayout listCard = cardGroup();
+                for (int i = 0; i < nexusResults.size(); i++) {
+                    if (i > 0) listCard.addView(hairline());
+                    final SteaMuxNexusClient.NexusModEntry item = nexusResults.get(i);
+                    LinearLayout row = new LinearLayout(this);
+                    row.setHapticFeedbackEnabled(false);
+                    row.setOrientation(LinearLayout.HORIZONTAL);
+                    row.setGravity(Gravity.CENTER_VERTICAL);
+                    row.setPadding(dp(14), dp(13), dp(14), dp(13));
+                    row.addView(iconWell(SteaMuxIcons.Kind.COMPASS, bgs[i % 4], tints[i % 4], 0));
 
-            nxCard.addView(makeFullCtaButton("打开 Nexus Mods 专区", C_EMERALD, C_EMERALD_INK, SteaMuxIcons.Kind.EXTERNAL_LINK,
-                    () -> showInAppWebSheet("Nexus Mods", nxUrl)));
-            spacer(nxCard, 10);
-            nxCard.addView(makeFullCtaButton("导入已下载的 Mod ZIP 压缩包", C_ELEVATED, C_INK, SteaMuxIcons.Kind.ZIP_ARCHIVE,
-                    () -> openSystemArchivePicker(REQ_PICK_MOD_ZIP)));
-            body.addView(nxCard);
+                    LinearLayout tc = new LinearLayout(this);
+                    tc.setOrientation(LinearLayout.VERTICAL);
+                    tc.setPadding(dp(12), 0, dp(8), 0);
+                    tc.addView(label(item.name, 14.5f, C_INK, true));
+                    String sumText = item.summary.isEmpty()
+                            ? ("v" + item.version)
+                            : ("v" + item.version + " · " + item.summary);
+                    TextView subTv = label(sumText, 12f, C_SUB, false);
+                    subTv.setMaxLines(2);
+                    subTv.setEllipsize(TextUtils.TruncateAt.END);
+                    tc.addView(subTv);
+                    row.addView(tc, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                    if (installedIds.contains(item.modId)) {
+                        TextView en = label("已启用", 13f, C_EMERALD, true);
+                        en.setPadding(dp(6), dp(4), dp(4), dp(4));
+                        row.addView(en);
+                    } else {
+                        TextView installBtn = label("安装", 13f, C_EMERALD_INK, true);
+                        installBtn.setHapticFeedbackEnabled(false);
+                        installBtn.setGravity(Gravity.CENTER);
+                        installBtn.setMinimumWidth(dp(58));
+                        installBtn.setMinimumHeight(dp(34));
+                        installBtn.setPadding(dp(14), dp(6), dp(14), dp(6));
+                        installBtn.setBackground(box(C_EMERALD, 99, 0, 0));
+                        installBtn.setOnClickListener(v -> installNexusModFlow(game, item));
+                        row.addView(installBtn);
+                    }
+                    listCard.addView(row);
+                }
+                body.addView(listCard);
+            }
         }
+    }
+
+    private void triggerNexusSearch() {
+        if (nexusLoading) return;
+        nexusLoading = true;
+        nexusError = null;
+        rebuild();
+        final int appId = selectedAppId;
+        final String q = nexusQuery;
+        bgPool.execute(() -> {
+            try {
+                final List<SteaMuxNexusClient.NexusModEntry> list = nexusClient.searchMods(appId, q);
+                uiHandler.post(() -> {
+                    nexusLoading = false;
+                    nexusError = null;
+                    nexusResults = list;
+                    if (currentScreen == Screen.BROWSE_MODS && browseNexusTab) rebuild();
+                });
+            } catch (Exception e) {
+                final String msg = (e.getMessage() != null && !e.getMessage().isEmpty())
+                        ? e.getMessage()
+                        : "连不上 Nexus Mods，请检查网络";
+                uiHandler.post(() -> {
+                    nexusLoading = false;
+                    nexusError = msg;
+                    if (currentScreen == Screen.BROWSE_MODS && browseNexusTab) rebuild();
+                });
+            }
+        });
     }
 
     private void triggerWorkshopSearch() {
@@ -1568,19 +1841,19 @@ public final class MainActivity extends Activity {
         View dot = new View(this);
         dot.setBackground(box(signedIn ? C_EMERALD : C_MUTED, 99, 0, 0));
         stateRow.addView(dot, new LinearLayout.LayoutParams(dp(6), dp(6)));
-        TextView stText = label(signedIn ? "已登录" : "未登录 · 本地导入仍可直接玩", 12f, signedIn ? C_EMERALD : C_SUB, true);
+        TextView stText = label(signedIn ? "已登录" : "未登录", 12f, signedIn ? C_EMERALD : C_SUB, true);
         stText.setPadding(dp(6), 0, 0, 0);
         stateRow.addView(stText);
         ac.addView(stateRow);
         acctCard.addView(ac, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        TextView actionLabel = label(signedIn ? "切换账号" : "登录", 13f, C_SUB, false);
+        TextView actionLabel = label(signedIn ? "切换账号" : "去登录", 13f, C_SUB, false);
         actionLabel.setPadding(0, 0, dp(5), 0);
         acctCard.addView(actionLabel);
         acctCard.addView(SteaMuxIcons.create(this, SteaMuxIcons.Kind.CHEVRON_RIGHT, C_MUTED, 15));
         acctCard.setOnClickListener(v -> {
             if (signedIn) showAccountManageSheet();
-            else showSteamLoginPromptSheet(store.findGame(selectedAppId));
+            else showSteamLoginCardSheet(false, false);
         });
         body.addView(acctCard);
         spacer(body, 14);
@@ -1632,19 +1905,11 @@ public final class MainActivity extends Activity {
         }
 
         aboutCard.addView(makeBorderlessDetailRow(SteaMuxIcons.Kind.UPDATE_SYNC, "版本更新",
-                updateRight, highlightPill, true, () -> {
-                    if (selfUpdateInfo != null) {
-                        showSelfUpdateSheet(selfUpdateInfo);
-                    } else {
-                        triggerSilentSelfUpdateCheck(true);
-                    }
-                }));
+                updateRight, highlightPill, true, () -> showSelfUpdateSheet(selfUpdateInfo)));
         aboutCard.addView(hairline());
 
         aboutCard.addView(makeBorderlessDetailRow(SteaMuxIcons.Kind.SHIELD, "隐私说明", "", false, true,
-                () -> showInfoSheet("隐私说明",
-                        "Steam 登录会话仅使用系统硬件密钥加密保存在本机，不向任何第三方服务器上传账号密码或凭据。\n\n"
-                                + "各款游戏存档按账号独立保存在手机本地，仅在你手动操作导入或导出时才会传输。")));
+                () -> showPrivacyCardSheet()));
         body.addView(aboutCard);
     }
 
@@ -1691,6 +1956,19 @@ public final class MainActivity extends Activity {
         return d;
     }
 
+    private void showPrivacyCardSheet() {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        Dialog d = createBottomSheet(c);
+        c.addView(buildSheetHeaderWithClose("隐私说明", d));
+        spacer(c, 12);
+        c.addView(label("密码只加密发给 Steam，登录凭证保存在本机系统硬件密钥库。", 14f, C_INK, false));
+        spacer(c, 10);
+        c.addView(label("存档默认留在本机，仅在你手动操作导入或导出时才会传输。", 14f, C_SUB, false));
+        disableHapticsTree(c);
+        d.show();
+    }
+
     private void showStorageInfoSheetAsync() {
         bgPool.execute(() -> {
             final String used = store.getUsedStorageLabel();
@@ -1727,47 +2005,87 @@ public final class MainActivity extends Activity {
         return row;
     }
 
-    /** 19: Minimalist Centered Version Update Card (1:1 with 19-self-update-sheet.png) */
-    private void showSelfUpdateSheet(SteaMuxSelfUpdater.ReleaseInfo info) {
+    /** 19: Minimalist Centered Version Update Card (1:1 with 19-self-update-sheet.png, clean Chinese retry state) */
+    private void showSelfUpdateSheet(SteaMuxSelfUpdater.ReleaseInfo initialInfo) {
         LinearLayout c = new LinearLayout(this);
         c.setOrientation(LinearLayout.VERTICAL);
         Dialog d = createBottomSheet(c);
 
         c.addView(buildSheetHeaderWithClose("版本更新", d));
         spacer(c, 10);
-        String verLine = info.hasUpdate
-                ? ("发现新版本  v" + info.latestVersion + "（当前 v" + info.installedVersion + "）")
-                : ("当前版本  v" + info.installedVersion);
-        c.addView(label(verLine, 14f, info.hasUpdate ? C_CYAN_TEXT : C_SUB, info.hasUpdate));
+
+        String installedVer = SteaMuxSelfUpdater.getInstalledVersionName(this);
+        SteaMuxSelfUpdater.ReleaseInfo info = initialInfo != null ? initialInfo : selfUpdateInfo;
+        boolean hasUpdate = info != null && info.hasUpdate;
+
+        final TextView verTv = label(
+                hasUpdate ? ("发现新版本  v" + info.latestVersion + "（当前 v" + installedVer + "）")
+                        : ("当前版本  v" + installedVer),
+                14f,
+                hasUpdate ? C_CYAN_TEXT : C_SUB,
+                hasUpdate);
+        c.addView(verTv);
+
+        final TextView errTv = label(
+                selfUpdateError != null ? selfUpdateError : "",
+                13f,
+                C_AMBER,
+                false);
+        errTv.setPadding(0, dp(8), 0, 0);
+        errTv.setVisibility(selfUpdateError != null ? View.VISIBLE : View.GONE);
+        c.addView(errTv);
+
         spacer(c, 18);
 
-        if (info.hasUpdate) {
-            final TextView actionBtn = new TextView(this);
-            actionBtn.setHapticFeedbackEnabled(false);
-            boolean readyCached = SteaMuxSelfUpdater.hasVerifiedReadyApk();
-            actionBtn.setText(downloadingSelfUpdate
-                    ? ("正在下载 " + selfUpdatePercent + "%...")
-                    : (readyCached ? "立即安装" : "立即更新"));
-            actionBtn.setTextSize(16f);
-            actionBtn.setTypeface(Typeface.DEFAULT_BOLD);
-            actionBtn.setTextColor(C_EMERALD_INK);
-            actionBtn.setGravity(Gravity.CENTER);
-            actionBtn.setMinimumHeight(dp(50));
-            actionBtn.setBackground(box(C_EMERALD, 14, 0, 0));
+        final TextView actionBtn = new TextView(this);
+        actionBtn.setHapticFeedbackEnabled(false);
+        actionBtn.setTextSize(16f);
+        actionBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        actionBtn.setTextColor(C_EMERALD_INK);
+        actionBtn.setGravity(Gravity.CENTER);
+        actionBtn.setMinimumHeight(dp(50));
+        actionBtn.setBackground(box(C_EMERALD, 14, 0, 0));
 
-            actionBtn.setOnClickListener(v -> {
-                if (downloadingSelfUpdate) return;
+        Runnable refreshCardUi = () -> {
+            SteaMuxSelfUpdater.ReleaseInfo cur = selfUpdateInfo;
+            boolean upd = cur != null && cur.hasUpdate;
+            verTv.setText(upd
+                    ? ("发现新版本  v" + cur.latestVersion + "（当前 v" + installedVer + "）")
+                    : ("当前版本  v" + installedVer));
+            verTv.setTextColor(upd ? C_CYAN_TEXT : C_SUB);
+            if (selfUpdateError != null) {
+                errTv.setText(selfUpdateError);
+                errTv.setVisibility(View.VISIBLE);
+            } else {
+                errTv.setVisibility(View.GONE);
+            }
+            if (downloadingSelfUpdate) {
+                actionBtn.setText("正在下载 " + selfUpdatePercent + "%...");
+            } else if (checkingSelfUpdate) {
+                actionBtn.setText("正在检查...");
+            } else if (upd) {
+                actionBtn.setText(SteaMuxSelfUpdater.hasVerifiedReadyApk() ? "立即安装" : "立即更新");
+            } else {
+                actionBtn.setText(selfUpdateError != null ? "重试" : "检查更新");
+            }
+        };
+        refreshCardUi.run();
+
+        actionBtn.setOnClickListener(v -> {
+            if (downloadingSelfUpdate || checkingSelfUpdate) return;
+            final SteaMuxSelfUpdater.ReleaseInfo cur = selfUpdateInfo;
+            if (cur != null && cur.hasUpdate) {
                 Runnable startSelfDl = () -> {
                     downloadingSelfUpdate = true;
                     selfUpdatePercent = 1;
-                    actionBtn.setText("正在下载 1%...");
+                    refreshCardUi.run();
                     rebuild();
 
-                    SteaMuxSelfUpdater.downloadAndInstall(this, info, new SteaMuxSelfUpdater.DownloadCallback() {
+                    SteaMuxSelfUpdater.downloadAndInstall(this, cur, new SteaMuxSelfUpdater.DownloadCallback() {
                         @Override
                         public void onProgress(int percent, long downloadedBytes, long totalBytes) {
                             selfUpdatePercent = percent;
-                            actionBtn.setText("正在下载 " + percent + "%");
+                            if (d.isShowing()) refreshCardUi.run();
                             if (currentScreen == Screen.LIBRARY || currentScreen == Screen.ACCOUNT_AND_SETTINGS) {
                                 rebuild();
                             }
@@ -1785,16 +2103,22 @@ public final class MainActivity extends Activity {
                 if (SteaMuxSelfUpdater.hasVerifiedReadyApk()) {
                     startSelfDl.run();
                 } else {
-                    checkCellularGateThenRun(" SteaMux v" + info.latestVersion + " 更新包", startSelfDl);
+                    checkCellularGateThenRun(" SteaMux v" + cur.latestVersion + " 更新包", startSelfDl);
                 }
-            });
-            c.addView(actionBtn);
-        } else {
-            c.addView(makeFullCtaButton("检查更新", C_EMERALD, C_EMERALD_INK, null, () -> {
-                d.dismiss();
-                triggerSilentSelfUpdateCheck(true);
-            }));
-        }
+            } else {
+                actionBtn.setText("正在检查...");
+                errTv.setVisibility(View.GONE);
+                triggerSelfUpdateCheckInternal(true, () -> {
+                    if (d.isShowing()) {
+                        refreshCardUi.run();
+                        if (selfUpdateError == null && (selfUpdateInfo == null || !selfUpdateInfo.hasUpdate)) {
+                            verTv.setText("当前已是最新版本  v" + installedVer);
+                        }
+                    }
+                });
+            }
+        });
+        c.addView(actionBtn);
 
         spacer(c, 14);
         LinearLayout relLink = new LinearLayout(this);
@@ -2312,7 +2636,7 @@ public final class MainActivity extends Activity {
         d.show();
     }
 
-    /** 17: 登录 Steam Prompt Bottom Sheet */
+    /** 17: 登录 Steam Prompt Card (for uninstalled game detail CTA) */
     private void showSteamLoginPromptSheet(SteaMuxCatalogAndStore.GameSpec game) {
         LinearLayout c = new LinearLayout(this);
         c.setOrientation(LinearLayout.VERTICAL);
@@ -2320,12 +2644,12 @@ public final class MainActivity extends Activity {
 
         c.addView(buildSheetHeaderWithClose("登录 Steam", d));
         spacer(c, 8);
-        c.addView(label("验证正版入库与浏览创意工坊需要先登录 Steam（各账号本机存档自动独立隔离）。你也可以直接从本地导入已有的正版游戏文件。", 13f, C_SUB, false));
+        c.addView(label("验证正版入库需要先登录 Steam（各账号本机存档自动隔离），也可直接从手机导入已有的正版游戏文件。", 13.5f, C_SUB, false));
         spacer(c, 16);
 
-        c.addView(makeFullCtaButton("去登录 Steam", C_EMERALD, C_EMERALD_INK, null, () -> {
+        c.addView(makeFullCtaButton("登录 Steam", C_EMERALD, C_EMERALD_INK, null, () -> {
             d.dismiss();
-            showRealSteamLoginWebSheet(false);
+            showSteamLoginCardSheet(false, false);
         }));
         spacer(c, 10);
         c.addView(makeSheetBtn("从本地导入正版游戏文件", C_ELEVATED, C_CYAN_TEXT, () -> {
@@ -2336,15 +2660,40 @@ public final class MainActivity extends Activity {
         d.show();
     }
 
-    private void showRealSteamLoginWebSheet(final boolean clearExistingSession) {
+    private EditText makeModalInputField(String hint, int inputType, String autofillHint) {
+        EditText et = new EditText(this);
+        et.setHapticFeedbackEnabled(false);
+        et.setHint(hint);
+        et.setHintTextColor(C_MUTED);
+        et.setTextColor(C_INK);
+        et.setTextSize(15f);
+        et.setSingleLine(true);
+        et.setInputType(inputType);
+        et.setPadding(dp(14), dp(13), dp(14), dp(13));
+        et.setBackground(box(0xFF0A111B, 13, 0xFF1F3046, 1));
+        et.setOnFocusChangeListener((v, hasFocus) ->
+                v.setBackground(box(0xFF0A111B, 13, hasFocus ? C_CYAN : 0xFF1F3046, 1)));
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && autofillHint != null) {
+            et.setAutofillHints(autofillHint);
+        }
+        return et;
+    }
+
+    /**
+     * 04: Minimalist Centered Steam Login Card (1:1 with 04-steam-login-sheet.png):
+     * - Account + Password + Login button ONLY (zero QR challenge; Steam Guard field appears only on demand).
+     * - Pre-auth official route check: shows clean "连不上 Steam，请检查网络" + [重试] without ever popping
+     *   raw English WebView error pages or re-submitting passwords across nodes!
+     */
+    private void showSteamLoginCardSheet(final boolean clearExistingSession, final boolean forceOfflinePreview) {
         final String previousSteamId = store.getSteamId64();
-        CookieManager cm = CookieManager.getInstance();
         if (clearExistingSession) {
             store.signOutSteam();
             workshopResults.clear();
-            cm.removeAllCookies(null);
-            cm.flush();
-            try { WebStorage.getInstance().deleteAllData(); } catch (Throwable ignored) {}
+            try {
+                CookieManager.getInstance().removeAllCookies(null);
+                CookieManager.getInstance().flush();
+            } catch (Throwable ignored) {}
             rebuild();
         }
 
@@ -2352,47 +2701,164 @@ public final class MainActivity extends Activity {
         c.setOrientation(LinearLayout.VERTICAL);
         Dialog d = createBottomSheet(c);
 
-        c.addView(buildSheetHeaderWithClose("Steam 官方安全登录", d));
-        spacer(c, 10);
+        c.addView(buildSheetHeaderWithClose("登录 Steam", d));
+        spacer(c, 14);
 
-        WebView wv = new WebView(this);
-        wv.setHapticFeedbackEnabled(false);
-        if (clearExistingSession) {
-            wv.clearCache(true);
-            wv.clearHistory();
-        }
-        WebSettings ws = wv.getSettings();
-        ws.setJavaScriptEnabled(true);
-        ws.setDomStorageEnabled(true);
-        cm.setAcceptCookie(true);
-        cm.setAcceptThirdPartyCookies(wv, true);
+        final EditText acctInput = makeModalInputField(
+                "Steam 账号",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS,
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.O ? View.AUTOFILL_HINT_USERNAME : null);
+        c.addView(acctInput);
+        spacer(c, 11);
 
-        wv.setWebViewClient(new WebViewClient() {
-            @Override
-            public void onPageFinished(WebView view, String url) {
-                String cookies = cm.getCookie("https://steamcommunity.com");
-                if (cookies != null && cookies.contains("steamLoginSecure=")) {
-                    store.saveSteamSessionFromCookies(cookies, view.getTitle());
-                    String newSid = store.getSteamId64();
-                    if (store.isSteamSignedIn() && newSid != null) {
-                        if (previousSteamId != null && !previousSteamId.equals(newSid)) {
+        final EditText passInput = makeModalInputField(
+                "密码",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD,
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.O ? View.AUTOFILL_HINT_PASSWORD : null);
+        c.addView(passInput);
+
+        final LinearLayout guardWrap = new LinearLayout(this);
+        guardWrap.setOrientation(LinearLayout.VERTICAL);
+        guardWrap.setVisibility(View.GONE);
+        spacer(guardWrap, 11);
+        final EditText guardInput = makeModalInputField(
+                "Steam 令牌验证码",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS,
+                null);
+        guardWrap.addView(guardInput);
+        c.addView(guardWrap);
+
+        // Inline route/error banner with [重试] entry (hidden when healthy)
+        final LinearLayout noticeBar = new LinearLayout(this);
+        noticeBar.setOrientation(LinearLayout.HORIZONTAL);
+        noticeBar.setGravity(Gravity.CENTER_VERTICAL);
+        noticeBar.setPadding(dp(12), dp(9), dp(10), dp(9));
+        noticeBar.setBackground(box(0xFF241B11, 12, 0xFF543915, 1));
+        final TextView noticeTv = label("连不上 Steam，请检查网络", 12.5f, C_AMBER, true);
+        noticeBar.addView(noticeTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams noticeLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        noticeLp.topMargin = dp(12);
+        noticeBar.setVisibility(forceOfflinePreview ? View.VISIBLE : View.GONE);
+
+        final boolean[] busy = new boolean[]{false};
+        final SteaMuxAndroidSteamAuth.AuthOutcome[] pendingGuardState = new SteaMuxAndroidSteamAuth.AuthOutcome[]{null};
+
+        final TextView submitBtn = new TextView(this);
+        submitBtn.setHapticFeedbackEnabled(false);
+        submitBtn.setText("登录");
+        submitBtn.setTextSize(16f);
+        submitBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        submitBtn.setTextColor(C_EMERALD_INK);
+        submitBtn.setGravity(Gravity.CENTER);
+        submitBtn.setMinimumHeight(dp(50));
+        submitBtn.setBackground(box(C_EMERALD, 14, 0, 0));
+
+        Runnable runRoutePrecheck = () -> {
+            if (forceOfflinePreview) {
+                noticeTv.setText("连不上 Steam，请检查网络");
+                noticeBar.setVisibility(View.VISIBLE);
+                return;
+            }
+            bgPool.execute(() -> {
+                final SteaMuxAndroidSteamAuth.RouteProbe probe = SteaMuxAndroidSteamAuth.probeOfficialRoutes(this);
+                uiHandler.post(() -> {
+                    if (!d.isShowing() || busy[0]) return;
+                    if (!probe.reachable) {
+                        noticeTv.setText(probe.userHint);
+                        noticeBar.setVisibility(View.VISIBLE);
+                    } else if (pendingGuardState[0] == null) {
+                        noticeBar.setVisibility(View.GONE);
+                    }
+                });
+            });
+        };
+
+        View retryPill = makeCyanOutlinePill("重试", runRoutePrecheck);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rlp.leftMargin = dp(8);
+        noticeBar.addView(retryPill, rlp);
+        c.addView(noticeBar, noticeLp);
+
+        spacer(c, 15);
+
+        submitBtn.setOnClickListener(v -> {
+            if (busy[0]) return;
+            final String acct = acctInput.getText().toString().trim();
+            final String pass = passInput.getText().toString();
+            final String code = guardInput.getText().toString().trim();
+            if (acct.isEmpty() || pass.isEmpty()) {
+                noticeTv.setText("请输入 Steam 账号和密码");
+                noticeBar.setVisibility(View.VISIBLE);
+                return;
+            }
+            if (pendingGuardState[0] != null && code.isEmpty()) {
+                noticeTv.setText("请输入 Steam 令牌验证码");
+                noticeBar.setVisibility(View.VISIBLE);
+                return;
+            }
+
+            busy[0] = true;
+            submitBtn.setText("正在连接 Steam...");
+            submitBtn.setAlpha(0.75f);
+            noticeBar.setVisibility(View.GONE);
+
+            final SteaMuxAndroidSteamAuth.AuthOutcome guardSnap = pendingGuardState[0];
+            bgPool.execute(() -> {
+                final SteaMuxAndroidSteamAuth.AuthOutcome outcome = (guardSnap != null)
+                        ? SteaMuxAndroidSteamAuth.submitGuardCode(
+                                this,
+                                guardSnap.apiOrigin,
+                                guardSnap.clientId,
+                                guardSnap.requestId,
+                                guardSnap.steamId64,
+                                guardSnap.guardCodeType,
+                                code,
+                                guardSnap.accountName)
+                        : SteaMuxAndroidSteamAuth.beginSignIn(this, acct, pass);
+
+                uiHandler.post(() -> {
+                    busy[0] = false;
+                    submitBtn.setAlpha(1.0f);
+                    if (!d.isShowing()) return;
+
+                    if (outcome.status == SteaMuxAndroidSteamAuth.AuthOutcome.STATUS_SUCCESS) {
+                        store.saveAuthenticatedSteamSession(
+                                outcome.steamId64,
+                                outcome.accountName,
+                                outcome.accessToken,
+                                outcome.refreshToken);
+                        if (previousSteamId != null && !previousSteamId.equals(outcome.steamId64)) {
                             workshopResults.clear();
                         }
-                        cm.flush();
                         d.dismiss();
                         rebuild();
-                        toast("Steam 登录成功：" + store.getSteamAccountLabel());
+                        toast("已登录 Steam：" + store.getSteamAccountLabel());
+                    } else if (outcome.status == SteaMuxAndroidSteamAuth.AuthOutcome.STATUS_NEEDS_GUARD) {
+                        pendingGuardState[0] = outcome;
+                        guardWrap.setVisibility(View.VISIBLE);
+                        guardInput.requestFocus();
+                        noticeTv.setText(outcome.guardPrompt);
+                        noticeBar.setVisibility(View.VISIBLE);
+                        submitBtn.setText("验证并登录");
+                    } else {
+                        pendingGuardState[0] = null;
+                        noticeTv.setText(outcome.message);
+                        noticeBar.setVisibility(View.VISIBLE);
+                        submitBtn.setText(guardWrap.getVisibility() == View.VISIBLE ? "验证并登录" : "登录");
                     }
-                }
-            }
+                });
+            });
         });
-        wv.loadUrl("https://steamcommunity.com/login/home/?goto=%2Fmy%2F");
-        c.addView(wv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(460)));
+
+        c.addView(submitBtn);
         disableHapticsTree(c);
         d.show();
+        runRoutePrecheck.run();
     }
 
-    /** 18: 当前账号未拥有这款游戏 Bottom Sheet */
+    /** 18: 当前账号未拥有这款游戏 Centered Sheet */
     private void showNotOwnedSheet(SteaMuxCatalogAndStore.GameSpec game) {
         LinearLayout c = new LinearLayout(this);
         c.setOrientation(LinearLayout.VERTICAL);
@@ -2411,7 +2877,7 @@ public final class MainActivity extends Activity {
         }), new LinearLayout.LayoutParams(0, dp(46), 1f));
         View sw = makeSheetBtn("切换账号", C_EMERALD, C_EMERALD_INK, () -> {
             d.dismiss();
-            showRealSteamLoginWebSheet(true);
+            showSteamLoginCardSheet(true, false);
         });
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, dp(46), 1f);
         slp.leftMargin = dp(10);
@@ -2435,7 +2901,7 @@ public final class MainActivity extends Activity {
         btns.setOrientation(LinearLayout.HORIZONTAL);
         btns.addView(makeSheetBtn("切换账号", C_ELEVATED, C_CYAN_TEXT, () -> {
             d.dismiss();
-            showRealSteamLoginWebSheet(true);
+            showSteamLoginCardSheet(true, false);
         }), new LinearLayout.LayoutParams(0, dp(46), 1f));
         View out = makeSheetBtn("退出登录", 0xFF2C1518, C_DANGER, () -> {
             store.signOutSteam();
@@ -2455,35 +2921,321 @@ public final class MainActivity extends Activity {
         d.show();
     }
 
-    private void showInAppWebSheet(String title, String url) {
+    private void showNexusAuthSheet() {
+        SteaMuxNexusClient.AccountStatus st = nexusClient.getAccountStatus();
         LinearLayout c = new LinearLayout(this);
         c.setOrientation(LinearLayout.VERTICAL);
         Dialog d = createBottomSheet(c);
 
-        c.addView(buildSheetHeaderWithClose(title, d));
-        spacer(c, 8);
+        c.addView(buildSheetHeaderWithClose(st.authorized ? ("Nexus 账号 · " + st.userName) : "绑定 Nexus Mods 账号", d));
+        spacer(c, 10);
 
-        WebView wv = new WebView(this);
+        if (st.authorized) {
+            c.addView(label(st.isPremium
+                    ? "当前账号支持点按「安装」直接静默下载并启用模组。"
+                    : "已绑定 Nexus 账号，支持自动接收模组下载并检查 SMAPI 前置依赖。", 13.5f, C_SUB, false));
+            spacer(c, 16);
+            c.addView(makeSheetBtn("解除绑定", 0xFF2C1518, C_DANGER, () -> {
+                nexusClient.signOut();
+                d.dismiss();
+                rebuild();
+                toast("已解除 Nexus Mods 账号绑定");
+            }));
+        } else {
+            c.addView(label("粘贴个人 API Key 即可开启自动接收与一键直装（密钥仅加密保存在本机）。", 13f, C_SUB, false));
+            spacer(c, 12);
+            final EditText keyInput = makeModalInputField(
+                    "粘贴 Personal API Key",
+                    InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD,
+                    null);
+            c.addView(keyInput);
+
+            final TextView errTv = label("", 12.5f, C_AMBER, true);
+            errTv.setPadding(0, dp(8), 0, 0);
+            errTv.setVisibility(View.GONE);
+            c.addView(errTv);
+            spacer(c, 14);
+
+            final TextView bindBtn = new TextView(this);
+            bindBtn.setHapticFeedbackEnabled(false);
+            bindBtn.setText("验证并绑定");
+            bindBtn.setTextSize(15.5f);
+            bindBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            bindBtn.setTextColor(C_EMERALD_INK);
+            bindBtn.setGravity(Gravity.CENTER);
+            bindBtn.setMinimumHeight(dp(48));
+            bindBtn.setBackground(box(C_EMERALD, 14, 0, 0));
+            bindBtn.setOnClickListener(v -> {
+                final String raw = keyInput.getText().toString().trim();
+                if (raw.isEmpty()) {
+                    errTv.setText("请先粘贴 API Key");
+                    errTv.setVisibility(View.VISIBLE);
+                    return;
+                }
+                bindBtn.setText("正在验证...");
+                errTv.setVisibility(View.GONE);
+                bgPool.execute(() -> {
+                    try {
+                        final SteaMuxNexusClient.AccountStatus ok = nexusClient.validateAndSaveApiKey(raw);
+                        uiHandler.post(() -> {
+                            if (d.isShowing()) d.dismiss();
+                            rebuild();
+                            toast("已绑定 Nexus 账号：" + ok.userName);
+                        });
+                    } catch (Exception e) {
+                        uiHandler.post(() -> {
+                            if (!d.isShowing()) return;
+                            bindBtn.setText("验证并绑定");
+                            errTv.setText(e.getMessage() != null ? e.getMessage() : "连不上 Nexus Mods，请检查网络");
+                            errTv.setVisibility(View.VISIBLE);
+                        });
+                    }
+                });
+            });
+            c.addView(bindBtn);
+            spacer(c, 10);
+            c.addView(makeSheetBtn("打开个人 API Key 页面", C_ELEVATED, C_CYAN_TEXT, () -> {
+                d.dismiss();
+                showInAppWebSheet("Nexus Mods API Key", "https://next.nexusmods.com/settings/api-keys");
+            }));
+        }
+
+        disableHapticsTree(c);
+        d.show();
+    }
+
+    private void installNexusModFlow(final SteaMuxCatalogAndStore.GameSpec game, final SteaMuxNexusClient.NexusModEntry item) {
+        if (!SteaMuxAndroidSteamAuth.hasActiveNetwork(this)) {
+            toast("连不上 Nexus Mods，请检查网络");
+            return;
+        }
+        SteaMuxNexusClient.AccountStatus st = nexusClient.getAccountStatus();
+        if (st.authorized && st.isPremium) {
+            toast("正在下载并安装 " + item.name + "...");
+            bgPool.execute(() -> {
+                try {
+                    File zip = nexusClient.downloadViaNexusApiIfPossible(game.appId, item.modId, null);
+                    if (zip != null) {
+                        final String installedName = store.importModZipFile(game.appId, zip, "Nexus Mods", item.modId);
+                        zip.delete();
+                        final String depWarn = findModIssueWarning(game.appId, installedName);
+                        uiHandler.post(() -> {
+                            rebuild();
+                            toast(depWarn != null
+                                    ? ("已安装并启用 " + installedName + "（" + depWarn + "）")
+                                    : ("已安装并启用：" + installedName));
+                        });
+                        return;
+                    }
+                } catch (Exception ignored) {}
+                uiHandler.post(() -> showInAppNexusInstallSheet(game, item));
+            });
+            return;
+        }
+        showInAppNexusInstallSheet(game, item);
+    }
+
+    private void showInAppNexusInstallSheet(final SteaMuxCatalogAndStore.GameSpec game, final SteaMuxNexusClient.NexusModEntry item) {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        Dialog d = createBottomSheet(c);
+
+        c.addView(buildSheetHeaderWithClose(item.name, d));
+        spacer(c, 6);
+        final TextView tipTv = label("在下方页面点下载后将自动接收、检查前置依赖并启用模组。", 12.5f, C_SUB, false);
+        c.addView(tipTv);
+        spacer(c, 10);
+
+        final FrameLayout stage = new FrameLayout(this);
+        final LinearLayout errBox = new LinearLayout(this);
+        errBox.setOrientation(LinearLayout.VERTICAL);
+        errBox.setGravity(Gravity.CENTER);
+        errBox.setPadding(dp(18), dp(28), dp(18), dp(28));
+        errBox.setBackground(box(C_INPUT, 14, C_BORDER, 1));
+        errBox.addView(label("连不上 Nexus Mods，请检查网络", 14.5f, C_AMBER, true));
+        spacer(errBox, 14);
+
+        final WebView wv = new WebView(this);
         wv.setHapticFeedbackEnabled(false);
+        wv.setBackgroundColor(C_CANVAS);
         WebSettings ws = wv.getSettings();
         ws.setJavaScriptEnabled(true);
         ws.setDomStorageEnabled(true);
         CookieManager.getInstance().setAcceptCookie(true);
         CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true);
+
+        errBox.addView(makeFullCtaButton("重试", C_EMERALD, C_EMERALD_INK, null, () -> {
+            if (!SteaMuxAndroidSteamAuth.hasActiveNetwork(this)) {
+                errBox.setVisibility(View.VISIBLE);
+                wv.setVisibility(View.GONE);
+                return;
+            }
+            errBox.setVisibility(View.GONE);
+            wv.setVisibility(View.VISIBLE);
+            wv.loadUrl(item.pageUrl());
+        }));
+
         wv.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                Uri u = request.getUrl();
+                Uri u = request != null ? request.getUrl() : null;
                 if (u != null && "nxm".equalsIgnoreCase(u.getScheme())) {
-                    d.dismiss();
-                    toast("已捕获 nxm:// 模组链接，请点导入 ZIP 完成安装");
+                    if (!nexusClient.getAccountStatus().authorized) {
+                        d.dismiss();
+                        toast("请先绑定 Nexus API Key，或点页面上的手动下载按钮自动接收");
+                        showNexusAuthSheet();
+                        return true;
+                    }
+                    tipTv.setText("已捕获模组链接，正在自动下载并启用...");
+                    tipTv.setTextColor(C_CYAN_TEXT);
+                    bgPool.execute(() -> {
+                        try {
+                            File zip = nexusClient.downloadViaNexusApiIfPossible(game.appId, item.modId, u);
+                            if (zip == null) throw new java.io.IOException("无法解析下载链接");
+                            final String installedName = store.importModZipFile(game.appId, zip, "Nexus Mods", item.modId);
+                            zip.delete();
+                            final String depWarn = findModIssueWarning(game.appId, installedName);
+                            uiHandler.post(() -> {
+                                if (d.isShowing()) d.dismiss();
+                                rebuild();
+                                toast(depWarn != null
+                                        ? ("已安装并启用 " + installedName + "（" + depWarn + "）")
+                                        : ("已安装并启用：" + installedName));
+                            });
+                        } catch (Exception e) {
+                            uiHandler.post(() -> {
+                                tipTv.setText("下载失败：" + e.getMessage());
+                                tipTv.setTextColor(C_AMBER);
+                            });
+                        }
+                    });
                     return true;
                 }
                 return false;
             }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                if (request != null && request.isForMainFrame()) {
+                    wv.setVisibility(View.GONE);
+                    errBox.setVisibility(View.VISIBLE);
+                }
+            }
         });
-        wv.loadUrl(url);
-        c.addView(wv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(470)));
+
+        wv.setDownloadListener((url, userAgent, contentDisposition, mimetype, contentLength) -> {
+            if (url == null || url.isEmpty()) return;
+            tipTv.setText("正在自动接收模组压缩包并校验安装...");
+            tipTv.setTextColor(C_CYAN_TEXT);
+            final String cookies = CookieManager.getInstance().getCookie(url);
+            bgPool.execute(() -> {
+                try {
+                    File zip = nexusClient.downloadZipStreamToTemp(url, cookies, userAgent, "nexus_" + item.modId + ".zip");
+                    final String installedName = store.importModZipFile(game.appId, zip, "Nexus Mods", item.modId);
+                    zip.delete();
+                    final String depWarn = findModIssueWarning(game.appId, installedName);
+                    uiHandler.post(() -> {
+                        if (d.isShowing()) d.dismiss();
+                        rebuild();
+                        toast(depWarn != null
+                                ? ("已安装并启用 " + installedName + "（" + depWarn + "）")
+                                : ("已安装并启用：" + installedName));
+                    });
+                } catch (Exception e) {
+                    uiHandler.post(() -> {
+                        tipTv.setText("安装回滚保护已生效：" + e.getMessage());
+                        tipTv.setTextColor(C_AMBER);
+                    });
+                }
+            });
+        });
+
+        stage.addView(wv, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(420)));
+        stage.addView(errBox, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        if (!SteaMuxAndroidSteamAuth.hasActiveNetwork(this)) {
+            wv.setVisibility(View.GONE);
+            errBox.setVisibility(View.VISIBLE);
+        } else {
+            errBox.setVisibility(View.GONE);
+            wv.loadUrl(item.pageUrl());
+        }
+
+        c.addView(stage);
+        disableHapticsTree(c);
+        d.show();
+    }
+
+    private void showInAppWebSheet(String title, final String url) {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        Dialog d = createBottomSheet(c);
+
+        c.addView(buildSheetHeaderWithClose(title, d));
+        spacer(c, 10);
+
+        final FrameLayout stage = new FrameLayout(this);
+        final LinearLayout errBox = new LinearLayout(this);
+        errBox.setOrientation(LinearLayout.VERTICAL);
+        errBox.setGravity(Gravity.CENTER);
+        errBox.setPadding(dp(18), dp(28), dp(18), dp(28));
+        errBox.setBackground(box(C_INPUT, 14, C_BORDER, 1));
+        errBox.addView(label("连不上服务器，请检查网络", 14.5f, C_AMBER, true));
+        spacer(errBox, 14);
+
+        final WebView wv = new WebView(this);
+        wv.setHapticFeedbackEnabled(false);
+        wv.setBackgroundColor(C_CANVAS);
+        WebSettings ws = wv.getSettings();
+        ws.setJavaScriptEnabled(true);
+        ws.setDomStorageEnabled(true);
+        CookieManager.getInstance().setAcceptCookie(true);
+        CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true);
+
+        errBox.addView(makeFullCtaButton("重试", C_EMERALD, C_EMERALD_INK, null, () -> {
+            if (!SteaMuxAndroidSteamAuth.hasActiveNetwork(this)) {
+                wv.setVisibility(View.GONE);
+                errBox.setVisibility(View.VISIBLE);
+                return;
+            }
+            errBox.setVisibility(View.GONE);
+            wv.setVisibility(View.VISIBLE);
+            wv.loadUrl(url);
+        }));
+
+        wv.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                Uri u = request != null ? request.getUrl() : null;
+                if (u != null && "nxm".equalsIgnoreCase(u.getScheme())) {
+                    d.dismiss();
+                    handleIncomingNxmUri(selectedAppId, u);
+                    return true;
+                }
+                return false;
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                if (request != null && request.isForMainFrame()) {
+                    wv.setVisibility(View.GONE);
+                    errBox.setVisibility(View.VISIBLE);
+                }
+            }
+        });
+
+        stage.addView(wv, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(440)));
+        stage.addView(errBox, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        if (!SteaMuxAndroidSteamAuth.hasActiveNetwork(this)) {
+            wv.setVisibility(View.GONE);
+            errBox.setVisibility(View.VISIBLE);
+        } else {
+            errBox.setVisibility(View.GONE);
+            wv.loadUrl(url);
+        }
+
+        c.addView(stage);
         disableHapticsTree(c);
         d.show();
     }

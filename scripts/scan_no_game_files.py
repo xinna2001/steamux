@@ -60,8 +60,8 @@ def _check_entry_name(entry_name: str, origin: str, violations: list[str], *, al
 
 
 def _verify_host_launcher_pack(data: bytes, entry_name: str, origin: str, violations: list[str]) -> None:
-    if len(data) > 5 * 1024 * 1024:
-        violations.append(f"[{origin}] Host launcher pack {entry_name} exceeds 5 MB ({len(data)} bytes)")
+    if len(data) > 10 * 1024 * 1024:
+        violations.append(f"[{origin}] Host launcher pack {entry_name} exceeds 10 MB ({len(data)} bytes)")
         return
     if data[:4] != b"GDPC":
         violations.append(f"[{origin}] {entry_name} is not a valid Godot GDPC host pack")

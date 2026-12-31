@@ -140,14 +140,31 @@ public final class SteaMuxCatalogAndStore {
         public final String source;
         public final String requiredFramework;
         public boolean enabled;
+        public final String issueWarning;
+        public final int nexusModId;
 
         public ModItem(String id, String name, String version, String source, String requiredFramework, boolean enabled) {
+            this(id, name, version, source, requiredFramework, enabled, null, 0);
+        }
+
+        public ModItem(
+                String id,
+                String name,
+                String version,
+                String source,
+                String requiredFramework,
+                boolean enabled,
+                String issueWarning,
+                int nexusModId
+        ) {
             this.id = id;
             this.name = name;
             this.version = version;
             this.source = source;
             this.requiredFramework = requiredFramework != null ? requiredFramework : "";
             this.enabled = enabled;
+            this.issueWarning = (issueWarning != null && !issueWarning.isEmpty()) ? issueWarning : null;
+            this.nexusModId = nexusModId;
         }
     }
 
@@ -1339,9 +1356,25 @@ public final class SteaMuxCatalogAndStore {
         }
     }
 
+    public void saveAuthenticatedSteamSession(String steamId64, String accountName, String accessToken, String refreshToken) {
+        if (steamId64 == null || steamId64.length() < 15) return;
+        vault.putSecret("steam_id64", steamId64);
+        if (accessToken != null && !accessToken.isEmpty()) {
+            vault.putSecret("steam_login_secure", "steamLoginSecure=" + steamId64 + "%7C%7C" + accessToken);
+        }
+        if (refreshToken != null && !refreshToken.isEmpty()) {
+            vault.putSecret("steam_refresh_token", refreshToken);
+        }
+        String persona = (accountName != null && !accountName.trim().isEmpty())
+                ? accountName.trim()
+                : ("Steam 用户 " + steamId64.substring(Math.max(0, steamId64.length() - 6)));
+        prefs.edit().putString("steam_persona", persona).apply();
+    }
+
     public void signOutSteam() {
         vault.removeSecret("steam_id64");
         vault.removeSecret("steam_login_secure");
+        vault.removeSecret("steam_refresh_token");
         prefs.edit().remove("steam_persona").apply();
     }
 
@@ -1477,31 +1510,128 @@ public final class SteaMuxCatalogAndStore {
     public List<ModItem> listInstalledMods(int appId) {
         List<ModItem> out = new ArrayList<>();
         File modsDir = new File(gameRoot(appId), "mods");
+        recoverInterruptedModSwaps(modsDir);
         File[] children = modsDir.listFiles();
         if (children == null) return out;
         Arrays.sort(children, Comparator.comparing(File::getName));
+
+        final class RawMod {
+            final String id;
+            final String uniqueId;
+            final String name;
+            final String ver;
+            final String src;
+            final String reqFw;
+            final List<String> reqDeps;
+            final int nexusModId;
+            final boolean on;
+
+            RawMod(String id, String uniqueId, String name, String ver, String src, String reqFw,
+                   List<String> reqDeps, int nexusModId, boolean on) {
+                this.id = id;
+                this.uniqueId = uniqueId;
+                this.name = name;
+                this.ver = ver;
+                this.src = src;
+                this.reqFw = reqFw;
+                this.reqDeps = reqDeps;
+                this.nexusModId = nexusModId;
+                this.on = on;
+            }
+        }
+
+        List<RawMod> rawList = new ArrayList<>();
+        Set<String> activeUniqueIds = new HashSet<>();
+        activeUniqueIds.add("smapi");
+        activeUniqueIds.add("pathoschild.smapi");
+
         for (File dir : children) {
             if (!dir.isDirectory()) continue;
             String id = dir.getName();
-            if ("BepInEx".equalsIgnoreCase(id)) continue; // Shared staging tree for CSFF plugins
+            if (id.startsWith(".") || "BepInEx".equalsIgnoreCase(id)
+                    || id.endsWith(".staging") || id.endsWith(".rollback")) {
+                continue;
+            }
             String name = id;
+            String uniqueId = id;
             String ver = "1.0.0";
             String src = "本地导入";
             String reqFw = "";
+            String reqDepsCsv = "";
+            int nxId = 0;
             File meta = new File(dir, "steamux-mod.json");
             if (meta.isFile()) {
                 try {
                     JSONObject obj = new JSONObject(readFileString(meta));
                     name = obj.optString("name", id);
+                    uniqueId = obj.optString("uniqueId", id);
                     ver = obj.optString("version", "1.0.0");
                     src = obj.optString("source", "本地导入");
                     reqFw = obj.optString("requiredFramework", "");
+                    reqDepsCsv = obj.optString("requiredDepsCsv", "");
+                    String nxStr = obj.optString("nexusModId", "0");
+                    try { nxId = Integer.parseInt(nxStr.trim()); } catch (NumberFormatException ignored) {}
                 } catch (Exception ignored) {}
             }
+            List<String> reqDeps = new ArrayList<>();
+            if (reqDepsCsv != null && !reqDepsCsv.trim().isEmpty()) {
+                for (String part : reqDepsCsv.split(",")) {
+                    String trimmed = part.trim();
+                    if (!trimmed.isEmpty()) reqDeps.add(trimmed);
+                }
+            } else if (appId == APP_STARDEW) {
+                File mf = new File(dir, "manifest.json");
+                if (mf.isFile()) {
+                    try {
+                        String rawMf = readFileString(mf);
+                        JSONObject sm = parseLenientJsonObject(rawMf);
+                        String uid = sm.optString("UniqueID", "").trim();
+                        if (!uid.isEmpty()) uniqueId = uid;
+                        extractSmapiRequiredDepsFromRaw(rawMf, reqDeps);
+                    } catch (Exception ignored) {}
+                }
+            }
+
             boolean on = prefs.getBoolean("mod_on_" + appId + "_" + id, true);
-            out.add(new ModItem(id, name, ver, src, reqFw, on));
+            if (on) {
+                activeUniqueIds.add(id.toLowerCase(Locale.US));
+                activeUniqueIds.add(uniqueId.toLowerCase(Locale.US));
+            }
+            rawList.add(new RawMod(id, uniqueId, name, ver, src, reqFw, reqDeps, nxId, on));
+        }
+
+        boolean masterOn = isModsMasterEnabled(appId);
+        for (RawMod r : rawList) {
+            String warn = null;
+            if (masterOn && r.on && !r.reqDeps.isEmpty()) {
+                List<String> missing = new ArrayList<>();
+                for (String dep : r.reqDeps) {
+                    String depLow = dep.toLowerCase(Locale.US);
+                    String sanLow = sanitizeFolderId(dep).toLowerCase(Locale.US);
+                    if (!activeUniqueIds.contains(depLow) && !activeUniqueIds.contains(sanLow)) {
+                        missing.add(dep);
+                    }
+                }
+                if (!missing.isEmpty()) {
+                    StringBuilder sb = new StringBuilder("缺少前置依赖：");
+                    for (int i = 0; i < missing.size(); i++) {
+                        if (i > 0) sb.append("、");
+                        sb.append(missing.get(i));
+                    }
+                    warn = sb.toString();
+                }
+            }
+            out.add(new ModItem(r.id, r.name, r.ver, r.src, r.reqFw, r.on, warn, r.nexusModId));
         }
         return out;
+    }
+
+    public Set<Integer> getInstalledNexusModIds(int appId) {
+        Set<Integer> ids = new HashSet<>();
+        for (ModItem m : listInstalledMods(appId)) {
+            if (m.nexusModId > 0) ids.add(m.nexusModId);
+        }
+        return ids;
     }
 
     public void setSingleModEnabled(int appId, String modId, boolean enabled) {
@@ -1524,6 +1654,17 @@ public final class SteaMuxCatalogAndStore {
     }
 
     public String importModZip(int appId, Uri uri) throws Exception {
+        return importModZipInternal(appId, uri, null, 0);
+    }
+
+    public String importModZipFile(int appId, File zipFile, String sourceOverride, int nexusModId) throws Exception {
+        if (zipFile == null || !zipFile.isFile()) {
+            throw new java.io.IOException("未找到下载的模组压缩包");
+        }
+        return importModZipInternal(appId, Uri.fromFile(zipFile), sourceOverride, nexusModId);
+    }
+
+    private String importModZipInternal(int appId, Uri uri, String sourceOverride, int nexusModId) throws Exception {
         String fallbackId = "mod_" + (System.currentTimeMillis() % 100000);
         String rawLast = uri.getLastPathSegment();
         if (rawLast != null) {
@@ -1532,97 +1673,167 @@ public final class SteaMuxCatalogAndStore {
             if (!base.isEmpty()) fallbackId = base;
         }
 
-        File stagingDir = new File(gameRoot(appId), "mod_import_tmp");
+        File modsRoot = new File(gameRoot(appId), "mods");
+        modsRoot.mkdirs();
+        recoverInterruptedModSwaps(modsRoot);
+
+        File stagingDir = new File(modsRoot, ".import_tmp_" + System.nanoTime() + ".staging");
         deleteRecursive(stagingDir);
         stagingDir.mkdirs();
 
-        int extracted = extractZipUriSafely(uri, stagingDir);
-        if (extracted == 0) {
-            deleteRecursive(stagingDir);
-            throw new java.io.IOException("ZIP 压缩包为空");
-        }
-
         String modId = fallbackId;
+        String rawUniqueId = fallbackId;
         String displayName = fallbackId;
         String version = "1.0.0";
-        String source = "本地导入";
+        String source = (sourceOverride != null && !sourceOverride.isEmpty()) ? sourceOverride : "本地导入";
         String requiredFramework = "";
+        List<String> requiredDeps = new ArrayList<>();
 
-        if (appId == APP_STARDEW) {
-            File smapiManifest = findFirstFileNamed(stagingDir, "manifest.json");
-            if (smapiManifest != null) {
-                JSONObject sm = parseLenientJsonObject(readFileString(smapiManifest));
+        try {
+            int extracted = extractZipUriSafely(uri, stagingDir);
+            if (extracted == 0) {
+                throw new java.io.IOException("ZIP 压缩包为空");
+            }
+
+            // Flatten single outer wrapper directory (e.g. CJBCheatsMenu/manifest.json -> manifest.json at mod root!)
+            flattenSingleWrapperFolderIfPresent(stagingDir);
+
+            if (appId == APP_STARDEW) {
+                File smapiManifest = findFirstFileNamed(stagingDir, "manifest.json");
+                if (smapiManifest == null) {
+                    throw new java.io.IOException("无效的星露谷模组压缩包：未找到 SMAPI manifest.json");
+                }
+                // If manifest.json was nested deeper, promote its parent folder to staging root
+                if (smapiManifest.getParentFile() != null && !smapiManifest.getParentFile().equals(stagingDir)) {
+                    promoteSubdirToStagingRoot(stagingDir, smapiManifest.getParentFile());
+                    smapiManifest = new File(stagingDir, "manifest.json");
+                }
+                String rawManifestText = readFileString(smapiManifest);
+                JSONObject sm;
+                try {
+                    sm = parseLenientJsonObject(rawManifestText);
+                } catch (Exception badJson) {
+                    throw new java.io.IOException("无效的星露谷模组压缩包：manifest.json 格式损坏");
+                }
                 String uid = sm.optString("UniqueID", "").trim();
+                if (uid.isEmpty()) {
+                    throw new java.io.IOException("无效的星露谷模组压缩包：manifest.json 缺少 UniqueID");
+                }
                 String nm = sm.optString("Name", "").trim();
                 String vr = sm.optString("Version", "").trim();
-                if (!uid.isEmpty()) modId = sanitizeFolderId(uid);
+                rawUniqueId = uid;
+                modId = sanitizeFolderId(uid);
                 if (!nm.isEmpty()) displayName = nm;
                 if (!vr.isEmpty()) version = vr;
-                source = "Nexus Mods";
+                if (sourceOverride == null || sourceOverride.isEmpty()) source = "Nexus Mods";
                 requiredFramework = "SMAPI 4.5.2";
-            }
-        } else if (appId == APP_CARD_SURVIVAL) {
-            File csffInfo = findFirstFileNamed(stagingDir, "ModInfo.json");
-            if (csffInfo == null) csffInfo = findFirstFileNamed(stagingDir, "manifest.json");
-            if (csffInfo != null) {
-                try {
-                    JSONObject ci = parseLenientJsonObject(readFileString(csffInfo));
-                    String idVal = ci.optString("ModId", ci.optString("id", "")).trim();
-                    String nmVal = ci.optString("Name", ci.optString("name", "")).trim();
-                    String vrVal = ci.optString("Version", ci.optString("version", "")).trim();
-                    if (!idVal.isEmpty()) modId = sanitizeFolderId(idVal);
-                    if (!nmVal.isEmpty()) displayName = nmVal;
-                    if (!vrVal.isEmpty()) version = vrVal;
-                } catch (Exception ignored) {}
-            }
-            source = "Nexus Mods";
-            requiredFramework = modId.equalsIgnoreCase("CSFFModFramework") ? "核心前置" : "CSFFModFramework & BepInEx 5.4";
-        } else if (appId == APP_DST) {
-            File modInfoLua = findFirstFileNamed(stagingDir, "modinfo.lua");
-            if (modInfoLua != null) {
-                String lua = readFileString(modInfoLua);
-                String luaName = extractLuaStringField(lua, "name");
-                String luaVer = extractLuaStringField(lua, "version");
-                if (!luaName.isEmpty()) displayName = luaName;
-                if (!luaVer.isEmpty()) version = luaVer;
-                source = "创意工坊";
-                requiredFramework = "Klei Lua 5.1";
-            }
-        } else if (appId == APP_STS2) {
-            File stsManifest = findFirstFileNamed(stagingDir, "mod_manifest.json");
-            if (stsManifest != null) {
-                try {
-                    JSONObject sm = parseLenientJsonObject(readFileString(stsManifest));
-                    String idVal = sm.optString("id", "").trim();
-                    String nmVal = sm.optString("name", "").trim();
-                    String vrVal = sm.optString("version", "").trim();
-                    if (!idVal.isEmpty()) modId = sanitizeFolderId(idVal);
-                    if (!nmVal.isEmpty()) displayName = nmVal;
-                    if (!vrVal.isEmpty()) version = vrVal;
+                extractSmapiRequiredDepsFromRaw(rawManifestText, requiredDeps);
+            } else if (appId == APP_CARD_SURVIVAL) {
+                File csffInfo = findFirstFileNamed(stagingDir, "ModInfo.json");
+                if (csffInfo == null) csffInfo = findFirstFileNamed(stagingDir, "manifest.json");
+                if (csffInfo != null) {
+                    try {
+                        JSONObject ci = parseLenientJsonObject(readFileString(csffInfo));
+                        String idVal = ci.optString("ModId", ci.optString("id", "")).trim();
+                        String nmVal = ci.optString("Name", ci.optString("name", "")).trim();
+                        String vrVal = ci.optString("Version", ci.optString("version", "")).trim();
+                        if (!idVal.isEmpty()) {
+                            rawUniqueId = idVal;
+                            modId = sanitizeFolderId(idVal);
+                        }
+                        if (!nmVal.isEmpty()) displayName = nmVal;
+                        if (!vrVal.isEmpty()) version = vrVal;
+                    } catch (Exception ignored) {}
+                }
+                if (sourceOverride == null || sourceOverride.isEmpty()) source = "Nexus Mods";
+                requiredFramework = modId.equalsIgnoreCase("CSFFModFramework") ? "核心前置" : "CSFFModFramework & BepInEx 5.4";
+            } else if (appId == APP_DST) {
+                File modInfoLua = findFirstFileNamed(stagingDir, "modinfo.lua");
+                if (modInfoLua != null) {
+                    String lua = readFileString(modInfoLua);
+                    String luaName = extractLuaStringField(lua, "name");
+                    String luaVer = extractLuaStringField(lua, "version");
+                    if (!luaName.isEmpty()) displayName = luaName;
+                    if (!luaVer.isEmpty()) version = luaVer;
                     source = "创意工坊";
-                    requiredFramework = "BaseLib";
-                } catch (Exception ignored) {}
+                    requiredFramework = "Klei Lua 5.1";
+                }
+            } else if (appId == APP_STS2) {
+                File stsManifest = findFirstFileNamed(stagingDir, "mod_manifest.json");
+                if (stsManifest != null) {
+                    try {
+                        JSONObject sm = parseLenientJsonObject(readFileString(stsManifest));
+                        String idVal = sm.optString("id", "").trim();
+                        String nmVal = sm.optString("name", "").trim();
+                        String vrVal = sm.optString("version", "").trim();
+                        if (!idVal.isEmpty()) {
+                            rawUniqueId = idVal;
+                            modId = sanitizeFolderId(idVal);
+                        }
+                        if (!nmVal.isEmpty()) displayName = nmVal;
+                        if (!vrVal.isEmpty()) version = vrVal;
+                        source = "创意工坊";
+                        requiredFramework = "BaseLib";
+                    } catch (Exception ignored) {}
+                }
+            } else if (appId == APP_BROTATO) {
+                source = "创意工坊";
+                requiredFramework = "ModLoader";
             }
-        } else if (appId == APP_BROTATO) {
-            source = "创意工坊";
-            requiredFramework = "ModLoader";
-        }
 
-        File targetDir = new File(new File(gameRoot(appId), "mods"), modId);
-        deleteRecursive(targetDir);
-        targetDir.getParentFile().mkdirs();
-        if (!stagingDir.renameTo(targetDir)) {
-            copyDirectory(stagingDir, targetDir);
+            StringBuilder depCsv = new StringBuilder();
+            for (int i = 0; i < requiredDeps.size(); i++) {
+                if (i > 0) depCsv.append(',');
+                depCsv.append(requiredDeps.get(i));
+            }
+
+            JSONObject meta = new JSONObject();
+            meta.put("id", modId);
+            meta.put("uniqueId", rawUniqueId);
+            meta.put("name", displayName);
+            meta.put("version", version);
+            meta.put("source", source);
+            meta.put("requiredFramework", requiredFramework);
+            meta.put("requiredDepsCsv", depCsv.toString());
+            if (nexusModId > 0) {
+                meta.put("nexusModId", String.valueOf(nexusModId));
+            }
+            writeFileString(new File(stagingDir, "steamux-mod.json"), meta.toString(2));
+        } catch (Exception err) {
             deleteRecursive(stagingDir);
+            throw err;
         }
 
-        JSONObject meta = new JSONObject();
-        meta.put("id", modId);
-        meta.put("name", displayName);
-        meta.put("version", version);
-        meta.put("source", source);
-        meta.put("requiredFramework", requiredFramework);
-        writeFileString(new File(targetDir, "steamux-mod.json"), meta.toString(2));
+        // Atomic .rollback swap so upgrading an existing mod rolls back cleanly on any filesystem failure!
+        File targetDir = new File(modsRoot, modId);
+        File rollbackDir = new File(modsRoot, modId + ".rollback");
+        deleteRecursive(rollbackDir);
+        boolean hadExisting = targetDir.exists();
+        if (hadExisting && !targetDir.renameTo(rollbackDir)) {
+            copyDirectory(targetDir, rollbackDir);
+            deleteRecursive(targetDir);
+        }
+        try {
+            if (!stagingDir.renameTo(targetDir)) {
+                copyDirectory(stagingDir, targetDir);
+                deleteRecursive(stagingDir);
+            }
+            if (!targetDir.isDirectory() || !new File(targetDir, "steamux-mod.json").isFile()) {
+                throw new java.io.IOException("模组目录落盘校验未通过");
+            }
+        } catch (Exception swapErr) {
+            deleteRecursive(stagingDir);
+            deleteRecursive(targetDir);
+            if (hadExisting && rollbackDir.exists()) {
+                if (!rollbackDir.renameTo(targetDir)) {
+                    try { copyDirectory(rollbackDir, targetDir); } catch (Exception ignored) {}
+                }
+            }
+            throw swapErr;
+        } finally {
+            deleteRecursive(rollbackDir);
+        }
+
         setSingleModEnabled(appId, modId, true);
         setModsMasterEnabled(appId, true);
 
@@ -1632,6 +1843,104 @@ public final class SteaMuxCatalogAndStore {
             stageDstModOverridesLua();
         }
         return displayName;
+    }
+
+    private static void recoverInterruptedModSwaps(File modsDir) {
+        File[] children = modsDir != null ? modsDir.listFiles() : null;
+        if (children == null) return;
+        for (File f : children) {
+            String nm = f.getName();
+            if (nm.endsWith(".staging")) {
+                deleteRecursive(f);
+            } else if (nm.endsWith(".rollback")) {
+                String liveName = nm.substring(0, nm.length() - ".rollback".length());
+                File live = new File(modsDir, liveName);
+                if (!live.exists()) {
+                    if (!f.renameTo(live)) {
+                        try { copyDirectory(f, live); } catch (Exception ignored) {}
+                        deleteRecursive(f);
+                    }
+                } else {
+                    deleteRecursive(f);
+                }
+            }
+        }
+    }
+
+    private static void flattenSingleWrapperFolderIfPresent(File stagingDir) throws Exception {
+        File[] list = stagingDir.listFiles();
+        if (list == null) return;
+        List<File> meaningful = new ArrayList<>();
+        for (File f : list) {
+            String n = f.getName();
+            if ("__MACOSX".equalsIgnoreCase(n) || ".DS_Store".equalsIgnoreCase(n) || n.startsWith("._")) {
+                deleteRecursive(f);
+                continue;
+            }
+            meaningful.add(f);
+        }
+        if (meaningful.size() == 1 && meaningful.get(0).isDirectory()) {
+            promoteSubdirToStagingRoot(stagingDir, meaningful.get(0));
+        }
+    }
+
+    private static void promoteSubdirToStagingRoot(File stagingDir, File nestedRoot) throws Exception {
+        File lifted = new File(stagingDir.getParentFile(), stagingDir.getName() + "_lift");
+        deleteRecursive(lifted);
+        copyDirectory(nestedRoot, lifted);
+        deleteRecursive(stagingDir);
+        if (!lifted.renameTo(stagingDir)) {
+            copyDirectory(lifted, stagingDir);
+            deleteRecursive(lifted);
+        }
+    }
+
+    /**
+     * Self-contained SMAPI manifest.json dependency extractor (zero org.json nested-object dependency
+     * so standalone JDK regression tests work identically to Android devices).
+     */
+    public static void extractSmapiRequiredDepsFromRaw(String rawManifest, List<String> outDeps) {
+        if (rawManifest == null || outDeps == null) return;
+        String clean = rawManifest.replace("\uFEFF", "")
+                .replaceAll("(?s)/\\*.*?\\*/", "")
+                .replaceAll("(?m)^\\s*//.*$", "");
+
+        // 1. ContentPackFor: { "UniqueID": "..." }
+        Matcher cp = Pattern.compile("\"ContentPackFor\"\\s*:\\s*\\{([^}]*)\\}").matcher(clean);
+        if (cp.find()) {
+            Matcher uid = Pattern.compile("\"UniqueID\"\\s*:\\s*\"([^\"]+)\"").matcher(cp.group(1));
+            if (uid.find()) {
+                addRequiredSmapiDep(outDeps, uid.group(1));
+            }
+        }
+
+        // 2. Dependencies: [ { "UniqueID": "...", "IsRequired": true/false }, ... ]
+        Matcher depsArr = Pattern.compile("\"Dependencies\"\\s*:\\s*\\[(.*?)\\]", Pattern.DOTALL).matcher(clean);
+        if (depsArr.find()) {
+            Matcher itemObj = Pattern.compile("\\{([^}]*)\\}").matcher(depsArr.group(1));
+            while (itemObj.find()) {
+                String body = itemObj.group(1);
+                Matcher uid = Pattern.compile("\"UniqueID\"\\s*:\\s*\"([^\"]+)\"").matcher(body);
+                if (!uid.find()) continue;
+                Matcher req = Pattern.compile("\"IsRequired\"\\s*:\\s*(true|false)", Pattern.CASE_INSENSITIVE).matcher(body);
+                boolean isRequired = !req.find() || "true".equalsIgnoreCase(req.group(1));
+                if (isRequired) {
+                    addRequiredSmapiDep(outDeps, uid.group(1));
+                }
+            }
+        }
+    }
+
+    private static void addRequiredSmapiDep(List<String> outDeps, String rawUid) {
+        if (rawUid == null) return;
+        String uid = rawUid.trim();
+        if (uid.isEmpty() || "SMAPI".equalsIgnoreCase(uid) || "Pathoschild.SMAPI".equalsIgnoreCase(uid)) {
+            return;
+        }
+        for (String existing : outDeps) {
+            if (existing.equalsIgnoreCase(uid)) return;
+        }
+        outDeps.add(uid);
     }
 
     /**

@@ -483,9 +483,9 @@ public final class SteaMuxSelfUpdater {
                     if (cb != null) cb.onResult(routed, null);
                 });
             } else {
-                final String errMsg = (lastErr != null && lastErr.getMessage() != null)
+                final String errMsg = (lastErr instanceof SecurityException && lastErr.getMessage() != null)
                         ? lastErr.getMessage()
-                        : "暂未获取到签名校验通过的发布清单";
+                        : "连不上更新源，请检查网络后重试";
                 main.post(() -> {
                     if (CHECK_EPOCH.get() != reqEpoch) return;
                     if (cb != null) cb.onResult(null, errMsg);

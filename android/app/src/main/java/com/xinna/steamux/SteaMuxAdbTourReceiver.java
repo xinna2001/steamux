@@ -60,6 +60,17 @@ public final class SteaMuxAdbTourReceiver extends BroadcastReceiver {
                 if (act != null) {
                     act.runOnUiThread(() -> act.openSaveImportPreviewFromAdbTour(appId, uri, info));
                 }
+            } else if ("open_login_card".equals(op)) {
+                boolean offline = "true".equalsIgnoreCase(intent.getStringExtra("offline"));
+                MainActivity act = MainActivity.getActiveInstanceForTour();
+                if (act != null) {
+                    act.runOnUiThread(() -> act.openSteamLoginCardFromAdbTour(offline));
+                }
+            } else if ("open_self_update_card".equals(op)) {
+                MainActivity act = MainActivity.getActiveInstanceForTour();
+                if (act != null) {
+                    act.runOnUiThread(act::openSelfUpdateCardFromAdbTour);
+                }
             } else if ("clean_tour".equals(op)) {
                 if (store.isSteamSignedIn()) return;
                 File stdDir = store.savesDir(appId, false);

@@ -1315,15 +1315,44 @@ public sealed class SteaMuxMultiGameManager
 
         if (System.IO.Directory.Exists(modsDir))
         {
+            RecoverInterruptedModsSwap(modsDir);
+            var rawMods = new List<(string Id, string Name, string Version, string Source, ulong? WsId, int? NxId, string UniqueId, IReadOnlyList<string> RequiredDeps, bool On)>();
+            var activeUniqueIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "SMAPI",
+                "Pathoschild.SMAPI",
+            };
+
             foreach (string subDir in System.IO.Directory.EnumerateDirectories(modsDir).Order(StringComparer.OrdinalIgnoreCase))
             {
                 string id = System.IO.Path.GetFileName(subDir);
-                if (string.IsNullOrEmpty(id) || id.StartsWith('.')) continue;
+                if (string.IsNullOrEmpty(id) || id.StartsWith('.') || id.EndsWith(".staging", StringComparison.OrdinalIgnoreCase) || id.EndsWith(".rollback", StringComparison.OrdinalIgnoreCase))
+                    continue;
 
-                var (name, version, source, wsId, nxId) = ReadSingleModMeta(subDir, id, state);
+                var (name, version, source, wsId, nxId, uniqueId, reqDeps) = ReadSingleModMeta(subDir, id, state);
                 if (wsId is > 0 and ulong validWs) wsIds.Add(validWs);
                 bool on = !state.DisabledIds.Contains(id);
-                items.Add(new SteaMuxUnifiedModItem(id, name, source, version, on, null, wsId, nxId));
+                if (on)
+                {
+                    activeUniqueIds.Add(id);
+                    if (!string.IsNullOrWhiteSpace(uniqueId)) activeUniqueIds.Add(uniqueId);
+                }
+                rawMods.Add((id, name, version, source, wsId, nxId, uniqueId, reqDeps, on));
+            }
+
+            foreach (var m in rawMods)
+            {
+                string? warn = null;
+                if (state.MasterEnabled && m.On && m.RequiredDeps.Count > 0)
+                {
+                    var missing = m.RequiredDeps
+                        .Where(dep => !activeUniqueIds.Contains(dep) && !activeUniqueIds.Contains(SanitizeModId(dep)))
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .ToList();
+                    if (missing.Count > 0)
+                        warn = $"缺少前置依赖：{string.Join("、", missing)}";
+                }
+                items.Add(new SteaMuxUnifiedModItem(m.Id, m.Name, m.Source, m.Version, m.On, warn, m.WsId, m.NxId));
             }
         }
 
@@ -1366,10 +1395,16 @@ public sealed class SteaMuxMultiGameManager
     public (bool Ok, string DisplayName) ImportModZip(uint appId, string archivePath, string? sourceOverride, int? nexusModId = null)
     {
         EnsureIsolatedFolders(appId);
+        string modsFolder = GetModsFolder(appId);
+        RecoverInterruptedModsSwap(modsFolder);
+
         using var zip = ZipFile.OpenRead(archivePath);
         var entries = zip.Entries
             .Where(e => !string.IsNullOrEmpty(e.Name))
             .Select(e => (Entry: e, Norm: e.FullName.Replace('\\', '/').TrimStart('/')))
+            .Where(e => !e.Norm.StartsWith("__MACOSX/", StringComparison.OrdinalIgnoreCase)
+                && !e.Entry.Name.Equals(".DS_Store", StringComparison.OrdinalIgnoreCase)
+                && !e.Entry.Name.StartsWith("._", StringComparison.Ordinal))
             .ToList();
         if (entries.Count == 0)
             throw new System.IO.InvalidDataException("Mod 压缩包为空。");
@@ -1378,11 +1413,16 @@ public sealed class SteaMuxMultiGameManager
         string modName = fallbackName;
         string modVersion = "v1.0.0";
         string modId = SanitizeModId(fallbackName);
+        string rawUniqueId = modId;
         string stripPrefix = "";
+        var requiredDeps = new List<string>();
 
-        // Parse SMAPI or Brotato manifest.json if present, and flatten single outer wrapper folder so Mods/<ModId>/manifest.json sits directly at root!
+        // Parse SMAPI or Brotato manifest.json (with comment & trailing-comma support) and flatten outer wrapper folder!
         var manifestEntry = entries.FirstOrDefault(e =>
             string.Equals(System.IO.Path.GetFileName(e.Norm), "manifest.json", StringComparison.OrdinalIgnoreCase));
+        if (appId == 413150 && manifestEntry.Entry == null)
+            throw new System.IO.InvalidDataException("无效的星露谷模组压缩包：未找到 SMAPI manifest.json。");
+
         if (manifestEntry.Entry != null)
         {
             int slashIdx = manifestEntry.Norm.LastIndexOf('/');
@@ -1395,7 +1435,11 @@ public sealed class SteaMuxMultiGameManager
             try
             {
                 using var stream = manifestEntry.Entry.Open();
-                using var doc = JsonDocument.Parse(stream);
+                using var doc = JsonDocument.Parse(stream, new JsonDocumentOptions
+                {
+                    CommentHandling = JsonCommentHandling.Skip,
+                    AllowTrailingCommas = true,
+                });
                 var r = doc.RootElement;
                 if (r.TryGetProperty("Name", out var n) && n.GetString() is { Length: > 0 } ns) modName = ns;
                 else if (r.TryGetProperty("name", out var nl) && nl.GetString() is { Length: > 0 } nls) modName = nls;
@@ -1403,46 +1447,96 @@ public sealed class SteaMuxMultiGameManager
                 if (r.TryGetProperty("Version", out var v) && v.GetString() is { Length: > 0 } vs) modVersion = "v" + vs.TrimStart('v', 'V');
                 else if (r.TryGetProperty("version_number", out var vn) && vn.GetString() is { Length: > 0 } vns) modVersion = "v" + vns.TrimStart('v', 'V');
 
-                if (r.TryGetProperty("UniqueID", out var uid) && uid.GetString() is { Length: > 0 } uids) modId = SanitizeModId(uids);
+                string? parsedUid = r.TryGetProperty("UniqueID", out var uid) ? uid.GetString()?.Trim() : null;
+                if (appId == 413150 && string.IsNullOrWhiteSpace(parsedUid))
+                    throw new System.IO.InvalidDataException("无效的星露谷模组压缩包：manifest.json 缺少 UniqueID。");
+                if (!string.IsNullOrWhiteSpace(parsedUid))
+                {
+                    rawUniqueId = parsedUid;
+                    modId = SanitizeModId(parsedUid);
+                }
+
+                ExtractSmapiRequiredDependencies(r, requiredDeps);
+            }
+            catch (System.IO.InvalidDataException)
+            {
+                throw;
+            }
+            catch (Exception ex) when (appId == 413150)
+            {
+                throw new System.IO.InvalidDataException("无效的星露谷模组压缩包：manifest.json 格式已损坏。", ex);
             }
             catch { }
         }
 
-        string destDir = System.IO.Path.Combine(GetModsFolder(appId), modId);
+        string destDir = System.IO.Path.Combine(modsFolder, modId);
         string staging = destDir + ".staging";
         if (System.IO.Directory.Exists(staging)) System.IO.Directory.Delete(staging, recursive: true);
         System.IO.Directory.CreateDirectory(staging);
 
-        string rootFull = System.IO.Path.GetFullPath(staging) + System.IO.Path.DirectorySeparatorChar;
-        foreach (var (entry, norm) in entries)
+        try
         {
-            if (norm.Contains("..", StringComparison.Ordinal) || norm.Contains(':'))
-                throw new System.IO.InvalidDataException("Mod 压缩包包含越界路径。");
-            string rel = stripPrefix.Length > 0 && norm.StartsWith(stripPrefix, StringComparison.OrdinalIgnoreCase)
-                ? norm[stripPrefix.Length..]
-                : norm;
-            if (rel.Length == 0) continue;
-            string dest = System.IO.Path.GetFullPath(System.IO.Path.Combine(staging, rel));
-            if (!dest.StartsWith(rootFull, StringComparison.Ordinal))
-                throw new System.IO.InvalidDataException("Mod 压缩包包含越界路径。");
-            System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(dest)!);
-            entry.ExtractToFile(dest, overwrite: true);
+            string rootFull = System.IO.Path.GetFullPath(staging) + System.IO.Path.DirectorySeparatorChar;
+            int extractedFiles = 0;
+            foreach (var (entry, norm) in entries)
+            {
+                if (norm.Contains("..", StringComparison.Ordinal) || norm.Contains(':') || norm.Contains('\0'))
+                    throw new System.IO.InvalidDataException("Mod 压缩包包含越界路径。");
+                string rel = stripPrefix.Length > 0 && norm.StartsWith(stripPrefix, StringComparison.OrdinalIgnoreCase)
+                    ? norm[stripPrefix.Length..]
+                    : norm;
+                if (rel.Length == 0) continue;
+                string dest = System.IO.Path.GetFullPath(System.IO.Path.Combine(staging, rel));
+                if (!dest.StartsWith(rootFull, StringComparison.Ordinal))
+                    throw new System.IO.InvalidDataException("Mod 压缩包包含越界路径。");
+                System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(dest)!);
+                entry.ExtractToFile(dest, overwrite: true);
+                extractedFiles++;
+            }
+            if (extractedFiles == 0)
+                throw new System.IO.InvalidDataException("Mod 压缩包内没有可解压文件。");
+
+            var depsArr = new JsonArray();
+            foreach (string dep in requiredDeps) depsArr.Add(dep);
+            var metaObj = new JsonObject
+            {
+                ["name"] = modName,
+                ["version"] = modVersion,
+                ["source"] = sourceOverride ?? (appId == 413150 ? "Nexus Mods" : "本地导入"),
+                ["uniqueId"] = rawUniqueId,
+                ["requiredDependencies"] = depsArr,
+            };
+            if (nexusModId is > 0 and int nxId)
+                metaObj["nexusModId"] = nxId;
+            System.IO.File.WriteAllText(System.IO.Path.Combine(staging, ".steamux-mod.json"), metaObj.ToJsonString() + "\n");
+        }
+        catch
+        {
+            try { if (System.IO.Directory.Exists(staging)) System.IO.Directory.Delete(staging, recursive: true); } catch { }
+            throw;
         }
 
-        var metaObj = new JsonObject
+        string rollback = destDir + ".rollback";
+        if (System.IO.Directory.Exists(rollback))
+            System.IO.Directory.Delete(rollback, recursive: true);
+        bool hadExisting = System.IO.Directory.Exists(destDir);
+        if (hadExisting)
+            System.IO.Directory.Move(destDir, rollback);
+        try
         {
-            ["name"] = modName,
-            ["version"] = modVersion,
-            ["source"] = sourceOverride ?? (appId == 413150 ? "Nexus Mods" : "本地导入"),
-        };
-        if (nexusModId is > 0 and int nxId)
-            metaObj["nexusModId"] = nxId;
-        System.IO.File.WriteAllText(System.IO.Path.Combine(staging, ".steamux-mod.json"), metaObj.ToJsonString() + "\n");
+            System.IO.Directory.Move(staging, destDir);
+        }
+        catch
+        {
+            try { if (System.IO.Directory.Exists(staging)) System.IO.Directory.Delete(staging, recursive: true); } catch { }
+            if (hadExisting && System.IO.Directory.Exists(rollback) && !System.IO.Directory.Exists(destDir))
+                System.IO.Directory.Move(rollback, destDir);
+            throw;
+        }
+        if (System.IO.Directory.Exists(rollback))
+            System.IO.Directory.Delete(rollback, recursive: true);
 
-        if (System.IO.Directory.Exists(destDir)) System.IO.Directory.Delete(destDir, recursive: true);
-        System.IO.Directory.Move(staging, destDir);
-
-        // Auto-enable both the newly installed mod AND MasterEnabled so one-tap install is ready to play out-of-the-box!
+        // Auto-enable both the newly installed mod AND MasterEnabled so one-tap install is ready out-of-the-box!
         var state = LoadModsSettings(appId);
         state.MasterEnabled = true;
         state.DisabledIds.Remove(modId);
@@ -2000,7 +2094,63 @@ public sealed class SteaMuxMultiGameManager
         WriteJsonAtomically(System.IO.Path.Combine(GetGameRoot(appId), ModsSettingsFile), obj);
     }
 
-    private static (string Name, string Version, string Source, ulong? WorkshopId, int? NexusModId) ReadSingleModMeta(
+    private static void RecoverInterruptedModsSwap(string modsFolder)
+    {
+        if (!System.IO.Directory.Exists(modsFolder)) return;
+        foreach (string dir in System.IO.Directory.EnumerateDirectories(modsFolder).ToList())
+        {
+            string name = System.IO.Path.GetFileName(dir);
+            if (name.EndsWith(".staging", StringComparison.OrdinalIgnoreCase))
+            {
+                try { System.IO.Directory.Delete(dir, recursive: true); } catch { }
+            }
+            else if (name.EndsWith(".rollback", StringComparison.OrdinalIgnoreCase))
+            {
+                string livePath = dir[..^".rollback".Length];
+                if (!System.IO.Directory.Exists(livePath))
+                {
+                    try { System.IO.Directory.Move(dir, livePath); } catch { }
+                }
+                else
+                {
+                    try { System.IO.Directory.Delete(dir, recursive: true); } catch { }
+                }
+            }
+        }
+    }
+
+    private static void ExtractSmapiRequiredDependencies(JsonElement root, List<string> outRequired)
+    {
+        static bool IsSmapiLoaderId(string id) =>
+            id.Equals("SMAPI", StringComparison.OrdinalIgnoreCase) ||
+            id.Equals("Pathoschild.SMAPI", StringComparison.OrdinalIgnoreCase);
+
+        if (root.TryGetProperty("ContentPackFor", out var cp) && cp.ValueKind == JsonValueKind.Object)
+        {
+            if (cp.TryGetProperty("UniqueID", out var cpUid) && cpUid.GetString()?.Trim() is { Length: > 0 } cpId && !IsSmapiLoaderId(cpId))
+                outRequired.Add(cpId);
+        }
+
+        if (root.TryGetProperty("Dependencies", out var deps) && deps.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var dep in deps.EnumerateArray())
+            {
+                if (dep.ValueKind != JsonValueKind.Object) continue;
+                string? depUid = dep.TryGetProperty("UniqueID", out var u) ? u.GetString()?.Trim() : null;
+                if (string.IsNullOrWhiteSpace(depUid) || IsSmapiLoaderId(depUid)) continue;
+
+                // Per SMAPI manifest specification, IsRequired defaults to true when omitted!
+                bool isRequired = true;
+                if (dep.TryGetProperty("IsRequired", out var reqProp) && reqProp.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                    isRequired = reqProp.GetBoolean();
+
+                if (isRequired && !outRequired.Contains(depUid, StringComparer.OrdinalIgnoreCase))
+                    outRequired.Add(depUid);
+            }
+        }
+    }
+
+    private static (string Name, string Version, string Source, ulong? WorkshopId, int? NexusModId, string UniqueId, IReadOnlyList<string> RequiredDeps) ReadSingleModMeta(
         string modFolder,
         string fallbackId,
         MultiGameModsState state)
@@ -2009,6 +2159,8 @@ public sealed class SteaMuxMultiGameManager
         string name = fallbackId;
         string ver = "v1.0.0";
         string src = "本地导入";
+        string uniqueId = fallbackId;
+        var reqDeps = new List<string>();
         ulong? wsId = state.WorkshopRecords.TryGetValue(fallbackId, out var rec) ? rec.ItemId : null;
         int? nxId = null;
 
@@ -2021,14 +2173,42 @@ public sealed class SteaMuxMultiGameManager
                 if (r.TryGetProperty("name", out var n) && n.GetString() is { Length: > 0 } ns) name = ns;
                 if (r.TryGetProperty("version", out var v) && v.GetString() is { Length: > 0 } vs) ver = vs;
                 if (r.TryGetProperty("source", out var s) && s.GetString() is { Length: > 0 } ss) src = ss;
+                if (r.TryGetProperty("uniqueId", out var uid) && uid.GetString() is { Length: > 0 } uids) uniqueId = uids;
                 if (r.TryGetProperty("workshopId", out var w) && ulong.TryParse(w.GetString(), CultureInfo.InvariantCulture, out ulong wu) && wu > 0)
                     wsId = wu;
                 if (r.TryGetProperty("nexusModId", out var nx) && nx.TryGetInt32(out int nxi) && nxi > 0)
                     nxId = nxi;
+                if (r.TryGetProperty("requiredDependencies", out var rd) && rd.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var el in rd.EnumerateArray())
+                    {
+                        if (el.GetString()?.Trim() is { Length: > 0 } d && !reqDeps.Contains(d, StringComparer.OrdinalIgnoreCase))
+                            reqDeps.Add(d);
+                    }
+                }
             }
             catch { }
         }
-        return (name, ver, src, wsId, nxId);
+
+        string manifestPath = System.IO.Path.Combine(modFolder, "manifest.json");
+        if (reqDeps.Count == 0 && System.IO.File.Exists(manifestPath))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(System.IO.File.ReadAllText(manifestPath), new JsonDocumentOptions
+                {
+                    CommentHandling = JsonCommentHandling.Skip,
+                    AllowTrailingCommas = true,
+                });
+                var r = doc.RootElement;
+                if (r.TryGetProperty("UniqueID", out var uid) && uid.GetString()?.Trim() is { Length: > 0 } uids)
+                    uniqueId = uids;
+                ExtractSmapiRequiredDependencies(r, reqDeps);
+            }
+            catch { }
+        }
+
+        return (name, ver, src, wsId, nxId, uniqueId, reqDeps);
     }
 
     private static string SanitizeModId(string raw)

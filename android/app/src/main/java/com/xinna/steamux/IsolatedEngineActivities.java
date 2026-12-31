@@ -93,6 +93,14 @@ public final class IsolatedEngineActivities {
             root.setGravity(Gravity.CENTER);
             root.setBackgroundColor(0xFF070B12);
             root.setPadding(pad, pad, pad, pad);
+            root.setOnApplyWindowInsetsListener((v, insets) -> {
+                int top = insets.getSystemWindowInsetTop();
+                int bottom = insets.getSystemWindowInsetBottom();
+                int left = insets.getSystemWindowInsetLeft();
+                int right = insets.getSystemWindowInsetRight();
+                v.setPadding(pad + left, pad + top, pad + right, pad + bottom);
+                return insets;
+            });
 
             LinearLayout card = new LinearLayout(this);
             card.setHapticFeedbackEnabled(false);
