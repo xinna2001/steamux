@@ -1177,11 +1177,12 @@ public sealed partial class SteaMuxHall : Control
             var startStack = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
             startStack.AddThemeConstantOverride("separation", 16);
 
+            bool pendingDl = !installed && _launcher.HallHasAppPendingDownload(game.AppId);
             string primaryCtaText = game.InProcessNativeReady
-                ? "开始游戏"
-                : (installed ? "查看合包与导出" : "下载游戏文件");
+                ? (pendingDl ? "继续下载" : "开始游戏")
+                : (installed ? "查看合包与导出" : (pendingDl ? "继续下载游戏文件" : "下载游戏文件"));
             var primaryCtaIcon = game.InProcessNativeReady
-                ? SteaMuxIconKind.Play
+                ? (pendingDl ? SteaMuxIconKind.Download : SteaMuxIconKind.Play)
                 : (installed ? SteaMuxIconKind.ExportShare : SteaMuxIconKind.Download);
 
             startStack.AddChild(MakeFullPrimaryButton(
@@ -1204,7 +1205,10 @@ public sealed partial class SteaMuxHall : Control
             }
             else if (!installed)
             {
-                var hintLbl = MakeLabel("想接着电脑进度玩？在「导入与设置」下载存档", 28, InkSecondary);
+                string spireHint = pendingDl
+                    ? "游戏本体尚未下载完成，本机存档已保留，请继续下载后再游玩"
+                    : "想接着电脑进度玩？在「导入与设置」下载存档";
+                var hintLbl = MakeLabel(spireHint, 28, InkSecondary);
                 hintLbl.HorizontalAlignment = HorizontalAlignment.Center;
                 startStack.AddChild(hintLbl);
             }
@@ -2763,15 +2767,20 @@ public sealed partial class SteaMuxHall : Control
         PresentSheet();
     }
 
-    public void OpenQueryFailureRetrySheet(uint appId, string reason, Action onRetry)
+    public void OpenQueryFailureRetrySheet(uint appId, string reason, Action onRetry, bool incompleteDownloadPending = false)
     {
         CloseSheet();
         var game = SteaMuxCatalog.Find(appId);
-        _sheetContent.AddChild(MakeSheetHeader(
-            "暂时无法完成 Steam 核验",
-            $"连接《{game.TitleZh}》授权或清单节点时出现网络波动，现有本机游戏与存档均未改动。"));
+        string headerTitle = incompleteDownloadPending
+            ? "下载连接中断（待重新核验续传）"
+            : "暂时无法完成 Steam 核验";
+        string headerSub = incompleteDownloadPending
+            ? $"《{game.TitleZh}》游戏本体尚未下载完成，本机存档已保留。请继续下载完成后再游玩。"
+            : $"连接《{game.TitleZh}》授权或清单节点时出现网络波动，现有本机游戏与存档均未改动。";
+        string primaryLabel = incompleteDownloadPending ? "继续下载" : "重试连接";
+        _sheetContent.AddChild(MakeSheetHeader(headerTitle, headerSub));
         _sheetContent.AddChild(MakeLabel(reason, 28, Amber, wrap: true));
-        _sheetContent.AddChild(MakeSheetPrimaryButton("重试连接", () =>
+        _sheetContent.AddChild(MakeSheetPrimaryButton(primaryLabel, () =>
         {
             CloseSheet();
             onRetry();

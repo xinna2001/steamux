@@ -985,9 +985,10 @@ public class AndroidFullRegressionRunner {
             }
         }
 
-        // 2. Nested DLC/Brotato_Abyssal_Terrors.pck preserved across subsequent base-only Brotato.pck re-import!
+        // 2. Nested DLC/Brotato_Abyssal_Terrors.pck preserved at its EXACT original path across subsequent base-only Brotato.pck re-import!
         Context nestedCtx = new Context(new File(base, "nested_dlc"));
         SteaMuxCatalogAndStore nestedStore = new SteaMuxCatalogAndStore(nestedCtx);
+        File nestedDepot = new File(nestedStore.gameRoot(SteaMuxCatalogAndStore.APP_BROTATO), "depot");
         Map<String, byte[]> first = new LinkedHashMap<>();
         first.put("Brotato.pck", g35);
         first.put("DLC/Brotato_Abyssal_Terrors.pck", g35);
@@ -995,8 +996,59 @@ public class AndroidFullRegressionRunner {
         Map<String, byte[]> second = new LinkedHashMap<>();
         second.put("Brotato.pck", g35);
         nestedStore.importGameZip(SteaMuxCatalogAndStore.APP_BROTATO, Uri.fromFile(makeZip(new File(base, "nested_2.zip"), second)));
-        if (nestedStore.readMergedDlcs(SteaMuxCatalogAndStore.APP_BROTATO).size() != 1) {
-            throw new AssertionError("Nested DLC was lost on Android base reimport!");
+        if (nestedStore.readMergedDlcs(SteaMuxCatalogAndStore.APP_BROTATO).size() != 1
+                || !new File(nestedDepot, "DLC/Brotato_Abyssal_Terrors.pck").isFile()
+                || new File(nestedDepot, "Brotato_Abyssal_Terrors.pck").exists()) {
+            throw new AssertionError("Nested DLC was lost or duplicated at root on Android base reimport!");
+        }
+
+        // 3. RC6: Atomic commit of multiple valid DLCs + manifest (normal, second target read-only, manifest read-only)!
+        byte[] g35v2 = validGodotPck(1, 3, 5, 4);
+        for (String wmode : new String[]{"normal", "second_ro", "manifest_ro"}) {
+            Context wctx = new Context(new File(base, "dlc_tx_" + wmode));
+            SteaMuxCatalogAndStore wstore = new SteaMuxCatalogAndStore(wctx);
+            Map<String, byte[]> wseed = new LinkedHashMap<>();
+            wseed.put("Brotato.pck", g35);
+            wseed.put("BrotatoNewDawn.pck", g35);
+            wstore.importGameZip(SteaMuxCatalogAndStore.APP_BROTATO, Uri.fromFile(makeZip(new File(base, wmode + "_seed.zip"), wseed)));
+            File wdepot = new File(wstore.gameRoot(SteaMuxCatalogAndStore.APP_BROTATO), "depot");
+            File one = new File(wdepot, "BrotatoAbyssalTerrors.pck");
+            File two = new File(wdepot, "BrotatoNewDawn.pck");
+            File mf = new File(wdepot, SteaMuxCatalogAndStore.MERGED_DLC_MANIFEST_NAME);
+            byte[] oldMf = Files.readAllBytes(mf.toPath());
+
+            Map<String, byte[]> wupd = new LinkedHashMap<>();
+            wupd.put("BrotatoAbyssalTerrors.pck", g35v2);
+            wupd.put("BrotatoNewDawn.pck", g35v2);
+            File updZip = makeZip(new File(base, wmode + "_upd.zip"), wupd);
+
+            File blocked = "second_ro".equals(wmode) ? two : ("manifest_ro".equals(wmode) ? mf : null);
+            if (blocked != null && (!blocked.setWritable(false, false) || blocked.canWrite())) {
+                continue; // skip read-only check if running as root
+            }
+            boolean wrejected = false;
+            String wreply = "";
+            try {
+                wreply = wstore.importBrotatoDlcArchive(Uri.fromFile(updZip));
+            } catch (IOException expected) {
+                wrejected = true;
+            } finally {
+                if (blocked != null) blocked.setWritable(true, true);
+            }
+            if ("normal".equals(wmode)) {
+                if (wrejected || !one.isFile() || !Arrays.equals(Files.readAllBytes(one.toPath()), g35v2)
+                        || !Arrays.equals(Files.readAllBytes(two.toPath()), g35v2)
+                        || !Files.readString(mf.toPath()).contains("BrotatoAbyssalTerrors.pck")
+                        || !wreply.contains("本次合并 2 个 DLC")) {
+                    throw new AssertionError("Normal 2-DLC atomic commit failed: " + wreply);
+                }
+            } else {
+                if (!wrejected || one.exists()
+                        || !Arrays.equals(Files.readAllBytes(two.toPath()), g35)
+                        || !Arrays.equals(Files.readAllBytes(mf.toPath()), oldMf)) {
+                    throw new AssertionError("Read-only failure in " + wmode + " did not roll back byte-for-byte!");
+                }
+            }
         }
         System.out.println("rc5_brotato_pck_and_mixed_dlc=PASS");
     }
@@ -1879,9 +1931,11 @@ using System.Text.Json.Nodes;
 bool allPassed = true;
 foreach (string mode in new[] {
     "normal", "cancel_download", "download_error", "prepare_refused", "mount_failed",
-    "cancel_prepare", "low_cancel", "low_confirm", "low_confirm_error", "no_space"
+    "cancel_prepare", "low_cancel", "low_confirm", "low_confirm_error", "low_confirm_cancel", "no_space"
 }) {
     State.Mode = mode;
+    State.Played = false;
+    State.ObservedRetry = null;
     var dir = Path.Combine(Directory.GetCurrentDirectory(), mode);
     string root = Path.Combine(dir, "game");
     Directory.CreateDirectory(root);
@@ -1911,16 +1965,28 @@ foreach (string mode in new[] {
     bool modeOk = mode switch {
         "normal" => !old && !rollback && step == SetupStep.Reopen && installed,
         "cancel_download" => old && !rollback && stagedPending && step == SetupStep.None && installed && !ui.ToastIsError,
-        "download_error" => old && !rollback && stagedPending && step == SetupStep.None && installed && ui.RetryOpened && ui.Toast.Contains("injected connection drop"),
+        "download_error" => old && !rollback && stagedPending && step == SetupStep.None && installed && ui.RetryOpened && !ui.RetryIncompleteFlag && ui.Toast.Contains("injected connection drop"),
         "prepare_refused" => old && !rollback && step == SetupStep.None && installed && ui.Toast.Contains("injected preparation failure"),
         "mount_failed" => old && !rollback && step == SetupStep.None && installed && ui.Toast.Contains("挂载校验未通过"),
         "cancel_prepare" => old && !rollback && step == SetupStep.None && installed && !ui.ToastIsError,
         "low_cancel" => old && !rollback && !livePending && step == SetupStep.None && installed && !ui.ToastIsError && !ui.Toast.Contains("待确认覆盖更新"),
         "low_confirm" => !old && !rollback && !livePending && step == SetupStep.Reopen && installed && !ui.Toast.Contains("待确认覆盖更新"),
-        "low_confirm_error" => livePending && step == SetupStep.None && ui.RetryOpened && ui.Toast.Contains("injected connection drop") && !ui.Toast.Contains("待确认覆盖更新"),
+        "low_confirm_error" => livePending && !installed && step == SetupStep.None && ui.RetryOpened && ui.RetryIncompleteFlag && ui.Toast.Contains("injected connection drop") && !ui.Toast.Contains("待确认覆盖更新"),
+        "low_confirm_cancel" => livePending && !installed && step == SetupStep.None && !ui.ToastIsError && ui.Toast.Contains("游戏本体尚未下载完成") && !ui.Toast.Contains("未改动现有可玩版本"),
         "no_space" => old && !rollback && step == SetupStep.None && installed && ui.SpaceSheetOpened,
         _ => false,
     };
+
+    if (mode is "download_error" or "low_confirm_error") {
+        if (mode == "low_confirm_error") DeviceStorage.Available = 1000; // reflects freed old build bytes on disk
+        State.Mode = "retry_resume_ok";
+        ui.RetryAction!();
+        if (State.ObservedRetry == null) modeOk = false;
+        else await State.ObservedRetry;
+        if (State.Played || File.Exists(root + ".staging.download.json") || File.Exists(root + ".download.json") || l._view.Step != SetupStep.Reopen)
+            modeOk = false;
+    }
+
     if (File.ReadAllText(save) != "unchanged") modeOk = false;
     Console.WriteLine($"{mode}: old={old} rollback={rollback} step={step} installed={installed} retry={ui.RetryOpened} toast={ui.Toast} {(modeOk ? "PASS" : "FAIL")}");
     allPassed &= modeOk;
@@ -1929,8 +1995,10 @@ return allPassed ? 0 : 1;
 
 static class State {
     public static string Mode = "", Target = "", OldMarker = "";
-    public static bool SheetOpenedCleanly = true;
+    public static bool SheetOpenedCleanly = true, Played = false;
     public static Action Cancel = null!;
+    public static Task<string?>? ObservedRetry;
+    public static void FireAndForget(this Task<string?> task, string tag) => ObservedRetry = task;
     public static void FireAndForget(this Task task, string tag) => _ = task;
 }
 class Launcher {
@@ -1958,8 +2026,8 @@ class Launcher {
     void AddChild(Ui c) {} void MoveChild(Ui c, int i) {}
     Task WarmShadersAsync(CancellationToken t) => Task.CompletedTask;
     bool ShouldAskBeforeCellular() => false;
-    void Play() => throw new NotSupportedException();
-    void HallPrimaryPlayOrDownload(uint id, bool cellularConfirmed) {}
+    void Play() => State.Played = true;
+    void HallPrimaryPlayOrDownload(uint id, bool cellularConfirmed) { if (HallIsAppInstalled(id)) Play(); }
     void CreatePreUpdateBackupFailClosed(uint id) {}
     Task<(bool, string, bool)> HallInstallWorkshopItemCoreAsync(uint a, ulong b, CancellationToken t) => throw new NotSupportedException();
     Task<string?> HallRunDownloadMultiGameAsync(uint id, string? forceBranch, bool showReadySheetAfter, bool quietSuccess) => throw new NotSupportedException();
@@ -1968,7 +2036,8 @@ class Launcher {
 class Ui {
     public SetupStep Step; public bool Visible;
     public string CurrentAccountKey = "", Toast = "-";
-    public bool ToastIsError, RetryOpened, SpaceSheetOpened;
+    public bool ToastIsError, RetryOpened, RetryIncompleteFlag, SpaceSheetOpened;
+    public Action? RetryAction;
     public object Connection => this;
     public Task ConnectAndVerifyAsync(CancellationToken t) => Task.CompletedTask;
     public Task<Builds> ReadBuildsAsync(CancellationToken t) => Task.FromResult(new Builds());
@@ -1985,7 +2054,11 @@ class Ui {
     public void CloseSheet() {}
     public void OpenNotOwnedSheet(uint id) {}
     public void OpenInsufficientSpaceSheet(uint id, string t) { SpaceSheetOpened = true; }
-    public void OpenQueryFailureRetrySheet(uint id, string t, Action retry) { RetryOpened = true; }
+    public void OpenQueryFailureRetrySheet(uint id, string t, Action retry, bool incompleteDownloadPending = false) {
+        RetryOpened = true;
+        RetryIncompleteFlag = incompleteDownloadPending;
+        RetryAction = retry;
+    }
     public void Rebuild() {} public void Hide() {} public Ui? GetParent() => null;
     public bool IsInstalled(uint id) => false;
 }
@@ -2046,7 +2119,7 @@ public class DepotDownload(IDepotChunkSource source, IReadOnlyList<DepotFile> fi
     public Task<DepotDownloadResult> RunAsync(CancellationToken cancellationToken) {
         _ = source; string path = files.Single().Path; State.Target = Path.GetFileName(Path.GetDirectoryName(path))!;
         File.WriteAllBytes(path, new byte[100]); progress?.Invoke(100, 1000);
-        if (State.Mode == "cancel_download") { State.Cancel(); cancellationToken.ThrowIfCancellationRequested(); }
+        if (State.Mode is "cancel_download" or "low_confirm_cancel") { State.Cancel(); cancellationToken.ThrowIfCancellationRequested(); }
         if (State.Mode.EndsWith("error")) throw new IOException("injected connection drop");
         File.WriteAllBytes(path, new byte[1000]); progress?.Invoke(1000, 1000); return Task.FromResult(new DepotDownloadResult());
     }

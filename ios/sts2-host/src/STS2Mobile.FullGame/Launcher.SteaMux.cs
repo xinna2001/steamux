@@ -975,6 +975,8 @@ public partial class Launcher
         RefreshHall();
 
         bool hadInstalledPlayableGame = HallIsAppInstalled(2868840);
+        bool userConfirmedLowSpaceOverwrite = allowInPlaceOverwriteWhenLowSpace;
+        string? targetBranchForRetry = forceBranch;
         string liveGameFolder = ActiveGameFolder.TrimEnd(System.IO.Path.DirectorySeparatorChar);
         string stagedGameFolder = liveGameFolder + ".staging";
         bool swappedWithRollback = false;
@@ -1011,6 +1013,8 @@ public partial class Launcher
                 if (chosenCheck.Problem != GameVersionProblem.None)
                     throw new InvalidOperationException("当前 Steam 分支暂无可用构建。");
             }
+
+            targetBranchForRetry = forceBranch ?? chosenCheck.Build?.Branch;
 
             using var depot = await SteamDepot.OpenAsync(_login.Connection, SteamApp.Id, GameLayout.Depot,
                 chosenCheck.Build!.ManifestId, chosenCheck.Build.Branch, cts.Token);
@@ -1050,6 +1054,7 @@ public partial class Launcher
                     if (!confirmed)
                         throw new OperationCanceledException(cts.Token);
 
+                    userConfirmedLowSpaceOverwrite = true;
                     _hallDownloadingAppId = 2868840;
                     _hallDownloadCanPause = true;
                     UpdateInlineProgress(0.04, "正在准备覆盖更新", "已确认释放旧版空间，正在校验下载计划...");
@@ -1167,7 +1172,7 @@ public partial class Launcher
             {
                 string cancelNote = HallIsAppInstalled(2868840)
                     ? "已暂停更新下载，现有旧版仍可直接游玩，下次更新可断点续传"
-                    : "已暂停下载，下次点击开始游戏可断点续传";
+                    : "已暂停下载：游戏本体尚未下载完成，存档已保留，请继续下载后再游玩";
                 RefreshHall(cancelNote);
             }
             else
@@ -1206,10 +1211,22 @@ public partial class Launcher
             else
                 RefreshHall();
 
+            bool incompleteLocalGame = !HallIsAppInstalled(2868840) && _installer.Pending != null;
             if (error is SteaMuxInsufficientSpaceException)
+            {
                 _hall?.OpenInsufficientSpaceSheet(2868840, error.Message);
+            }
             else if (error is TimeoutException or System.IO.IOException)
-                _hall?.OpenQueryFailureRetrySheet(2868840, error.Message, () => HallPrimaryPlayOrDownload(2868840, cellularConfirmed: false));
+            {
+                string? retryBranch = targetBranchForRetry;
+                bool retryLowSpace = userConfirmedLowSpaceOverwrite;
+                _hall?.OpenQueryFailureRetrySheet(
+                    2868840,
+                    error.Message,
+                    () => HallRunDownloadSpire2Async(autoEnterAfter, retryBranch, quietSuccess: false, allowInPlaceOverwriteWhenLowSpace: retryLowSpace)
+                        .FireAndForget("Retry Spire 2 download"),
+                    incompleteDownloadPending: incompleteLocalGame);
+            }
             return error.Message;
         }
         finally
@@ -1332,12 +1349,23 @@ public partial class Launcher
         {
             _hallDownloadingAppId = null;
             if (!quietSuccess)
-            {
                 RefreshHall("下载未完成：" + error.Message, isError: true);
-                if (error is SteaMuxInsufficientSpaceException)
-                    _hall?.OpenInsufficientSpaceSheet(appId, error.Message);
-                else if (error is TimeoutException or System.IO.IOException)
-                    _hall?.OpenQueryFailureRetrySheet(appId, error.Message, () => HallPrimaryPlayOrDownload(appId, cellularConfirmed: false));
+            else
+                RefreshHall();
+
+            bool incompleteMulti = !MultiGames.IsInstalled(appId) && MultiGames.HasPartialDownload(appId);
+            if (error is SteaMuxInsufficientSpaceException)
+            {
+                _hall?.OpenInsufficientSpaceSheet(appId, error.Message);
+            }
+            else if (error is TimeoutException or System.IO.IOException)
+            {
+                _hall?.OpenQueryFailureRetrySheet(
+                    appId,
+                    error.Message,
+                    () => HallRunDownloadMultiGameAsync(appId, forceBranch, showReadySheetAfter, quietSuccess: false)
+                        .FireAndForget("Retry multi-game download"),
+                    incompleteDownloadPending: incompleteMulti);
             }
             return error.Message;
         }
@@ -2419,6 +2447,11 @@ public partial class Launcher
 
         if (cancelled && failures.Count == 0)
         {
+            if (doGame && !HallIsAppInstalled(plan.AppId))
+            {
+                RefreshHall("已暂停下载：游戏本体尚未下载完成，存档已保留，请继续下载后再游玩", isError: false);
+                return;
+            }
             string partialNote = succeeded.Count > 0 ? $"（已完成 {succeeded.Count} 项，游戏本体已停止）" : "（未改动现有可玩版本与存档）";
             RefreshHall("已取消更新" + partialNote, isError: false);
             return;

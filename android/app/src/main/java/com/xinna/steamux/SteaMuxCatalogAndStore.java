@@ -911,56 +911,213 @@ public final class SteaMuxCatalogAndStore {
      * games/1942280/depot/steamux-merged-dlcs.json.
      */
     public List<MergedDlcEntry> scanAndMergeBrotatoDlcs() {
+        try {
+            File dlcStaging = new File(gameRoot(APP_BROTATO), "dlc_staging");
+            return commitBrotatoDlcMergeStrict(dlcStaging.isDirectory() ? dlcStaging : null);
+        } catch (Exception ignored) {
+            return readMergedDlcsWithoutRescan(APP_BROTATO);
+        }
+    }
+
+    /**
+     * Atomically validates and commits candidate Brotato DLC .pck files (if stagingSourceDir != null)
+     * together with games/1942280/depot/steamux-merged-dlcs.json as a single all-or-nothing transaction.
+     * Any write/permission/checksum failure rolls back targetDepot and manifest byte-for-byte and throws IOException.
+     */
+    private List<MergedDlcEntry> commitBrotatoDlcMergeStrict(File stagingSourceDir) throws java.io.IOException {
         File root = gameRoot(APP_BROTATO);
         File targetDepot = new File(root, "depot");
         if (!targetDepot.exists() && hasAnyFiles(new File(root, "game"))) {
             targetDepot = new File(root, "game");
         }
-        File dlcStaging = new File(root, "dlc_staging");
-        if (!targetDepot.isDirectory() && !dlcStaging.isDirectory()) {
+        boolean hasStaging = stagingSourceDir != null && stagingSourceDir.isDirectory();
+        if (!targetDepot.isDirectory() && !hasStaging) {
             return Collections.emptyList();
         }
 
-        List<File> searchDirs = new ArrayList<>();
-        if (targetDepot.isDirectory()) searchDirs.add(targetDepot);
-        if (dlcStaging.isDirectory()) searchDirs.add(dlcStaging);
+        File rollbackDepot = new File(root, "depot_dlc_tx_rb_" + System.nanoTime());
+        deleteRecursive(rollbackDepot);
+        boolean hadTargetDepot = targetDepot.exists();
+        try {
+            if (hadTargetDepot) {
+                copyDirectoryWithEmptyDirs(targetDepot, rollbackDepot);
+            }
+        } catch (Exception snapErr) {
+            deleteRecursive(rollbackDepot);
+            throw new java.io.IOException("无法创建 DLC 合并回滚快照：" + snapErr.getMessage(), snapErr);
+        }
 
-        Map<String, MergedDlcEntry> byName = new LinkedHashMap<>();
-        for (File dir : searchDirs) {
-            List<File> pcks = new ArrayList<>();
-            collectFilesBySuffix(dir, ".pck", pcks);
-            Collections.sort(pcks, Comparator.comparing(File::getName));
-            for (File pck : pcks) {
+        try {
+            if (!targetDepot.exists() && !targetDepot.mkdirs() && !targetDepot.isDirectory()) {
+                throw new java.io.IOException("无法创建目标 DLC 目录");
+            }
+            File manifestFile = new File(targetDepot, MERGED_DLC_MANIFEST_NAME);
+            Set<String> expectedStagedNames = new java.util.LinkedHashSet<>();
+
+            if (hasStaging) {
+                List<File> stagedPcks = new ArrayList<>();
+                collectFilesBySuffix(stagingSourceDir, ".pck", stagedPcks);
+                Collections.sort(stagedPcks, Comparator.comparing(File::getAbsolutePath));
+
+                String stagingPrefix = stagingSourceDir.getCanonicalPath() + File.separator;
+                List<File[]> copyPlan = new ArrayList<>();
+                for (File pck : stagedPcks) {
+                    String name = pck.getName();
+                    if (name.equalsIgnoreCase("Brotato.pck")) continue;
+                    if (!looksLikeBrotatoDlcPck(name)) {
+                        throw new java.io.IOException("无法识别的《土豆兄弟》DLC 扩展包文件名：" + name);
+                    }
+                    String check = inspectGodotPackSummary(pck, 3, 5);
+                    if (!check.contains("校验通过")) {
+                        throw new java.io.IOException("DLC 资源包校验未通过 (" + name + ")：" + check);
+                    }
+                    File existingMatch = findFirstFileNamed(targetDepot, name);
+                    File dest;
+                    if (existingMatch != null) {
+                        dest = existingMatch;
+                    } else {
+                        String pckCanon = pck.getCanonicalPath();
+                        String rel = pckCanon.startsWith(stagingPrefix)
+                                ? pckCanon.substring(stagingPrefix.length())
+                                : name;
+                        dest = new File(targetDepot, rel);
+                    }
+                    if (dest.exists() && !dest.canWrite()) {
+                        throw new java.io.IOException("目标 DLC 文件不可写：" + dest.getName());
+                    }
+                    copyPlan.add(new File[]{pck, dest});
+                    expectedStagedNames.add(name.toLowerCase(Locale.US));
+                }
+
+                if (!copyPlan.isEmpty() && manifestFile.exists() && !manifestFile.canWrite()) {
+                    throw new java.io.IOException("DLC 合包清单文件不可写：" + manifestFile.getName());
+                }
+
+                for (File[] pair : copyPlan) {
+                    File src = pair[0];
+                    File dst = pair[1];
+                    if (!src.getCanonicalPath().equals(dst.getCanonicalPath())) {
+                        copyFile(src, dst);
+                    }
+                    if (!dst.isFile() || dst.length() != src.length()) {
+                        throw new java.io.IOException("DLC 写入后长度校验不匹配：" + dst.getName());
+                    }
+                    String srcSha = SteaMuxSelfUpdater.sha256HexOfFile(src);
+                    String dstSha = SteaMuxSelfUpdater.sha256HexOfFile(dst);
+                    if (!srcSha.equalsIgnoreCase(dstSha)) {
+                        throw new java.io.IOException("DLC 写入后摘要校验不匹配：" + dst.getName());
+                    }
+                }
+            }
+
+            List<File> depotPcks = new ArrayList<>();
+            collectFilesBySuffix(targetDepot, ".pck", depotPcks);
+            Collections.sort(depotPcks, Comparator.comparing(File::getName));
+
+            Map<String, MergedDlcEntry> byName = new LinkedHashMap<>();
+            for (File pck : depotPcks) {
                 String name = pck.getName();
                 if (name.equalsIgnoreCase("Brotato.pck")) continue;
                 if (!looksLikeBrotatoDlcPck(name)) continue;
 
                 String check = inspectGodotPackSummary(pck, 3, 5);
-                if (!check.contains("校验通过")) continue;
+                if (!check.contains("校验通过")) {
+                    throw new java.io.IOException("仓库内 DLC 校验未通过 (" + name + ")：" + check);
+                }
+                int dlcAppId = inferBrotatoDlcAppId(name);
+                String titleZh = inferBrotatoDlcTitleZh(name, dlcAppId);
+                String sha = SteaMuxSelfUpdater.sha256HexOfFile(pck);
+                byName.put(name.toLowerCase(Locale.US), new MergedDlcEntry(
+                        dlcAppId, titleZh, name, pck.length(), sha, check));
+            }
 
-                targetDepot.mkdirs();
-                File dest = new File(targetDepot, name);
-                try {
-                    if (!pck.getCanonicalPath().equals(dest.getCanonicalPath())) {
-                        copyFile(pck, dest);
+            for (String reqName : expectedStagedNames) {
+                if (!byName.containsKey(reqName)) {
+                    throw new java.io.IOException("DLC 合包结果缺少新写入项：" + reqName);
+                }
+            }
+
+            List<MergedDlcEntry> list = new ArrayList<>(byName.values());
+            if (!list.isEmpty()) {
+                writeMergedDlcManifestStrict(targetDepot, APP_BROTATO, list);
+                List<MergedDlcEntry> verifiedManifest = readMergedDlcsWithoutRescan(APP_BROTATO);
+                Set<String> recordedNames = new HashSet<>();
+                for (MergedDlcEntry m : verifiedManifest) {
+                    recordedNames.add(m.fileName.toLowerCase(Locale.US));
+                }
+                for (MergedDlcEntry m : list) {
+                    if (!recordedNames.contains(m.fileName.toLowerCase(Locale.US))) {
+                        throw new java.io.IOException("DLC 清单写回校验缺失条目：" + m.fileName);
                     }
-                    int dlcAppId = inferBrotatoDlcAppId(name);
-                    String titleZh = inferBrotatoDlcTitleZh(name, dlcAppId);
-                    String sha = SteaMuxSelfUpdater.sha256HexOfFile(dest);
-                    byName.put(name.toLowerCase(Locale.US), new MergedDlcEntry(
-                            dlcAppId, titleZh, name, dest.length(), sha, check));
-                } catch (Exception ignored) {}
+                }
+            } else if (manifestFile.isFile()) {
+                if (!manifestFile.canWrite() || !manifestFile.delete()) {
+                    throw new java.io.IOException("无法移除过期的 DLC 合包清单");
+                }
+            }
+            return list;
+        } catch (Exception txErr) {
+            restoreDepotSnapshotExact(rollbackDepot, targetDepot, hadTargetDepot);
+            if (txErr instanceof java.io.IOException) {
+                throw (java.io.IOException) txErr;
+            }
+            throw new java.io.IOException("DLC 合包事务提交失败：" + txErr.getMessage(), txErr);
+        } finally {
+            deleteRecursive(rollbackDepot);
+        }
+    }
+
+    private static void restoreDepotSnapshotExact(File snapshotDir, File targetDir, boolean existedBefore) {
+        try {
+            if (!existedBefore || snapshotDir == null || !snapshotDir.isDirectory()) {
+                deleteRecursive(targetDir);
+                return;
+            }
+            pruneFilesNotInSnapshot(snapshotDir, targetDir);
+            restoreChangedFilesFromSnapshot(snapshotDir, targetDir);
+        } catch (Exception ignored) {}
+    }
+
+    private static void pruneFilesNotInSnapshot(File snapNode, File targetNode) {
+        if (targetNode == null || !targetNode.exists()) return;
+        if (!snapNode.exists()) {
+            deleteRecursive(targetNode);
+            return;
+        }
+        if (targetNode.isDirectory() != snapNode.isDirectory()) {
+            deleteRecursive(targetNode);
+            return;
+        }
+        if (targetNode.isDirectory()) {
+            File[] children = targetNode.listFiles();
+            if (children != null) {
+                for (File child : children) {
+                    pruneFilesNotInSnapshot(new File(snapNode, child.getName()), child);
+                }
             }
         }
+    }
 
-        List<MergedDlcEntry> list = new ArrayList<>(byName.values());
-        File existingManifest = new File(targetDepot, MERGED_DLC_MANIFEST_NAME);
-        if (!list.isEmpty()) {
-            writeMergedDlcManifest(targetDepot, APP_BROTATO, list);
-        } else if (existingManifest.isFile()) {
-            existingManifest.delete();
+    private static void restoreChangedFilesFromSnapshot(File snapNode, File targetNode) throws Exception {
+        if (snapNode.isDirectory()) {
+            if (!targetNode.exists()) targetNode.mkdirs();
+            File[] children = snapNode.listFiles();
+            if (children != null) {
+                for (File child : children) {
+                    restoreChangedFilesFromSnapshot(child, new File(targetNode, child.getName()));
+                }
+            }
+            return;
         }
-        return list;
+        if (targetNode.isFile() && targetNode.length() == snapNode.length()) {
+            byte[] a = readAllBytesBounded(snapNode, 256 * 1024 * 1024);
+            byte[] b = readAllBytesBounded(targetNode, 256 * 1024 * 1024);
+            if (Arrays.equals(a, b)) {
+                return;
+            }
+        }
+        copyFile(snapNode, targetNode);
+        targetNode.setLastModified(snapNode.lastModified());
     }
 
     public List<MergedDlcEntry> readMergedDlcs(int appId) {
@@ -984,6 +1141,14 @@ public final class SteaMuxCatalogAndStore {
             }
             return Collections.emptyList();
         }
+        return readMergedDlcsWithoutRescan(appId);
+    }
+
+    private List<MergedDlcEntry> readMergedDlcsWithoutRescan(int appId) {
+        File depot = gameDepotDir(appId);
+        if (!depot.isDirectory()) return Collections.emptyList();
+        File manifestFile = new File(depot, MERGED_DLC_MANIFEST_NAME);
+        if (!manifestFile.isFile()) return Collections.emptyList();
         List<MergedDlcEntry> out = new ArrayList<>();
         try {
             JSONObject root = new JSONObject(readFileString(manifestFile));
@@ -1013,7 +1178,11 @@ public final class SteaMuxCatalogAndStore {
         return out;
     }
 
-    private void writeMergedDlcManifest(File depotDir, int parentAppId, List<MergedDlcEntry> entries) {
+    private void writeMergedDlcManifestStrict(File depotDir, int parentAppId, List<MergedDlcEntry> entries) throws java.io.IOException {
+        File manifestFile = new File(depotDir, MERGED_DLC_MANIFEST_NAME);
+        if (manifestFile.exists() && !manifestFile.canWrite()) {
+            throw new java.io.IOException("DLC 合包清单只读不可写：" + manifestFile.getName());
+        }
         try {
             JSONObject root = new JSONObject();
             root.put("parentAppId", parentAppId);
@@ -1030,8 +1199,11 @@ public final class SteaMuxCatalogAndStore {
                 arr.put(o);
             }
             root.put("mergedDlcs", arr);
-            writeFileString(new File(depotDir, MERGED_DLC_MANIFEST_NAME), root.toString(2));
-        } catch (Exception ignored) {}
+            writeFileString(manifestFile, root.toString(2));
+        } catch (Exception e) {
+            if (e instanceof java.io.IOException) throw (java.io.IOException) e;
+            throw new java.io.IOException("写入 DLC 合包清单失败：" + e.getMessage(), e);
+        }
     }
 
     private static boolean looksLikeBrotatoDlcPck(String fileName) {
@@ -2594,7 +2766,7 @@ public final class SteaMuxCatalogAndStore {
         if (additiveDlcOnly && appId == APP_BROTATO) {
             List<File> candidatePcks = new ArrayList<>();
             collectFilesBySuffix(staging, ".pck", candidatePcks);
-            List<String> validNewTitles = new ArrayList<>();
+            Set<String> incomingDlcNames = new java.util.LinkedHashSet<>();
             for (File pck : candidatePcks) {
                 String check = inspectGodotPackSummary(pck, 3, 5);
                 if (!check.contains("校验通过")) {
@@ -2607,15 +2779,25 @@ public final class SteaMuxCatalogAndStore {
                     deleteRecursive(staging);
                     throw new java.io.IOException("压缩包内包含无法识别的《土豆兄弟》扩展包文件名：" + nm);
                 }
-                validNewTitles.add(inferBrotatoDlcTitleZh(nm, inferBrotatoDlcAppId(nm)));
+                incomingDlcNames.add(nm.toLowerCase(Locale.US));
             }
-            if (validNewTitles.isEmpty()) {
+            if (incomingDlcNames.isEmpty()) {
                 deleteRecursive(staging);
                 throw new java.io.IOException("未在本次所选包中检测到有效的《土豆兄弟》Godot 3.5 DLC (.pck) 扩展包");
             }
-            List<MergedDlcEntry> merged = scanAndMergeBrotatoDlcs();
-            deleteRecursive(staging);
-            return "本次合并 " + validNewTitles.size() + " 个 DLC，当前共 " + merged.size() + " 个 DLC（" + joinDlcTitles(merged) + "）";
+            List<MergedDlcEntry> merged;
+            try {
+                merged = commitBrotatoDlcMergeStrict(staging);
+            } finally {
+                deleteRecursive(staging);
+            }
+            int actualWritten = 0;
+            for (MergedDlcEntry entry : merged) {
+                if (incomingDlcNames.contains(entry.fileName.toLowerCase(Locale.US))) {
+                    actualWritten++;
+                }
+            }
+            return "本次合并 " + actualWritten + " 个 DLC，当前共 " + merged.size() + " 个 DLC（" + joinDlcTitles(merged) + "）";
         }
 
         // Validate game-specific payload in staging BEFORE touching destDepot (including APP_STS2!)
@@ -2686,9 +2868,12 @@ public final class SteaMuxCatalogAndStore {
             File mainInStaging = findFirstFileNamed(staging, "Brotato.pck");
             if (mainInStaging == null) {
                 // Additive merge when importing a valid DLC-only archive on top of an existing valid Brotato depot!
-                copyDirectory(staging, destDepot);
-                deleteRecursive(staging);
-                List<MergedDlcEntry> dlcs = scanAndMergeBrotatoDlcs();
+                List<MergedDlcEntry> dlcs;
+                try {
+                    dlcs = commitBrotatoDlcMergeStrict(staging);
+                } finally {
+                    deleteRecursive(staging);
+                }
                 return "已合并更新 DLC 扩展包（当前共 " + dlcs.size() + " 个 DLC）";
             } else {
                 // Preserve any previously imported valid Brotato DLC .pck files in destDepot so importing DLC first
@@ -2714,7 +2899,7 @@ public final class SteaMuxCatalogAndStore {
 
         commitValidatedDepotSwap(staging, destDepot, appId);
         if (appId == APP_BROTATO) {
-            scanAndMergeBrotatoDlcs();
+            commitBrotatoDlcMergeStrict(null);
         }
 
         // Remove legacy v1.0.0 game/ folder if migrated to depot/
