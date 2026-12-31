@@ -671,7 +671,8 @@ public partial class Launcher : Control
     private Task StartCheckedEntryAsync()
     {
         if (NetworkNameCheck.Install(host => SteamNetworkPolicy.IsAllowedHost(host) || GameNetworkPolicy.IsAllowedHost(host) ||
-                PhoneRelayConnector.IsApprovedHost(host) || _entry?.GameCreated != true && SteamNetworkPolicy.IsCloudStorageHost(host)))
+                PhoneRelayConnector.IsApprovedHost(host) ||
+                _entry?.GameCreated != true && (SteamNetworkPolicy.IsCloudStorageHost(host) || SteaMuxNexusClient.IsAllowedNexusHost(host))))
             GD.Print("Network: .NET's name lookups and connections are checked from here on.");
         return _entry!.StartAsync();
     }

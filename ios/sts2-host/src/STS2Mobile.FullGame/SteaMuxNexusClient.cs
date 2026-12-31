@@ -12,7 +12,6 @@ using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
-using Godot;
 using STS2Mobile.Platform;
 
 namespace STS2Mobile.FullGame;
@@ -166,6 +165,15 @@ public sealed class SteaMuxNexusClient
         _ => ("slaythespire2", 7456),
     };
 
+    public static bool IsAllowedNexusHost(string? host)
+    {
+        if (string.IsNullOrWhiteSpace(host)) return false;
+        string low = host.Trim().ToLowerInvariant();
+        return low == "nexusmods.com"
+            || low.EndsWith(".nexusmods.com", StringComparison.Ordinal)
+            || low.EndsWith(".nexus-cdn.com", StringComparison.Ordinal);
+    }
+
     private static HttpClient CreateHttp(TimeSpan timeout, string? apiKey = null)
     {
         var handler = new SocketsHttpHandler
@@ -220,7 +228,7 @@ public sealed class SteaMuxNexusClient
 
         string authUrl = $"https://www.nexusmods.com/sso?id={Uri.EscapeDataString(ssoId)}&application=vortex";
         bool opened = false;
-        Callable.From(() =>
+        Godot.Callable.From(() =>
         {
             opened = AppAbout.OpenNexusWebFlow(authUrl, "登录并授权 Nexus Mods");
         }).CallDeferred();
@@ -258,7 +266,7 @@ public sealed class SteaMuxNexusClient
                     dataEl.TryGetProperty("api_key", out var keyEl) &&
                     keyEl.GetString() is { Length: > 10 } receivedKey)
                 {
-                    Callable.From(AppAbout.CloseNexusWebFlow).CallDeferred();
+                    Godot.Callable.From(AppAbout.CloseNexusWebFlow).CallDeferred();
                     onStatus?.Invoke("正在校验并保存 Nexus 授权凭据...");
                     return await ValidateAndSaveApiKeyAsync(receivedKey, ct).ConfigureAwait(false);
                 }
@@ -523,7 +531,7 @@ public sealed class SteaMuxNexusClient
         hideBusyWhileWebSheetOpen();
         bool sheetOpened = false;
         var openGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        Callable.From(() =>
+        Godot.Callable.From(() =>
         {
             sheetOpened = AppAbout.OpenNexusWebFlow(fileUrl, $"下载 · {mod.Name}");
             openGate.TrySetResult(sheetOpened);
