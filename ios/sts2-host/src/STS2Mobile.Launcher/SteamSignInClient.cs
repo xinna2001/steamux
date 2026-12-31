@@ -11,7 +11,7 @@ namespace STS2Mobile.Launcher;
 /// </summary>
 internal sealed class SteamSignInClient : IDisposable
 {
-    private static readonly TimeSpan PerNodeConnectTimeout = TimeSpan.FromSeconds(4.5);
+    private static readonly TimeSpan PerNodeConnectTimeout = TimeSpan.FromSeconds(2.8);
     private static readonly TimeSpan CallbackWait = TimeSpan.FromMilliseconds(80);
     private static readonly TimeSpan PumpStopTimeout = TimeSpan.FromSeconds(2);
     private readonly SteamClient _client = new(SteamClientConfiguration.Create());
@@ -56,7 +56,12 @@ internal sealed class SteamSignInClient : IDisposable
                 .ToList();
         }
 
-        int maxTries = Math.Min(5, Math.Max(1, candidates.Count));
+        if (candidates.Count == 0)
+        {
+            throw new TimeoutException("连不上 Steam，请检查网络。");
+        }
+
+        int maxTries = Math.Min(3, candidates.Count);
         Exception? lastErr = null;
 
         for (int i = 0; i < maxTries; i++)

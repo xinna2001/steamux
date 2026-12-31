@@ -121,6 +121,8 @@ public final class SteaMuxNexusClient {
             conn.setReadTimeout(9000);
             conn.setRequestProperty("apikey", key);
             conn.setRequestProperty("Accept", "application/json");
+            conn.setRequestProperty("Application-Name", "SteaMux");
+            conn.setRequestProperty("Application-Version", "1.0.1");
             conn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.1");
             int code = conn.getResponseCode();
             if (code == 401 || code == 403) {
@@ -178,6 +180,8 @@ public final class SteaMuxNexusClient {
             conn.setDoOutput(true);
             conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
             conn.setRequestProperty("Accept", "application/json");
+            conn.setRequestProperty("Application-Name", "SteaMux");
+            conn.setRequestProperty("Application-Version", "1.0.1");
             conn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.1");
             byte[] bodyBytes = payload.toString().getBytes(StandardCharsets.UTF_8);
             try (OutputStream os = conn.getOutputStream()) {

@@ -1,6 +1,8 @@
 # Third-Party Open-Source Notices
 
-SteaMux (`com.xinna.steamux`) is licensed under the MIT License and contains **zero copyrighted commercial game files, game assets, or proprietary audio/animation libraries**. Users authenticate with their own Steam account and download licensed game depots directly from Valve's official SteamPipe / Steam Cloud servers.
+SteaMux (`com.xinna.steamux`) is licensed under the MIT License and contains **zero copyrighted commercial game executables, game `.pck`/`.dll` data archives, or proprietary audio/animation libraries**. Users authenticate with their own Steam account and download licensed game depots directly from Valve's official SteamPipe / Steam Cloud servers.
+
+For offline library identification only, the launcher UI bundles 10 lightweight public store capsule/header preview JPEGs under `assets/store-art/` (~1.09 MB total). Game titles and store promotional artwork remain the property of their respective studios (*Slay the Spire 2* — Mega Crit; *Stardew Valley* — ConcernedApe; *Brotato* — Blobfish; *Card Survival: Fantasy Forest* — WinterSpring Games; *Don't Starve Together* — Klei Entertainment) and are not affiliated with or endorsing SteaMux.
 
 SteaMux builds upon architectural patterns, protocol specifications, and open-source concepts from the following MIT-licensed projects:
 

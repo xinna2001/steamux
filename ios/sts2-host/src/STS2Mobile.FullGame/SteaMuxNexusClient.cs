@@ -211,73 +211,195 @@ public sealed class SteaMuxNexusClient
         return (name, isPrem);
     }
 
+    public const string DefaultSsoApplicationSlug = "steamux";
+
+    public static string ResolveSsoApplicationSlug(string? explicitOverride = null)
+    {
+        string raw = (explicitOverride ?? Environment.GetEnvironmentVariable("STEAMUX_NEXUS_SSO_SLUG") ?? DefaultSsoApplicationSlug).Trim();
+        if (raw.Length == 0)
+            throw new InvalidOperationException("Nexus SSO 应用标识不能为空。");
+        if (string.Equals(raw, "vortex", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(raw, "modorganizer2", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException("禁止冒用其他第三方客户端的 Nexus SSO 应用标识。");
+        }
+        return raw;
+    }
+
+    public static string BuildSsoAuthorizeUrl(string ssoId, string? explicitSlugOverride = null)
+    {
+        string slug = ResolveSsoApplicationSlug(explicitSlugOverride);
+        return $"https://www.nexusmods.com/sso?id={Uri.EscapeDataString(ssoId)}&application={Uri.EscapeDataString(slug)}";
+    }
+
     /// <summary>
-    /// Official Nexus Mods SSO v2 WebSocket flow inside an embedded in-app WKWebView sheet:
-    /// opens https://www.nexusmods.com/sso?id=&lt;uuid&gt;&amp;application=vortex in-app, receives API key over wss://sso.nexusmods.com,
-    /// validates user profile, stores in iOS Keychain, and auto-closes the sheet!
+    /// Official Nexus Mods SSO v2 WebSocket flow using SteaMux's own application identifier:
+    /// - Never impersonates another application's SSO slug;
+    /// - Keeps a single continuous <see cref="ClientWebSocket.ReceiveAsync(ArraySegment{byte}, CancellationToken)"/> pending
+    ///   across sheet-dismissal poll ticks so idle waits (&gt; 900 ms / multi-minute user approval) NEVER abort the socket!
     /// </summary>
-    public async Task<(string UserName, bool IsPremium)> AuthorizeViaInAppSsoAsync(Action<string>? onStatus, CancellationToken ct)
+    public async Task<(string UserName, bool IsPremium)> AuthorizeViaInAppSsoAsync(
+        Action<string>? onStatus,
+        CancellationToken ct,
+        Uri? ssoEndpointOverride = null,
+        string? applicationSlugOverride = null,
+        Func<string, bool>? openWebFlowOverride = null,
+        Func<string>? pollWebFlowJsonOverride = null,
+        Action? closeWebFlowOverride = null,
+        Func<string, CancellationToken, Task<(string UserName, bool IsPremium)>>? validateApiKeyOverride = null)
     {
         string ssoId = Guid.NewGuid().ToString();
+        string authUrl = BuildSsoAuthorizeUrl(ssoId, applicationSlugOverride);
+        Uri ssoUri = ssoEndpointOverride ?? new Uri(SsoWssUrl);
+
         using var ws = new ClientWebSocket();
+        ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(25);
+        ws.Options.SetRequestHeader("Application-Name", "SteaMux");
+        ws.Options.SetRequestHeader("Application-Version", "1.0.1");
+
         onStatus?.Invoke("正在连接 Nexus 官方授权通道...");
-        await ws.ConnectAsync(new Uri(SsoWssUrl), ct).ConfigureAwait(false);
+        await ws.ConnectAsync(ssoUri, ct).ConfigureAwait(false);
 
         string handshake = $"{{\"id\":\"{ssoId}\",\"token\":null,\"protocol\":2}}";
-        await ws.SendAsync(Encoding.UTF8.GetBytes(handshake), WebSocketMessageType.Text, true, ct).ConfigureAwait(false);
+        await ws.SendAsync(new ArraySegment<byte>(Encoding.UTF8.GetBytes(handshake)), WebSocketMessageType.Text, true, ct).ConfigureAwait(false);
 
-        string authUrl = $"https://www.nexusmods.com/sso?id={Uri.EscapeDataString(ssoId)}&application=vortex";
         bool opened = false;
-        Godot.Callable.From(() =>
+        if (openWebFlowOverride != null)
         {
-            opened = AppAbout.OpenNexusWebFlow(authUrl, "登录并授权 Nexus Mods");
-        }).CallDeferred();
-
-        await Task.Delay(250, ct).ConfigureAwait(false);
-        onStatus?.Invoke("请在弹出的页面点击 Authorize 完成一键授权...");
-
-        var buf = new byte[8192];
-        var sb = new StringBuilder();
-        while (!ct.IsCancellationRequested && ws.State == WebSocketState.Open)
+            opened = openWebFlowOverride(authUrl);
+        }
+        else
         {
-            // Check if user manually dismissed the in-app web sheet
-            string webState = AppAbout.PollNexusWebFlowJson(consumeTerminal: false);
-            if (opened && webState.Contains("\"state\":\"cancelled\"", StringComparison.Ordinal))
-            {
-                AppAbout.PollNexusWebFlowJson(consumeTerminal: true);
-                throw new OperationCanceledException(ct);
-            }
-
-            using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            readCts.CancelAfter(TimeSpan.FromMilliseconds(900));
             try
             {
-                var res = await ws.ReceiveAsync(buf, readCts.Token).ConfigureAwait(false);
-                if (res.MessageType == WebSocketMessageType.Close) break;
-                sb.Append(Encoding.UTF8.GetString(buf, 0, res.Count));
-                if (!res.EndOfMessage) continue;
+                Godot.Callable.From(() =>
+                {
+                    opened = AppAbout.OpenNexusWebFlow(authUrl, "登录并授权 SteaMux");
+                }).CallDeferred();
+            }
+            catch
+            {
+                opened = false;
+            }
+            await Task.Delay(200, ct).ConfigureAwait(false);
+        }
+
+        onStatus?.Invoke("请在授权页面确认授权 SteaMux...");
+
+        using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var buf = new byte[8192];
+        var sb = new StringBuilder();
+        string? connectionToken = null;
+
+        // Keep ONE ReceiveAsync task alive across sheet-dismissal polls; cancelling a per-tick token would put ClientWebSocket into Aborted!
+        Task<WebSocketReceiveResult>? receiveTask = null;
+        try
+        {
+            while (!sessionCts.IsCancellationRequested && ws.State == WebSocketState.Open)
+            {
+                receiveTask ??= ws.ReceiveAsync(new ArraySegment<byte>(buf), sessionCts.Token);
+                var pollDelay = Task.Delay(250, sessionCts.Token);
+                var finished = await Task.WhenAny(receiveTask, pollDelay).ConfigureAwait(false);
+                if (finished != receiveTask)
+                {
+                    string webState = pollWebFlowJsonOverride != null
+                        ? pollWebFlowJsonOverride()
+                        : SafePollNexusWebFlowJson(consumeTerminal: false);
+                    if (opened && webState.Contains("\"state\":\"cancelled\"", StringComparison.Ordinal))
+                    {
+                        if (pollWebFlowJsonOverride == null)
+                            SafePollNexusWebFlowJson(consumeTerminal: true);
+                        sessionCts.Cancel();
+                        throw new OperationCanceledException(ct);
+                    }
+                    if (opened && webState.Contains("\"state\":\"error\"", StringComparison.Ordinal))
+                    {
+                        if (pollWebFlowJsonOverride == null)
+                            SafePollNexusWebFlowJson(consumeTerminal: true);
+                        throw new InvalidOperationException("连不上 Nexus Mods 授权页，请检查网络后重试。");
+                    }
+                    continue;
+                }
+
+                var res = await receiveTask.ConfigureAwait(false);
+                receiveTask = null;
+
+                if (res.MessageType == WebSocketMessageType.Close)
+                    break;
+
+                if (res.MessageType == WebSocketMessageType.Text && res.Count > 0)
+                    sb.Append(Encoding.UTF8.GetString(buf, 0, res.Count));
+
+                if (!res.EndOfMessage)
+                    continue;
 
                 string msg = sb.ToString();
                 sb.Clear();
+                if (string.IsNullOrWhiteSpace(msg))
+                    continue;
+
                 using var doc = JsonDocument.Parse(msg);
                 var root = doc.RootElement;
-                if (root.TryGetProperty("success", out var okEl) && okEl.ValueKind == JsonValueKind.True &&
-                    root.TryGetProperty("data", out var dataEl) &&
-                    dataEl.TryGetProperty("api_key", out var keyEl) &&
-                    keyEl.GetString() is { Length: > 10 } receivedKey)
+                bool ok = root.TryGetProperty("success", out var okEl) && okEl.ValueKind == JsonValueKind.True;
+                if (!ok)
                 {
-                    Godot.Callable.From(AppAbout.CloseNexusWebFlow).CallDeferred();
-                    onStatus?.Invoke("正在校验并保存 Nexus 授权凭据...");
-                    return await ValidateAndSaveApiKeyAsync(receivedKey, ct).ConfigureAwait(false);
+                    string rawErr = root.TryGetProperty("error", out var errEl) && errEl.ValueKind == JsonValueKind.String
+                        ? (errEl.GetString() ?? "")
+                        : "";
+                    throw new InvalidOperationException(rawErr.Length > 0
+                        ? $"Nexus 授权未完成：{rawErr}"
+                        : "Nexus 授权未通过，请重试或检查应用授权状态。");
+                }
+
+                if (root.TryGetProperty("data", out var dataEl) && dataEl.ValueKind == JsonValueKind.Object)
+                {
+                    if (dataEl.TryGetProperty("connection_token", out var tokEl) && tokEl.GetString() is { Length: > 0 } connTok)
+                    {
+                        connectionToken = connTok;
+                        _ = connectionToken;
+                    }
+                    if (dataEl.TryGetProperty("api_key", out var keyEl) && keyEl.GetString() is { Length: > 10 } receivedKey)
+                    {
+                        try
+                        {
+                            if (ws.State == WebSocketState.Open)
+                            {
+                                using var closeCts = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+                                await ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "authorized", closeCts.Token).ConfigureAwait(false);
+                            }
+                        }
+                        catch { }
+
+                        if (closeWebFlowOverride != null) closeWebFlowOverride();
+                        else SafeCloseNexusWebFlow();
+
+                        onStatus?.Invoke("正在校验并保存 Nexus 授权凭据...");
+                        return validateApiKeyOverride != null
+                            ? await validateApiKeyOverride(receivedKey, ct).ConfigureAwait(false)
+                            : await ValidateAndSaveApiKeyAsync(receivedKey, ct).ConfigureAwait(false);
+                    }
                 }
             }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-            {
-                // Poll loop tick so sheet dismissal is noticed promptly.
-            }
+        }
+        finally
+        {
+            sessionCts.Cancel();
         }
 
-        throw new InvalidOperationException("Nexus 授权通道已断开，请重试或粘贴 API Key。");
+        ct.ThrowIfCancellationRequested();
+        throw new InvalidOperationException("Nexus 授权通道已断开，可点击重试或直接在模组下载页登录下载。");
+    }
+
+    private static string SafePollNexusWebFlowJson(bool consumeTerminal)
+    {
+        try { return AppAbout.PollNexusWebFlowJson(consumeTerminal); }
+        catch { return "{\"state\":\"idle\"}"; }
+    }
+
+    private static void SafeCloseNexusWebFlow()
+    {
+        try { Godot.Callable.From(AppAbout.CloseNexusWebFlow).CallDeferred(); }
+        catch { }
     }
 
     public async Task<IReadOnlyList<SteaMuxNexusModEntry>> SearchModsAsync(uint appId, string query, CancellationToken ct)

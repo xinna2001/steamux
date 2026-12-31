@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Net.NetworkInformation;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Text.Json;
@@ -46,8 +47,10 @@ public sealed class PolicyServerListProvider : IServerListProvider
 
     private readonly SemaphoreSlim _gate = new(1, 1);
     private IReadOnlyList<ServerRecord> _servers = [];
+    private bool _lastProbeHadReachable;
     private SteamRouteProbeSummary? _lastProbe;
     private DateTime _lastProbeUtc;
+    private string _lastNetworkFingerprint = "";
 
     public DateTime LastServerListRefresh { get; private set; }
 
@@ -63,15 +66,41 @@ public sealed class PolicyServerListProvider : IServerListProvider
             .Where(IsReachable)
             .ToList();
 
+    private static string GetActiveNetworkFingerprint()
+    {
+        try
+        {
+            var activeIps = NetworkInterface.GetAllNetworkInterfaces()
+                .Where(ni => ni.OperationalStatus == OperationalStatus.Up &&
+                             ni.NetworkInterfaceType != NetworkInterfaceType.Loopback)
+                .SelectMany(ni => ni.GetIPProperties().UnicastAddresses)
+                .Where(ua => ua.Address.AddressFamily is AddressFamily.InterNetwork or AddressFamily.InterNetworkV6 &&
+                             !ua.Address.IsIPv6LinkLocal)
+                .Select(ua => ua.Address.ToString())
+                .OrderBy(s => s, StringComparer.Ordinal);
+            return string.Join("|", activeIps);
+        }
+        catch
+        {
+            return "unknown";
+        }
+    }
+
     public async Task<SteamRouteProbeSummary> ProbeAndRankAsync(CancellationToken cancellationToken = default, bool forceRefresh = false)
     {
-        if (!forceRefresh && _lastProbe is { ReachableCount: > 0 } cached && (DateTime.UtcNow - _lastProbeUtc) < TimeSpan.FromSeconds(25))
-            return cached;
+        cancellationToken.ThrowIfCancellationRequested();
 
         string? forcedMode = Environment.GetEnvironmentVariable("STEAMUX_TEST_FORCE_ROUTE_STATE");
         if (forcedMode == "unreachable")
         {
             var simFail = new SteamRouteProbeSummary(0, SeedEndpoints.Length, -1, "", true);
+            await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                _servers = [];
+                _lastProbeHadReachable = false;
+            }
+            finally { _gate.Release(); }
             _lastProbe = simFail;
             _lastProbeUtc = DateTime.UtcNow;
             return simFail;
@@ -79,9 +108,26 @@ public sealed class PolicyServerListProvider : IServerListProvider
         if (forcedMode == "slow")
         {
             var simSlow = new SteamRouteProbeSummary(2, SeedEndpoints.Length, 1480, "香港节点 1", true);
+            await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                _servers = CreateSeedRecords().Take(2).ToList();
+                _lastProbeHadReachable = true;
+                LastServerListRefresh = DateTime.UtcNow;
+            }
+            finally { _gate.Release(); }
             _lastProbe = simSlow;
             _lastProbeUtc = DateTime.UtcNow;
             return simSlow;
+        }
+
+        string netFp = GetActiveNetworkFingerprint();
+        if (!forceRefresh &&
+            _lastProbe is { ReachableCount: > 0 } cached &&
+            string.Equals(netFp, _lastNetworkFingerprint, StringComparison.Ordinal) &&
+            (DateTime.UtcNow - _lastProbeUtc) < TimeSpan.FromSeconds(2))
+        {
+            return cached;
         }
 
         var seedTargets = new List<(ServerRecord Record, string Label)>();
@@ -161,22 +207,17 @@ public sealed class PolicyServerListProvider : IServerListProvider
             .OrderBy(r => r.RttMs)
             .ToList();
 
-        var unreachable = allResults
-            .Where(r => r.RttMs < 0)
-            .Select(r => r.Record)
-            .ToList();
-
         int totalProbed = allResults.Count;
 
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var ordered = reachable.Select(r => r.Record).Concat(unreachable).ToList();
-            if (ordered.Count > 0)
-            {
-                _servers = ordered;
+            // Only keep verified reachable nodes in _servers! When all probes fail (offline), empty _servers
+            // prevents SteamSignInClient from burning 25 seconds timing out across dead endpoints.
+            _servers = reachable.Select(r => r.Record).ToList();
+            _lastProbeHadReachable = reachable.Count > 0;
+            if (_lastProbeHadReachable)
                 LastServerListRefresh = DateTime.UtcNow;
-            }
         }
         finally
         {
@@ -201,23 +242,25 @@ public sealed class PolicyServerListProvider : IServerListProvider
 
         _lastProbe = summary;
         _lastProbeUtc = DateTime.UtcNow;
+        _lastNetworkFingerprint = netFp;
         return summary;
     }
 
     public async Task<IReadOnlyList<ServerRecord>> GetRankedCandidatesAsync(CancellationToken cancellationToken = default)
     {
-        await ProbeAndRankAsync(cancellationToken).ConfigureAwait(false);
+        var summary = await ProbeAndRankAsync(cancellationToken).ConfigureAwait(false);
+        if (summary.AllUnreachable)
+            return [];
+
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (_servers.Count > 0)
-                return _servers.ToList();
+            return _lastProbeHadReachable ? _servers.ToList() : [];
         }
         finally
         {
             _gate.Release();
         }
-        return CreateSeedRecords();
     }
 
     public async Task<IEnumerable<ServerRecord>> FetchServerListAsync()

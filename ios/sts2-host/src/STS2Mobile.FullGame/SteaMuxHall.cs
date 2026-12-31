@@ -89,6 +89,7 @@ public sealed partial class SteaMuxHall : Control
     private float _safeTopInset = 76f;
     private float _safeBottomInset = 36f;
     private float _lastKeyboardPx = -1f;
+    private float _lastSheetContentMinY = -1f;
     private Vector2 _lastSheetCanvasSize = Vector2.Zero;
     private double _toastRemainingSec;
 
@@ -117,9 +118,12 @@ public sealed partial class SteaMuxHall : Control
     private ScrollContainer _sheetScroll = null!;
     private VBoxContainer _sheetContent = null!;
     private LineEdit? _authUserEdit;
+    private HBoxContainer? _authStatusRow;
     private Label? _authStatusLabel;
+    private Control? _authRetryPill;
     private VBoxContainer? _authGuardBox;
     private LineEdit? _authGuardEdit;
+    private Control? _authSubmitButton;
 
     // Full-screen busy overlay
     private Control _busyOverlay = null!;
@@ -525,6 +529,7 @@ public sealed partial class SteaMuxHall : Control
     {
         _sheetLayer.Visible = true;
         _lastKeyboardPx = -1f;
+        _lastSheetContentMinY = -1f;
         UpdateSheetKeyboardLayout(force: true);
         Callable.From(() =>
         {
@@ -545,28 +550,47 @@ public sealed partial class SteaMuxHall : Control
         float nativeKbPx = (float)(AppAbout.KeyboardBottomFraction() * canvas.Y);
         float kbPx = MathF.Max(0f, MathF.Max(nativeKbPx, godotKbPx));
 
-        if (!force && MathF.Abs(kbPx - _lastKeyboardPx) < 2f && canvas.DistanceTo(_lastSheetCanvasSize) < 2f)
-            return;
-
-        _lastKeyboardPx = kbPx;
-        _lastSheetCanvasSize = canvas;
-
         // 88% screen width on phones, capped cleanly on iPad / wide tablets
         float cardW = Math.Clamp(canvas.X * 0.88f, 640f, 940f);
         int sideMargin = Math.Max(28, (int)MathF.Round((canvas.X - cardW) * 0.5f));
-        float topBound = _safeTopInset + 22f;
-        float bottomInset = kbPx > 10f ? kbPx + 22f : _safeBottomInset + 28f;
-        float availH = MathF.Max(360f, canvas.Y - topBound - bottomInset);
+        float actualCardW = MathF.Max(480f, canvas.X - sideMargin * 2f);
+        float innerW = MathF.Max(400f, actualCardW - 80f);
+
+        // Assign exact wrapped width to _sheetContent BEFORE reading GetCombinedMinimumSize().Y so multi-line labels
+        // never measure at 0/narrow width (which previously inflated first-open height to 2009px)!
+        if (MathF.Abs(_sheetContent.CustomMinimumSize.X - innerW) > 0.5f)
+            _sheetContent.CustomMinimumSize = new Vector2(innerW, 0);
+        if (MathF.Abs(_sheetContent.Size.X - innerW) > 0.5f)
+            _sheetContent.Size = new Vector2(innerW, _sheetContent.Size.Y);
+
+        float contentMinY = _sheetContent.GetCombinedMinimumSize().Y;
+        if (!force &&
+            MathF.Abs(kbPx - _lastKeyboardPx) < 2f &&
+            canvas.DistanceTo(_lastSheetCanvasSize) < 2f &&
+            MathF.Abs(contentMinY - _lastSheetContentMinY) < 2f)
+        {
+            return;
+        }
+
+        _lastKeyboardPx = kbPx;
+        _lastSheetCanvasSize = canvas;
+        _lastSheetContentMinY = contentMinY;
+
+        float topBound = kbPx > 10f ? _safeTopInset + 10f : _safeTopInset + 22f;
+        float bottomInset = kbPx > 10f ? kbPx + 12f : _safeBottomInset + 28f;
+        float availH = MathF.Max(340f, canvas.Y - topBound - bottomInset);
 
         _sheetViewportBox.AddThemeConstantOverride("margin_left", sideMargin);
         _sheetViewportBox.AddThemeConstantOverride("margin_right", sideMargin);
         _sheetViewportBox.AddThemeConstantOverride("margin_top", (int)topBound);
         _sheetViewportBox.AddThemeConstantOverride("margin_bottom", (int)bottomInset);
 
-        float contentMinY = _sheetContent.GetCombinedMinimumSize().Y;
-        float maxInnerH = MathF.Max(260f, availH - 76f);
+        float maxInnerH = MathF.Max(240f, availH - 72f);
         float scrollH = contentMinY > 0f ? MathF.Min(contentMinY, maxInnerH) : 0f;
-        _sheetScroll.CustomMinimumSize = new Vector2(0, scrollH);
+        _sheetScroll.CustomMinimumSize = new Vector2(innerW, scrollH);
+        _sheetScroll.Size = new Vector2(innerW, scrollH);
+        _sheetPanel.CustomMinimumSize = Vector2.Zero;
+        _sheetPanel.Size = Vector2.Zero;
         _sheetPanel.ResetSize();
         _sheetAlign.QueueSort();
 
@@ -574,8 +598,20 @@ public sealed partial class SteaMuxHall : Control
         {
             Callable.From(() =>
             {
-                if (_sheetLayer.Visible && GodotObject.IsInstanceValid(focused))
-                    _sheetScroll.EnsureControlVisible(focused);
+                if (!_sheetLayer.Visible || !GodotObject.IsInstanceValid(focused)) return;
+                // When Steam Guard or password input is focused on compact screens (e.g. 50% keyboard),
+                // scroll so both the focused field and the primary submit button below it stay fully visible!
+                if (_authSubmitButton != null && GodotObject.IsInstanceValid(_authSubmitButton) &&
+                    (focused == _authGuardEdit || focused != _authUserEdit))
+                {
+                    float submitBottom = _authSubmitButton.Position.Y + _authSubmitButton.Size.Y;
+                    if (submitBottom - focused.Position.Y <= scrollH)
+                    {
+                        _sheetScroll.EnsureControlVisible(_authSubmitButton);
+                        return;
+                    }
+                }
+                _sheetScroll.EnsureControlVisible(focused);
             }).CallDeferred();
         }
     }
@@ -590,11 +626,17 @@ public sealed partial class SteaMuxHall : Control
         _isAuthSheetOpen = false;
         _isSelfUpdateSheetOpen = false;
         _sheetLayer.Visible = false;
+        _lastSheetContentMinY = -1f;
         _authUserEdit = null;
+        _authStatusRow = null;
         _authStatusLabel = null;
+        _authRetryPill = null;
         _authGuardBox = null;
         _authGuardEdit = null;
+        _authSubmitButton = null;
         ClearChildren(_sheetContent);
+        _sheetScroll.CustomMinimumSize = Vector2.Zero;
+        _sheetPanel.ResetSize();
         DisplayServer.VirtualKeyboardHide();
         if (wasAuthOpen)
         {
@@ -1646,7 +1688,7 @@ public sealed partial class SteaMuxHall : Control
         masterCol.AddThemeConstantOverride("separation", 6);
         masterCol.AddChild(MakeLabel("启用 Mod", 38, InkPrimary, bold: true));
         string loaderHint = game.AppId == 413150
-            ? "自动按 SMAPI 规范整理目录并检查前置依赖，关闭后切回原版存档"
+            ? "按 SMAPI 规范校验清单、前置依赖与目录（iOS 暂不支持本机运行《星露谷物语》，可在「导入与设置」导出整理好的目录）"
             : "开启后使用独立 Mod 存档槽，关闭后切回原版存档";
         masterCol.AddChild(MakeLabel(loaderHint, 28, InkSecondary, wrap: true));
         masterRow.AddChild(masterCol);
@@ -1996,6 +2038,7 @@ public sealed partial class SteaMuxHall : Control
             }
             else
             {
+                var nxStateMap = _launcher.MultiGames.ReadNexusModStates(game.AppId);
                 var listCard = MakeCardGroup(radius: 30);
                 var listCol = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
                 listCol.AddThemeConstantOverride("separation", 0);
@@ -2003,7 +2046,8 @@ public sealed partial class SteaMuxHall : Control
                 {
                     if (i > 0) listCol.AddChild(MakeHairline());
                     var mod = _nexusItems[i];
-                    bool installedHere = _nexusInstalledIds.Contains(mod.ModId);
+                    bool hasLocalState = nxStateMap.TryGetValue(mod.ModId, out var localModState);
+                    bool activeHere = _nexusInstalledIds.Contains(mod.ModId) && (!hasLocalState || localModState.Active);
                     var (icon, wellBg, wellFg) = (i % 4) switch
                     {
                         0 => (SteaMuxIconKind.Compass, new Color("241b11"), Amber),
@@ -2026,11 +2070,23 @@ public sealed partial class SteaMuxHall : Control
                     tc.AddChild(MakeLabel(metaLine, 28, InkSecondary, wrap: true));
                     r.AddChild(tc);
 
-                    if (installedHere)
+                    if (activeHere)
                     {
                         var installedTag = MakeLabel("已启用", 30, Emerald, bold: true);
                         installedTag.VerticalAlignment = VerticalAlignment.Center;
                         r.AddChild(installedTag);
+                    }
+                    else if (hasLocalState && localModState.HasWarning)
+                    {
+                        var warnTag = MakeLabel("缺前置", 29, Amber, bold: true);
+                        warnTag.VerticalAlignment = VerticalAlignment.Center;
+                        r.AddChild(warnTag);
+                    }
+                    else if (hasLocalState)
+                    {
+                        var offTag = MakeLabel("未启用", 29, InkSecondary, bold: true);
+                        offTag.VerticalAlignment = VerticalAlignment.Center;
+                        r.AddChild(offTag);
                     }
                     else
                     {
@@ -2067,7 +2123,9 @@ public sealed partial class SteaMuxHall : Control
         bool signedIn = _launcher.HallNexus.IsSignedIn;
         _sheetContent.AddChild(MakeSheetHeader(
             signedIn ? $"Nexus · {_launcher.HallNexus.UserName}" : "绑定 Nexus 账号",
-            signedIn ? "绑定后点按任意模组即可一键下载并自动启用。" : "授权后即可在应用内一键下载安装模组，无需跳转外部浏览器。"));
+            signedIn
+                ? "已绑定 SteaMux 授权凭据，支持捕获模组安装包并自动校验前置依赖。"
+                : "使用 SteaMux 应用标识发起官方 SSO 授权；个人自测亦可校验本人 API Key（仅保存在本机钥匙串）。"));
 
         var statusLbl = MakeLabel("", 28, Cyan, wrap: true);
         statusLbl.Visible = false;
@@ -2080,16 +2138,19 @@ public sealed partial class SteaMuxHall : Control
             return;
         }
 
-        _sheetContent.AddChild(MakeSheetPrimaryButton("一键网页授权", () =>
+        _sheetContent.AddChild(MakeSheetPrimaryButton("使用 SteaMux 标识网页授权", () =>
         {
             statusLbl.Visible = true;
             statusLbl.AddThemeColorOverride("font_color", Cyan);
-            statusLbl.Text = "正在启动授权页面...";
+            statusLbl.Text = "正在启动 SteaMux 授权页面...";
+            UpdateSheetKeyboardLayout(force: true);
             _launcher.HallAuthorizeNexusSsoAsync(msg =>
             {
                 if (GodotObject.IsInstanceValid(statusLbl))
                 {
                     statusLbl.Visible = true;
+                    bool isErr = msg.Contains("未") || msg.Contains("失败") || msg.Contains("断开");
+                    statusLbl.AddThemeColorOverride("font_color", isErr ? Amber : Cyan);
                     statusLbl.Text = msg;
                     UpdateSheetKeyboardLayout(force: true);
                 }
@@ -2098,7 +2159,7 @@ public sealed partial class SteaMuxHall : Control
 
         var keyEdit = new LineEdit
         {
-            PlaceholderText = "或直接粘贴 Personal API Key",
+            PlaceholderText = "个人自测可选：粘贴本人 Personal API Key",
             Secret = true,
             CustomMinimumSize = new Vector2(0, 108),
         };
@@ -2120,7 +2181,7 @@ public sealed partial class SteaMuxHall : Control
         };
         _sheetContent.AddChild(keyEdit);
         _sheetContent.AddChild(statusLbl);
-        _sheetContent.AddChild(MakeFullPrimaryButton("验证 API Key", BgElevated, InkPrimary, () =>
+        _sheetContent.AddChild(MakeFullPrimaryButton("验证测试密钥", BgElevated, InkPrimary, () =>
         {
             if (keyEdit.Text.Trim().Length == 0)
             {
@@ -2870,9 +2931,31 @@ public sealed partial class SteaMuxHall : Control
         _authGuardBox.AddChild(_authGuardEdit);
         _sheetContent.AddChild(_authGuardBox);
 
+        _authStatusRow = new HBoxContainer
+        {
+            Visible = false,
+            SizeFlagsHorizontal = SizeFlags.ExpandFill,
+        };
+        _authStatusRow.AddThemeConstantOverride("separation", 16);
         _authStatusLabel = MakeLabel("", 28, Cyan, wrap: true);
-        _authStatusLabel.Visible = false;
-        _sheetContent.AddChild(_authStatusLabel);
+        _authStatusLabel.SizeFlagsHorizontal = SizeFlags.ExpandFill;
+        _authStatusLabel.VerticalAlignment = VerticalAlignment.Center;
+        _authStatusRow.AddChild(_authStatusLabel);
+
+        _authRetryPill = MakePillButton(
+            "重试",
+            CyanChipBg,
+            Cyan,
+            () =>
+            {
+                UpdateAuthSheetStatus("正在重新检测 Steam 官方节点...", spinning: true, isError: false, showRetry: false);
+                _launcher.HallPrecheckSteamRoutesAsync(forceRefresh: true).FireAndForget("Retry Steam route precheck");
+            },
+            border: CyanPillBorder);
+        _authRetryPill.Visible = false;
+        _authRetryPill.SizeFlagsVertical = SizeFlags.ShrinkCenter;
+        _authStatusRow.AddChild(_authRetryPill);
+        _sheetContent.AddChild(_authStatusRow);
 
         void SubmitAction()
         {
@@ -2899,18 +2982,24 @@ public sealed partial class SteaMuxHall : Control
             _authGuardEdit.TextSubmitted += _ => SubmitAction();
 
         var loginBtn = MakeFullPrimaryButton("登录", Emerald, EmeraldDarkInk, SubmitAction, height: 122f, radius: 26);
+        _authSubmitButton = loginBtn;
         _sheetContent.AddChild(loginBtn);
 
         PresentSheet();
-        _launcher.HallPrecheckSteamRoutesAsync().FireAndForget("Steam route precheck");
+        _launcher.HallPrecheckSteamRoutesAsync(forceRefresh: true).FireAndForget("Steam route precheck");
     }
 
-    public void UpdateAuthSheetStatus(string text, bool spinning, bool isError = false)
+    public void UpdateAuthSheetStatus(string text, bool spinning, bool isError = false, bool showRetry = false)
     {
         if (_authStatusLabel == null || !GodotObject.IsInstanceValid(_authStatusLabel)) return;
         _authStatusLabel.Text = text;
-        _authStatusLabel.AddThemeColorOverride("font_color", isError ? Danger : (spinning ? Cyan : Amber));
-        _authStatusLabel.Visible = text.Length > 0;
+        _authStatusLabel.AddThemeColorOverride("font_color", isError ? Amber : (spinning ? Cyan : Amber));
+        bool visible = text.Length > 0;
+        _authStatusLabel.Visible = visible;
+        if (_authRetryPill != null && GodotObject.IsInstanceValid(_authRetryPill))
+            _authRetryPill.Visible = visible && showRetry;
+        if (_authStatusRow != null && GodotObject.IsInstanceValid(_authStatusRow))
+            _authStatusRow.Visible = visible;
         if (_sheetLayer.Visible)
             UpdateSheetKeyboardLayout(force: true);
     }
@@ -3250,7 +3339,7 @@ public sealed partial class SteaMuxHall : Control
             await CaptureAsync("11b-stardew-detail-uninstalled.png");
             _toastWrap.Visible = false;
 
-            // 11: Stardew Valley In-App Nexus Mods Search + Authorized Badge + One-Tap Installed State!
+            // 11: Stardew Valley In-App Nexus Mods Search (honest unauthenticated browse state, zero fake auth/installed badge!)
             _nexusItems =
             [
                 new SteaMuxNexusModEntry(4, "CJB Cheats Menu", "农场全功能快捷菜单与时间控制", "1.37.2", 8920000, 185000),
@@ -3258,7 +3347,7 @@ public sealed partial class SteaMuxHall : Control
                 new SteaMuxNexusModEntry(541, "Lookup Anything", "一键查看作物、村民喜好与掉落详情", "1.45.0", 6580000, 152000),
                 new SteaMuxNexusModEntry(1401, "Tractor Mod", "驾驶拖拉机批量耕地、播种、浇水与收获", "4.20.1", 4920000, 121000),
             ];
-            _nexusInstalledIds = [4];
+            _nexusInstalledIds = [];
             _screen = HallScreen.BrowseMods;
             Rebuild();
             await CaptureAsync("11-browse-mods-nexus.png");
@@ -3563,10 +3652,10 @@ public sealed partial class SteaMuxHall : Control
         titleLbl.VerticalAlignment = VerticalAlignment.Center;
         topRow.AddChild(titleLbl);
 
-        // Distinguish 68px visual circle from >= 44pt (128x128) touch target!
+        // Distinguish 72px visual circle from >= 44pt (140x136 canvas units = >= 47pt even on 375pt iPhone SE) touch target!
         var closeHitHost = new Control
         {
-            CustomMinimumSize = new Vector2(128, 112),
+            CustomMinimumSize = new Vector2(140, 136),
             SizeFlagsVertical = SizeFlags.ShrinkCenter,
         };
         var closeAlign = new MarginContainer
@@ -3575,9 +3664,9 @@ public sealed partial class SteaMuxHall : Control
             AnchorBottom = 1,
             MouseFilter = MouseFilterEnum.Ignore,
         };
-        closeAlign.AddThemeConstantOverride("margin_left", 56);
-        closeAlign.AddThemeConstantOverride("margin_top", 20);
-        closeAlign.AddThemeConstantOverride("margin_bottom", 20);
+        closeAlign.AddThemeConstantOverride("margin_left", 68);
+        closeAlign.AddThemeConstantOverride("margin_top", 32);
+        closeAlign.AddThemeConstantOverride("margin_bottom", 32);
 
         var closeCircle = new PanelContainer
         {

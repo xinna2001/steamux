@@ -67,6 +67,7 @@ public final class SteaMuxAndroidSteamAuth {
         public static final int STATUS_NEEDS_GUARD = 1;
         public static final int STATUS_NETWORK_ERROR = 2;
         public static final int STATUS_AUTH_ERROR = 3;
+        public static final int STATUS_GUARD_RETRYABLE = 4;
 
         public final int status;
         public final String message;
@@ -114,6 +115,10 @@ public final class SteaMuxAndroidSteamAuth {
             return new AuthOutcome(STATUS_AUTH_ERROR, msg, null, null, null, null, 0, null, null, null, null);
         }
 
+        public static AuthOutcome guardRetryableError(String msg) {
+            return new AuthOutcome(STATUS_GUARD_RETRYABLE, msg, null, null, null, null, 0, null, null, null, null);
+        }
+
         public static AuthOutcome needsGuard(
                 String apiOrigin,
                 String clientId,
@@ -157,6 +162,7 @@ public final class SteaMuxAndroidSteamAuth {
 
         long bestMs = Long.MAX_VALUE;
         String healthyOrigin = null;
+        int lastHttpCode = 0;
         for (String origin : OFFICIAL_API_ORIGINS) {
             long t0 = System.currentTimeMillis();
             HttpURLConnection conn = null;
@@ -167,7 +173,8 @@ public final class SteaMuxAndroidSteamAuth {
                 conn.setReadTimeout(3800);
                 conn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.1");
                 int code = conn.getResponseCode();
-                if (code >= 200 && code < 500) {
+                lastHttpCode = code;
+                if (code >= 200 && code < 300) {
                     long dt = Math.max(1L, System.currentTimeMillis() - t0);
                     if (dt < bestMs) {
                         bestMs = dt;
@@ -184,10 +191,21 @@ public final class SteaMuxAndroidSteamAuth {
             return new RouteProbe(true, bestMs, healthyOrigin, "");
         }
 
-        // Check if official HK/APAC Steam CM nodes are TCP-reachable even when WebAPI is throttled
+        if (lastHttpCode == 403) {
+            return new RouteProbe(false, -1L, null, "当前网络访问 Steam 登录接口受限 (HTTP 403)，请切换网络后重试");
+        }
+        if (lastHttpCode == 429) {
+            return new RouteProbe(false, -1L, null, "Steam 请求过于频繁 (HTTP 429)，请稍后再试");
+        }
+        if (lastHttpCode >= 300 && lastHttpCode < 400) {
+            return new RouteProbe(false, -1L, null, "当前网络被重定向或需要门户认证，请检查网络");
+        }
+
+        // When WebAPI directory returned 5xx or timed out, check if official HK/APAC Steam CM gateways are reachable
+        // and switch to Valve's official login.steampowered.com endpoint!
         long cmRtt = probeFastestCmTcpSeed();
         if (cmRtt > 0) {
-            return new RouteProbe(false, cmRtt, null, "Steam 登录接口响应超时，请检查网络或稍后重试");
+            return new RouteProbe(true, cmRtt, "https://login.steampowered.com", "已自动切换 Steam 官方备用登录线路");
         }
         return new RouteProbe(false, -1L, null, "连不上 Steam，请检查网络");
     }
@@ -210,13 +228,19 @@ public final class SteaMuxAndroidSteamAuth {
      * Never re-submits password across multiple nodes if auth responds with an error.
      */
     public static AuthOutcome beginSignIn(Context context, String rawAccount, String rawPassword) {
+        return beginSignIn(context, rawAccount, rawPassword, null);
+    }
+
+    public static AuthOutcome beginSignIn(Context context, String rawAccount, String rawPassword, RouteProbe preverifiedProbe) {
         String account = rawAccount != null ? rawAccount.trim() : "";
         String password = rawPassword != null ? rawPassword : "";
         if (account.isEmpty() || password.isEmpty()) {
             return AuthOutcome.authError("请输入 Steam 账号和密码");
         }
 
-        RouteProbe probe = probeOfficialRoutes(context);
+        RouteProbe probe = (preverifiedProbe != null && preverifiedProbe.reachable && preverifiedProbe.activeApiOrigin != null && hasActiveNetwork(context))
+                ? preverifiedProbe
+                : probeOfficialRoutes(context);
         if (!probe.reachable || probe.activeApiOrigin == null) {
             return AuthOutcome.networkError(probe.userHint);
         }
@@ -316,7 +340,7 @@ public final class SteaMuxAndroidSteamAuth {
     ) {
         String code = rawCode != null ? rawCode.trim().toUpperCase(Locale.US) : "";
         if (code.isEmpty()) {
-            return AuthOutcome.authError("请输入 Steam 令牌验证码");
+            return AuthOutcome.guardRetryableError("请输入 Steam 令牌验证码");
         }
         if (!hasActiveNetwork(context)) {
             return AuthOutcome.networkError("连不上 Steam，请检查网络");
@@ -329,13 +353,16 @@ public final class SteaMuxAndroidSteamAuth {
                     + "&code_type=" + guardCodeType;
             HttpResponse upd = httpRequest("POST", origin + "/IAuthenticationService/UpdateAuthSessionWithSteamGuardCode/v1/", form);
             if (upd.eresult != 1 && upd.eresult > 0) {
-                return AuthOutcome.authError(describeSteamEResult(upd.eresult));
+                if (upd.eresult == 27 || upd.eresult == 9 || upd.eresult == 15) {
+                    return AuthOutcome.authError("本次登录验证会话已过期，请重新输入密码登录");
+                }
+                return AuthOutcome.guardRetryableError(describeSteamEResult(upd.eresult));
             }
             return pollForTokens(origin, clientId, requestId, steamId64, accountName);
         } catch (java.io.IOException netEx) {
             return AuthOutcome.networkError("连不上 Steam，请检查网络");
         } catch (Throwable t) {
-            return AuthOutcome.authError("验证码校验未通过，请重新输入");
+            return AuthOutcome.guardRetryableError("验证码校验未通过，请重新输入验证码重试");
         }
     }
 

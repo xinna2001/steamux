@@ -134,14 +134,19 @@ public final class MainActivity extends Activity {
     private boolean downloadingSelfUpdate = false;
     private int selfUpdatePercent = 0;
 
-    // Android 15 (API 35) edge-to-edge system bar insets & left-edge swipe-back state
+    // Android 15 (API 35) edge-to-edge system bar insets & gesture-safe single-step back navigation
     private int topSystemInsetPx = 0;
     private int bottomSystemInsetPx = 0;
     private int leftSystemInsetPx = 0;
     private int rightSystemInsetPx = 0;
+    private int leftSystemGestureInsetPx = 0;
+    private int rightSystemGestureInsetPx = 0;
     private float edgeSwipeStartX = -1f;
     private float edgeSwipeStartY = 0f;
     private boolean edgeSwipeTracking = false;
+    private long lastInAppBackUptimeMs = 0L;
+    private Dialog activeModalDialog = null;
+    private Object registeredBackCallback = null;
 
     private FrameLayout pageHost;
     private LinearLayout bottomNav;
@@ -255,31 +260,82 @@ public final class MainActivity extends Activity {
         handleDeepLink(intent);
     }
 
-    @Override
-    public void onBackPressed() {
+    private boolean canNavigateBackInApp() {
+        return currentScreen != Screen.LIBRARY;
+    }
+
+    private void syncPredictiveBackRegistration() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            boolean needInAppBack = canNavigateBackInApp();
+            if (needInAppBack && registeredBackCallback == null) {
+                android.window.OnBackInvokedCallback cb = () -> navigateBackOneLevel(false);
+                getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                        android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, cb);
+                registeredBackCallback = cb;
+            } else if (!needInAppBack && registeredBackCallback != null) {
+                getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(
+                        (android.window.OnBackInvokedCallback) registeredBackCallback);
+                registeredBackCallback = null;
+            }
+        }
+    }
+
+    private boolean isSystemGestureNavigationActive() {
+        if (leftSystemGestureInsetPx > 0 || rightSystemGestureInsetPx > 0) {
+            return true;
+        }
+        try {
+            return Settings.Secure.getInt(getContentResolver(), "navigation_mode", 0) == 2;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void navigateBackOneLevel(boolean fromCustomSwipe) {
+        long now = android.os.SystemClock.uptimeMillis();
+        if (now - lastInAppBackUptimeMs < 240L) {
+            return;
+        }
         switch (currentScreen) {
             case BROWSE_MODS:
+                lastInAppBackUptimeMs = now;
                 currentScreen = Screen.MOD_CONFIG;
                 rebuild();
                 return;
             case MOD_CONFIG:
             case IMPORT_AND_SETTINGS:
+                lastInAppBackUptimeMs = now;
                 currentScreen = Screen.GAME_DETAIL;
                 rebuild();
                 return;
             case GAME_DETAIL:
             case ACCOUNT_AND_SETTINGS:
+                lastInAppBackUptimeMs = now;
                 currentScreen = Screen.LIBRARY;
                 rebuild();
                 return;
             default:
-                super.onBackPressed();
+                if (!fromCustomSwipe) {
+                    super.onBackPressed();
+                }
         }
     }
 
     @Override
+    public void onBackPressed() {
+        navigateBackOneLevel(false);
+    }
+
+    @Override
     public boolean dispatchTouchEvent(MotionEvent ev) {
-        if (ev != null && currentScreen != Screen.LIBRARY && currentScreen != Screen.ACCOUNT_AND_SETTINGS) {
+        // When Android System Gesture Navigation (navigation_mode == 2) is active, Android's own left/right
+        // edge back gesture already dispatches onBackPressed / OnBackInvokedCallback once! Running a second
+        // custom left-edge swipe detector simultaneously caused 1 swipe to pop 2 levels (e.g. Detail -> Desktop).
+        if (ev != null
+                && !isSystemGestureNavigationActive()
+                && (activeModalDialog == null || !activeModalDialog.isShowing())
+                && currentScreen != Screen.LIBRARY
+                && currentScreen != Screen.ACCOUNT_AND_SETTINGS) {
             int action = ev.getActionMasked();
             if (action == MotionEvent.ACTION_DOWN) {
                 if (ev.getX() <= dp(28)) {
@@ -300,12 +356,14 @@ public final class MainActivity extends Activity {
                     cancel.setAction(MotionEvent.ACTION_CANCEL);
                     super.dispatchTouchEvent(cancel);
                     cancel.recycle();
-                    onBackPressed();
+                    navigateBackOneLevel(true);
                     return true;
                 }
             } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                 edgeSwipeTracking = false;
             }
+        } else {
+            edgeSwipeTracking = false;
         }
         return super.dispatchTouchEvent(ev);
     }
@@ -457,22 +515,33 @@ public final class MainActivity extends Activity {
         root.addView(bottomNav, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // Android 15 (API 35) forces edge-to-edge on targetSdk 35: apply status bar + nav bar + cutout insets cleanly!
+        // Android 15 (API 35) forces edge-to-edge on targetSdk 35: apply status bar + nav bar + cutout + systemGesture insets!
         root.setOnApplyWindowInsetsListener((v, insets) -> {
             int top, bottom, left, right;
+            int gestLeft = 0, gestRight = 0;
             if (Build.VERSION.SDK_INT >= 30) {
                 android.graphics.Insets sys = insets.getInsets(
                         WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                android.graphics.Insets gest = insets.getInsets(WindowInsets.Type.systemGestures());
                 top = sys.top;
                 bottom = sys.bottom;
                 left = sys.left;
                 right = sys.right;
+                gestLeft = gest.left;
+                gestRight = gest.right;
             } else {
                 top = insets.getSystemWindowInsetTop();
                 bottom = insets.getSystemWindowInsetBottom();
                 left = insets.getSystemWindowInsetLeft();
                 right = insets.getSystemWindowInsetRight();
+                if (Build.VERSION.SDK_INT >= 29) {
+                    android.graphics.Insets gest = insets.getSystemGestureInsets();
+                    gestLeft = gest.left;
+                    gestRight = gest.right;
+                }
             }
+            leftSystemGestureInsetPx = gestLeft;
+            rightSystemGestureInsetPx = gestRight;
             if (top != topSystemInsetPx || bottom != bottomSystemInsetPx
                     || left != leftSystemInsetPx || right != rightSystemInsetPx) {
                 topSystemInsetPx = top;
@@ -502,6 +571,7 @@ public final class MainActivity extends Activity {
     }
 
     private void rebuild() {
+        syncPredictiveBackRegistration();
         liveInlineBar = null;
         liveInlinePctText = null;
         liveInlineSubText = null;
@@ -1544,8 +1614,9 @@ public final class MainActivity extends Activity {
                 });
                 row.addView(delBtn);
 
+                boolean userSelected = store.isSingleModSelected(game.appId, m.id);
                 row.addView(makeSwitchWidget(m.enabled, () -> {
-                    store.setSingleModEnabled(game.appId, m.id, !m.enabled);
+                    store.setSingleModEnabled(game.appId, m.id, !userSelected);
                     rebuild();
                 }));
                 myCard.addView(row);
@@ -1554,8 +1625,8 @@ public final class MainActivity extends Activity {
         body.addView(myCard);
         spacer(body, 18);
 
-        // Section: 依赖组件
-        body.addView(sectionTitle("依赖组件"));
+        // Section: 运行环境与前置说明 (honest SMAPI loader detection, zero fake Content Patcher claim!)
+        body.addView(sectionTitle("运行环境与前置说明"));
         spacer(body, 8);
         LinearLayout depCard = cardColumn(14, 13);
         LinearLayout dr = new LinearLayout(this);
@@ -1565,10 +1636,20 @@ public final class MainActivity extends Activity {
         LinearLayout dc = new LinearLayout(this);
         dc.setOrientation(LinearLayout.VERTICAL);
         dc.setPadding(dp(12), 0, dp(8), 0);
-        dc.addView(label(game.dependencyTitleZh, 14.5f, C_INK, true));
-        dc.addView(label(game.dependencyDescZh, 12f, C_SUB, false));
-        dr.addView(dc, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        dr.addView(label("随 Mod 启用", 12f, C_EMERALD, true));
+        if (game.appId == SteaMuxCatalogAndStore.APP_STARDEW) {
+            String smapiPkg = store.detectStardewSmapiRunnerPackage();
+            dc.addView(label("SMAPI 4.5.2 清单与依赖校验", 14.5f, C_INK, true));
+            dc.addView(label(smapiPkg != null
+                    ? ("已检测到本机 SMAPI 运行器 (" + smapiPkg + ") · Content Patcher 等前置需在上方单独安装")
+                    : "自动校验 manifest.json 与前置版本；本机尚未安装外部安卓 SMAPI 运行器，前置模组需在上方单独安装", 12f, C_SUB, false));
+            dr.addView(dc, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            dr.addView(label(smapiPkg != null ? "已就绪" : "未装运行器", 12f, smapiPkg != null ? C_EMERALD : C_AMBER, true));
+        } else {
+            dc.addView(label(game.dependencyTitleZh, 14.5f, C_INK, true));
+            dc.addView(label(game.dependencyDescZh, 12f, C_SUB, false));
+            dr.addView(dc, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            dr.addView(label(masterOn ? "随开关生效" : "已关闭", 12f, masterOn ? C_EMERALD : C_MUTED, true));
+        }
         depCard.addView(dr);
         body.addView(depCard);
         spacer(body, 8);
@@ -1747,10 +1828,19 @@ public final class MainActivity extends Activity {
                     tc.addView(subTv);
                     row.addView(tc, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-                    if (installedIds.contains(item.modId)) {
+                    int nxState = store.getNexusModState(game.appId, item.modId);
+                    if (nxState == 1 && installedIds.contains(item.modId)) {
                         TextView en = label("已启用", 13f, C_EMERALD, true);
                         en.setPadding(dp(6), dp(4), dp(4), dp(4));
                         row.addView(en);
+                    } else if (nxState == 2) {
+                        TextView wn = label("缺前置", 12.5f, C_AMBER, true);
+                        wn.setPadding(dp(6), dp(4), dp(4), dp(4));
+                        row.addView(wn);
+                    } else if (nxState == 3) {
+                        TextView off = label("未启用", 12.5f, C_SUB, true);
+                        off.setPadding(dp(6), dp(4), dp(4), dp(4));
+                        row.addView(off);
                     } else {
                         TextView installBtn = label("安装", 13f, C_EMERALD_INK, true);
                         installBtn.setHapticFeedbackEnabled(false);
@@ -1937,6 +2027,12 @@ public final class MainActivity extends Activity {
 
         disableHapticsTree(sheet);
         d.setContentView(sheet);
+        activeModalDialog = d;
+        d.setOnDismissListener(dlg -> {
+            if (activeModalDialog == dlg) {
+                activeModalDialog = null;
+            }
+        });
         Window w = d.getWindow();
         if (w != null) {
             w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
@@ -2742,7 +2838,15 @@ public final class MainActivity extends Activity {
         noticeBar.setVisibility(forceOfflinePreview ? View.VISIBLE : View.GONE);
 
         final boolean[] busy = new boolean[]{false};
+        final boolean[] sheetDismissed = new boolean[]{false};
+        final SteaMuxAndroidSteamAuth.RouteProbe[] latestHealthyProbe = new SteaMuxAndroidSteamAuth.RouteProbe[]{null};
         final SteaMuxAndroidSteamAuth.AuthOutcome[] pendingGuardState = new SteaMuxAndroidSteamAuth.AuthOutcome[]{null};
+        d.setOnDismissListener(dlg -> {
+            sheetDismissed[0] = true;
+            if (activeModalDialog == dlg) {
+                activeModalDialog = null;
+            }
+        });
 
         final TextView submitBtn = new TextView(this);
         submitBtn.setHapticFeedbackEnabled(false);
@@ -2756,6 +2860,7 @@ public final class MainActivity extends Activity {
 
         Runnable runRoutePrecheck = () -> {
             if (forceOfflinePreview) {
+                latestHealthyProbe[0] = null;
                 noticeTv.setText("连不上 Steam，请检查网络");
                 noticeBar.setVisibility(View.VISIBLE);
                 return;
@@ -2763,12 +2868,21 @@ public final class MainActivity extends Activity {
             bgPool.execute(() -> {
                 final SteaMuxAndroidSteamAuth.RouteProbe probe = SteaMuxAndroidSteamAuth.probeOfficialRoutes(this);
                 uiHandler.post(() -> {
-                    if (!d.isShowing() || busy[0]) return;
+                    if (sheetDismissed[0] || !d.isShowing() || busy[0]) return;
                     if (!probe.reachable) {
+                        latestHealthyProbe[0] = null;
                         noticeTv.setText(probe.userHint);
                         noticeBar.setVisibility(View.VISIBLE);
-                    } else if (pendingGuardState[0] == null) {
-                        noticeBar.setVisibility(View.GONE);
+                    } else {
+                        latestHealthyProbe[0] = probe;
+                        if (pendingGuardState[0] == null) {
+                            if (probe.userHint != null && !probe.userHint.isEmpty()) {
+                                noticeTv.setText(probe.userHint);
+                                noticeBar.setVisibility(View.VISIBLE);
+                            } else {
+                                noticeBar.setVisibility(View.GONE);
+                            }
+                        }
                     }
                 });
             });
@@ -2785,26 +2899,28 @@ public final class MainActivity extends Activity {
 
         submitBtn.setOnClickListener(v -> {
             if (busy[0]) return;
+            final SteaMuxAndroidSteamAuth.AuthOutcome guardSnap = pendingGuardState[0];
             final String acct = acctInput.getText().toString().trim();
             final String pass = passInput.getText().toString();
             final String code = guardInput.getText().toString().trim();
-            if (acct.isEmpty() || pass.isEmpty()) {
+            if (guardSnap != null) {
+                if (code.isEmpty()) {
+                    noticeTv.setText("请输入 Steam 令牌验证码");
+                    noticeBar.setVisibility(View.VISIBLE);
+                    return;
+                }
+            } else if (acct.isEmpty() || pass.isEmpty()) {
                 noticeTv.setText("请输入 Steam 账号和密码");
-                noticeBar.setVisibility(View.VISIBLE);
-                return;
-            }
-            if (pendingGuardState[0] != null && code.isEmpty()) {
-                noticeTv.setText("请输入 Steam 令牌验证码");
                 noticeBar.setVisibility(View.VISIBLE);
                 return;
             }
 
             busy[0] = true;
-            submitBtn.setText("正在连接 Steam...");
+            submitBtn.setText(guardSnap != null ? "正在核验验证码..." : "正在连接 Steam...");
             submitBtn.setAlpha(0.75f);
             noticeBar.setVisibility(View.GONE);
 
-            final SteaMuxAndroidSteamAuth.AuthOutcome guardSnap = pendingGuardState[0];
+            final SteaMuxAndroidSteamAuth.RouteProbe cachedProbe = latestHealthyProbe[0];
             bgPool.execute(() -> {
                 final SteaMuxAndroidSteamAuth.AuthOutcome outcome = (guardSnap != null)
                         ? SteaMuxAndroidSteamAuth.submitGuardCode(
@@ -2816,12 +2932,12 @@ public final class MainActivity extends Activity {
                                 guardSnap.guardCodeType,
                                 code,
                                 guardSnap.accountName)
-                        : SteaMuxAndroidSteamAuth.beginSignIn(this, acct, pass);
+                        : SteaMuxAndroidSteamAuth.beginSignIn(this, acct, pass, cachedProbe);
 
                 uiHandler.post(() -> {
                     busy[0] = false;
                     submitBtn.setAlpha(1.0f);
-                    if (!d.isShowing()) return;
+                    if (sheetDismissed[0] || !d.isShowing()) return;
 
                     if (outcome.status == SteaMuxAndroidSteamAuth.AuthOutcome.STATUS_SUCCESS) {
                         store.saveAuthenticatedSteamSession(
@@ -2837,16 +2953,33 @@ public final class MainActivity extends Activity {
                         toast("已登录 Steam：" + store.getSteamAccountLabel());
                     } else if (outcome.status == SteaMuxAndroidSteamAuth.AuthOutcome.STATUS_NEEDS_GUARD) {
                         pendingGuardState[0] = outcome;
+                        passInput.setText("");
                         guardWrap.setVisibility(View.VISIBLE);
                         guardInput.requestFocus();
                         noticeTv.setText(outcome.guardPrompt);
                         noticeBar.setVisibility(View.VISIBLE);
                         submitBtn.setText("验证并登录");
-                    } else {
-                        pendingGuardState[0] = null;
+                    } else if (guardSnap != null &&
+                            (outcome.status == SteaMuxAndroidSteamAuth.AuthOutcome.STATUS_GUARD_RETRYABLE
+                                    || outcome.status == SteaMuxAndroidSteamAuth.AuthOutcome.STATUS_NETWORK_ERROR)) {
+                        // Keep active Guard session intact so next tap retries ONLY the Guard code without re-sending password!
+                        pendingGuardState[0] = guardSnap;
+                        guardWrap.setVisibility(View.VISIBLE);
                         noticeTv.setText(outcome.message);
                         noticeBar.setVisibility(View.VISIBLE);
-                        submitBtn.setText(guardWrap.getVisibility() == View.VISIBLE ? "验证并登录" : "登录");
+                        submitBtn.setText("验证并登录");
+                    } else {
+                        // Session expired or initial password login failed: explicitly reset Guard UI & clear stale password!
+                        pendingGuardState[0] = null;
+                        latestHealthyProbe[0] = null;
+                        if (guardSnap != null) {
+                            guardInput.setText("");
+                            passInput.setText("");
+                        }
+                        guardWrap.setVisibility(View.GONE);
+                        noticeTv.setText(outcome.message);
+                        noticeBar.setVisibility(View.VISIBLE);
+                        submitBtn.setText("登录");
                     }
                 });
             });

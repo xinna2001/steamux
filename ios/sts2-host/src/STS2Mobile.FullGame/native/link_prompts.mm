@@ -544,6 +544,14 @@ static void dismiss_nexus_web_sheet(bool markCancelledIfOpen) {
 	decisionHandler(WKNavigationResponsePolicyAllow);
 }
 
+- (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
+	(void)webView;
+	(void)navigation;
+	if (!error || error.code == NSURLErrorCancelled) return;
+	set_nexus_web_json(@{@"state": @"error", @"message": @"连不上 Nexus Mods，请检查网络"});
+	dismiss_nexus_web_sheet(false);
+}
+
 @end
 
 static STS2NexusWebCoordinator *gNexusCoordinator = nil;

@@ -150,7 +150,7 @@ public partial class Launcher
         {
             CurrentAccountKey = SteaMuxMultiGameManager.SanitizeAccountKey(accountId ?? accountName ?? "local"),
         };
-        _hallNexus.SetTourSandbox(_tourSandboxLauncherFolder, accountName != null ? "TourModder" : null);
+        _hallNexus.SetTourSandbox(_tourSandboxLauncherFolder, tourUser: null);
         _saveSnapshotCache.Clear();
         InvalidateHallDiskCaches();
     }
@@ -843,23 +843,27 @@ public partial class Launcher
         finally { _hallOp = null; }
     }
 
-    internal async Task HallPrecheckSteamRoutesAsync()
+    internal async Task HallPrecheckSteamRoutesAsync(bool forceRefresh = true)
     {
         int checkAuthGen = Volatile.Read(ref _hallAuthGeneration);
         try
         {
-            var summary = await PolicyServerListProvider.Shared.ProbeAndRankAsync(_stop.Token);
+            var summary = await PolicyServerListProvider.Shared.ProbeAndRankAsync(_stop.Token, forceRefresh: forceRefresh);
             Callable.From(() =>
             {
                 if (_hall == null || !GodotObject.IsInstanceValid(_hall)) return;
                 if (_hallAuthCts != null || checkAuthGen != Volatile.Read(ref _hallAuthGeneration)) return;
                 if (summary.AllUnreachable)
                 {
-                    _hall.UpdateAuthSheetStatus("当前网络无法连接 Steam 节点，请检查网络或开启加速后重试", spinning: false, isError: true);
+                    _hall.UpdateAuthSheetStatus("连不上 Steam，请检查网络", spinning: false, isError: true, showRetry: true);
                 }
                 else if (summary.IsSlowOrDegraded)
                 {
-                    _hall.UpdateAuthSheetStatus("当前网络延迟较高，登录时将自动优选可用节点", spinning: false, isError: false);
+                    _hall.UpdateAuthSheetStatus("当前网络延迟较高，登录时将自动优选可用节点", spinning: false, isError: false, showRetry: false);
+                }
+                else
+                {
+                    _hall.UpdateAuthSheetStatus("", spinning: false, isError: false, showRetry: false);
                 }
             }).CallDeferred();
         }
@@ -900,7 +904,11 @@ public partial class Launcher
         catch (Exception error)
         {
             if (authGen == Volatile.Read(ref _hallAuthGeneration))
-                _hall?.UpdateAuthSheetStatus(SignInFailure.Describe(error, LauncherTheme.DeviceNoun()), spinning: false, isError: true);
+                _hall?.UpdateAuthSheetStatus(
+                    SignInFailure.DescribeZh(error, "手机"),
+                    spinning: false,
+                    isError: true,
+                    showRetry: error is TimeoutException or System.Net.Http.HttpRequestException);
         }
         finally
         {
@@ -2642,7 +2650,14 @@ public partial class Launcher
             };
             string modSnapPath = System.IO.Path.Combine(launcherFolder, "mod-config-pre-update.json");
             string modSnapTmp = modSnapPath + ".partial";
-            System.IO.File.WriteAllText(modSnapTmp, snapObj.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) + "\n");
+            using (var fs = new System.IO.FileStream(modSnapTmp, System.IO.FileMode.Create, System.IO.FileAccess.Write, System.IO.FileShare.None))
+            {
+                using (var writer = new Utf8JsonWriter(fs, new JsonWriterOptions { Indented = true }))
+                {
+                    snapObj.WriteTo(writer);
+                }
+                fs.WriteByte((byte)'\n');
+            }
             System.IO.File.Move(modSnapTmp, modSnapPath, overwrite: true);
             if (!System.IO.File.Exists(modSnapPath))
                 throw new System.IO.IOException("无法写入 Mod 配置备份快照。");

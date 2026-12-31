@@ -79,7 +79,14 @@ public sealed class SteaMuxPrefs
             };
             string path = System.IO.Path.Combine(launcherFolder, FileName);
             string tmp = path + ".partial";
-            System.IO.File.WriteAllText(tmp, obj.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) + "\n");
+            using (var fs = new System.IO.FileStream(tmp, System.IO.FileMode.Create, System.IO.FileAccess.Write, System.IO.FileShare.None))
+            {
+                using (var writer = new Utf8JsonWriter(fs, new JsonWriterOptions { Indented = true }))
+                {
+                    obj.WriteTo(writer);
+                }
+                fs.WriteByte((byte)'\n');
+            }
             System.IO.File.Move(tmp, path, overwrite: true);
         }
         catch (Exception error)

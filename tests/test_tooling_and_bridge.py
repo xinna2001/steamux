@@ -1325,8 +1325,10 @@ public class AndroidFullRegressionRunner {
         }
         List<SteaMuxCatalogAndStore.ModItem> mods1 = store.listInstalledMods(app);
         if (mods1.size() != 1 || !"缺少前置依赖：Pathoschild.ContentPatcher".equals(mods1.get(0).issueWarning)
-                || !store.getInstalledNexusModIds(app).contains(239)) {
-            throw new AssertionError("Expected missing dependency warning, got: " + (mods1.isEmpty() ? "empty" : mods1.get(0).issueWarning));
+                || mods1.get(0).enabled
+                || store.getInstalledNexusModIds(app).contains(239)
+                || store.getNexusModState(app, 239) != 2) {
+            throw new AssertionError("Expected missing dependency warning & disabled shop badge, got: " + (mods1.isEmpty() ? "empty" : mods1.get(0).issueWarning));
         }
 
         // Corrupt / non-SMAPI ZIP must fail closed AND preserve existing installed mod untouched!
@@ -1343,16 +1345,73 @@ public class AndroidFullRegressionRunner {
             throw new AssertionError("Invalid Stardew mod ZIP was not rejected cleanly!");
         }
 
-        // Install required dependency -> warning must clear automatically!
+        // Install required dependency -> warning must clear and mod becomes active!
         Map<String, byte[]> cpEntries = new LinkedHashMap<>();
         cpEntries.put("ContentPatcher/manifest.json",
-                "{\\"Name\\":\\"Content Patcher\\",\\"Version\\":\\"2.4.0\\",\\"UniqueID\\":\\"Pathoschild.ContentPatcher\\"}".getBytes(StandardCharsets.UTF_8));
+                "{\\"Name\\":\\"Content Patcher\\",\\"Version\\":\\"2.4.0\\",\\"UniqueID\\":\\"Pathoschild.ContentPatcher\\",\\"EntryDll\\":\\"ContentPatcher.dll\\"}".getBytes(StandardCharsets.UTF_8));
+        cpEntries.put("ContentPatcher/ContentPatcher.dll", new byte[]{0x4D, 0x5A, 0x03, 0x04});
         File cpZip = makeZip(new File(ctx.getFilesDir(), "cp.zip"), cpEntries);
         store.importModZipFile(app, cpZip, "Nexus Mods", 1915);
         for (SteaMuxCatalogAndStore.ModItem item : store.listInstalledMods(app)) {
-            if (item.issueWarning != null) {
+            if (item.issueWarning != null || !item.enabled) {
                 throw new AssertionError("Dependency warning did not clear after installing ContentPatcher: " + item.issueWarning);
             }
+        }
+        if (!store.getInstalledNexusModIds(app).contains(239) || !store.getInstalledNexusModIds(app).contains(1915)) {
+            throw new AssertionError("Active Nexus IDs should now contain both 239 and 1915!");
+        }
+
+        // RC9 Z8 Android: config.json & disabled-toggle preservation on upgrade, missing EntryDll rejection,
+        // multi-manifest registration, .staging/.rollback suffix survival, MinimumVersion & partial-copy rollback!
+        File orchardCfg = new File(new File(store.gameRoot(app), "mods/SteaMuxQA.Orchard"), "config.json");
+        Map<String, byte[]> orc1 = new LinkedHashMap<>();
+        orc1.put("QAOrchard/manifest.json", "{\\"Name\\":\\"QA Orchard\\",\\"Version\\":\\"1.0.1\\",\\"UniqueID\\":\\"SteaMuxQA.Orchard\\",\\"ContentPackFor\\":{\\"UniqueID\\":\\"Pathoschild.ContentPatcher\\"}}".getBytes(StandardCharsets.UTF_8));
+        orc1.put("QAOrchard/content.json", "{\\"Format\\":\\"2.0.0\\"}".getBytes(StandardCharsets.UTF_8));
+        orc1.put("QAOrchard/config.json", "{\\"Mode\\":\\"Winter\\"}".getBytes(StandardCharsets.UTF_8));
+        store.importModZipFile(app, makeZip(new File(ctx.getFilesDir(), "orc1.zip"), orc1), null, 0);
+        store.setSingleModEnabled(app, "SteaMuxQA.Orchard", false);
+        store.setModsMasterEnabled(app, false);
+
+        Map<String, byte[]> orc2 = new LinkedHashMap<>();
+        orc2.put("QAOrchard/manifest.json", "{\\"Name\\":\\"QA Orchard\\",\\"Version\\":\\"1.0.2\\",\\"UniqueID\\":\\"SteaMuxQA.Orchard\\",\\"ContentPackFor\\":{\\"UniqueID\\":\\"Pathoschild.ContentPatcher\\"}}".getBytes(StandardCharsets.UTF_8));
+        orc2.put("QAOrchard/content.json", "{\\"Format\\":\\"2.0.0\\"}".getBytes(StandardCharsets.UTF_8));
+        store.importModZipFile(app, makeZip(new File(ctx.getFilesDir(), "orc2.zip"), orc2), null, 0);
+        if (!orchardCfg.isFile() || !"{\\"Mode\\":\\"Winter\\"}".equals(new String(java.nio.file.Files.readAllBytes(orchardCfg.toPath()), StandardCharsets.UTF_8))) {
+            throw new AssertionError("RC9 Android upgrade lost user config.json!");
+        }
+        if (store.isModsMasterEnabled(app) || store.isSingleModSelected(app, "SteaMuxQA.Orchard")) {
+            throw new AssertionError("RC9 Android upgrade overwrote user disabled toggle or Master switch!");
+        }
+        store.setModsMasterEnabled(app, true);
+
+        // Missing EntryDll must be rejected without touching existing mod!
+        Map<String, byte[]> incMap = new LinkedHashMap<>();
+        incMap.put("NPCMapLocations/manifest.json", "{\\"Name\\":\\"NPC Map Locations\\",\\"Version\\":\\"9.9.9\\",\\"UniqueID\\":\\"Bouhm.NPCMapLocations\\",\\"EntryDll\\":\\"Missing.dll\\"}".getBytes(StandardCharsets.UTF_8));
+        boolean incRejected = false;
+        try {
+            store.importModZipFile(app, makeZip(new File(ctx.getFilesDir(), "inc.zip"), incMap), "Nexus Mods", 239);
+        } catch (IOException expected) {
+            incRejected = true;
+        }
+        if (!incRejected || !new File(new File(store.gameRoot(app), "mods/Bouhm.NPCMapLocations"), "NPCMapLocations.dll").isFile()) {
+            throw new AssertionError("Missing EntryDll archive was not rejected cleanly!");
+        }
+
+        // Multi-manifest pack + .staging suffix mod ID
+        Map<String, byte[]> multiMap = new LinkedHashMap<>();
+        multiMap.put("A/manifest.json", "{\\"Name\\":\\"One\\",\\"Version\\":\\"1.0.0\\",\\"UniqueID\\":\\"Proof.One\\",\\"EntryDll\\":\\"one.dll\\"}".getBytes(StandardCharsets.UTF_8));
+        multiMap.put("A/one.dll", new byte[]{1, 2});
+        multiMap.put("B/manifest.json", "{\\"Name\\":\\"Two\\",\\"Version\\":\\"1.0.0\\",\\"UniqueID\\":\\"Proof.Staging.staging\\",\\"EntryDll\\":\\"two.dll\\"}".getBytes(StandardCharsets.UTF_8));
+        multiMap.put("B/two.dll", new byte[]{3, 4});
+        store.importModZipFile(app, makeZip(new File(ctx.getFilesDir(), "multi.zip"), multiMap), "Nexus Mods", 777);
+        List<SteaMuxCatalogAndStore.ModItem> afterMulti = store.listInstalledMods(app);
+        boolean foundOne = false, foundStaging = false;
+        for (SteaMuxCatalogAndStore.ModItem mi : afterMulti) {
+            if ("Proof.One".equals(mi.id) && mi.nexusModId == 777) foundOne = true;
+            if ("Proof.Staging.staging".equals(mi.id) && mi.nexusModId == 777) foundStaging = true;
+        }
+        if (!foundOne || !foundStaging) {
+            throw new AssertionError("Multi-manifest or .staging suffix mod failed: one=" + foundOne + " staging=" + foundStaging);
         }
         System.out.println("smapi_deps_flatten_and_rollback=PASS");
     }
@@ -1417,8 +1476,7 @@ public class AndroidFullRegressionRunner {
             self.assertGreaterEqual(idx, 0, f"Missing C# signature: {needle}")
             b_open = mgr_src.find("{", idx)
             semi = mgr_src.find(";", idx)
-            arrow = mgr_src.find("=>", idx)
-            if 0 <= arrow < semi and (b_open < 0 or semi < b_open):
+            if 0 <= semi and (b_open < 0 or semi < b_open):
                 return mgr_src[idx : semi + 1]
             depth = 0
             for pos in range(b_open, len(mgr_src)):
@@ -1515,20 +1573,48 @@ public class AndroidFullRegressionRunner {
                 extract_cs_member("private static void CopyConfigSidecarsIfPresent(string fromDir, string toDir)"),
                 extract_cs_member("private static void ExtractEntryVerified(ZipArchiveEntry entry, string destPath, long maxTotalBytes, ref long runningTotal)"),
                 extract_cs_member("private static void WriteJsonAtomically(string path, JsonObject obj)"),
+                extract_cs_member("private const string ModStagingPrefix"),
+                extract_cs_member("private const string ModStagingSuffix"),
+                extract_cs_member("private const string ModRollbackPrefix"),
+                extract_cs_member("private const string ModRollbackSuffix"),
+                extract_cs_member("private const string SupportedSmapiApiVersion"),
+                extract_cs_member("public bool IsModsMasterEnabled(uint appId)"),
+                extract_cs_member("public void SetModsMasterEnabled(uint appId, bool enabled)"),
+                extract_cs_member("public void ToggleSingleMod(uint appId, string modId)"),
                 extract_cs_member("public (int EnabledCount, int TotalCount, IReadOnlyList<SteaMuxUnifiedModItem> Items, HashSet<ulong> WorkshopIds) ReadMods(uint appId)"),
                 extract_cs_member("public HashSet<int> ReadInstalledNexusIds(uint appId)"),
+                extract_cs_member("public Dictionary<int, (bool Active, bool HasWarning)> ReadNexusModStates(uint appId)"),
                 extract_cs_member("public (bool Ok, string DisplayName) ImportModZip(uint appId, string archivePath)"),
                 extract_cs_member("public (bool Ok, string DisplayName) ImportModZip(uint appId, string archivePath, string? sourceOverride, int? nexusModId = null)"),
                 extract_cs_member("private sealed record MultiGameWorkshopRecord"),
+                extract_cs_member("private sealed class MultiGameModsState"),
                 extract_cs_member("private MultiGameModsState LoadModsSettings(uint appId)"),
                 extract_cs_member("private void SaveModsSettings(uint appId, MultiGameModsState state)"),
                 extract_cs_member("private static void RecoverInterruptedModsSwap(string modsFolder)"),
-                extract_cs_member("private static void ExtractSmapiRequiredDependencies(JsonElement root, List<string> outRequired)"),
-                extract_cs_member("private static (string Name, string Version, string Source, ulong? WorkshopId, int? NexusModId, string UniqueId, IReadOnlyList<string> RequiredDeps) ReadSingleModMeta("),
+                extract_cs_member("private static void RestoreRollbackFolder(string rollbackDir, string livePath)"),
+                extract_cs_member("private static string? ReadManifestUniqueIdOrNull(string modDir)"),
+                extract_cs_member("private static string? FindCaseInsensitiveRelativeFile(string rootDir, string relSlashPath)"),
+                extract_cs_member("private static void PreserveExistingModUserData(string existingModDir, string stagingDir)"),
+                extract_cs_member("private static void RestoreRawFileIfChanged(string path, byte[]? previousBytes)"),
+                extract_cs_member("private static string? ComputeModIssueWarning("),
+                extract_cs_member("private static int CompareModSemVer(string? actualRaw, string? requiredRaw)"),
+                extract_cs_member("private static void ExtractSmapiRequiredDependencies(JsonElement root, List<string> outRequired, ref string? minApiVersion)"),
+                extract_cs_member("private static (string Name, string Version, string Source, ulong? WorkshopId, int? NexusModId, string UniqueId, string? MinApiVersion, IReadOnlyList<string> RequiredDeps) ReadSingleModMeta("),
                 extract_cs_member("private static string SanitizeModId(string raw)"),
             ]
 
             prefs_src = (base / "STS2Mobile.FullGame" / "SteaMuxCatalogAndPrefs.cs").read_text(encoding="utf-8")
+            nexus_src = (base / "STS2Mobile.FullGame" / "SteaMuxNexusClient.cs").read_text(encoding="utf-8")
+            (d / "SteaMuxNexusClient.cs").write_text(nexus_src, encoding="utf-8")
+            (d / "NexusTestStubs.cs").write_text(
+                "using System;\n"
+                "namespace Godot { public readonly struct Callable { private readonly Action _a; public Callable(Action a) => _a = a; public static Callable From(Action a) => new(a); public void CallDeferred() => _a?.Invoke(); } }\n"
+                "namespace STS2Mobile.Platform {\n"
+                "    public sealed class AppleKeychain(string s) { private readonly string _s = s; public byte[]? Read(string k) => null; public void Write(string k, byte[] v) {} public void Delete(string k) {} }\n"
+                "    public static class AppAbout { public static bool OpenNexusWebFlow(string u, string t) => false; public static string PollNexusWebFlowJson(bool consumeTerminal = false) => \"{\\\"state\\\":\\\"idle\\\"}\"; public static void CloseNexusWebFlow() {} }\n"
+                "}\n",
+                encoding="utf-8",
+            )
             zi_start = prefs_src.index("public static class SteaMuxGameZipImporter")
             zi_end = prefs_src.index("public static class SteaMuxExternalLinks", zi_start)
             (d / "SteaMuxGameZipImporterSubset.cs").write_text(
@@ -2050,11 +2136,11 @@ try
             using (var s = z.CreateEntry("NPCMapLocations/NPCMapLocations.dll").Open()) s.Write([0x4D, 0x5A, 1, 2]);
         }
         var impNpc = z7Mgr.ImportModZip(413150u, npcZip, "Nexus Mods", 239);
-        var (_, tot1, list1, _) = z7Mgr.ReadMods(413150u);
-        z7Ok &= impNpc.Ok && tot1 == 1
+        var (en1, tot1, list1, _) = z7Mgr.ReadMods(413150u);
+        z7Ok &= impNpc.Ok && en1 == 0 && tot1 == 1 && !list1[0].On
             && File.Exists(Path.Combine(z7Mgr.GetModsFolder(413150u), "Bouhm.NPCMapLocations", "manifest.json"))
             && list1[0].IssueWarning == "缺少前置依赖：Pathoschild.ContentPatcher"
-            && z7Mgr.ReadInstalledNexusIds(413150u).Contains(239);
+            && !z7Mgr.ReadInstalledNexusIds(413150u).Contains(239);
 
         string badModZip = Path.Combine(z7Dir, "bad_mod.zip");
         using (var z = ZipFile.Open(badModZip, ZipArchiveMode.Create))
@@ -2069,12 +2155,95 @@ try
         string cpZip = Path.Combine(z7Dir, "cp.zip");
         using (var z = ZipFile.Open(cpZip, ZipArchiveMode.Create))
         {
-            using var w = new StreamWriter(z.CreateEntry("ContentPatcher/manifest.json").Open());
-            w.Write("{\\"Name\\":\\"Content Patcher\\",\\"Version\\":\\"2.4.0\\",\\"UniqueID\\":\\"Pathoschild.ContentPatcher\\"}");
+            using (var w = new StreamWriter(z.CreateEntry("ContentPatcher/manifest.json").Open()))
+                w.Write("{\\"Name\\":\\"Content Patcher\\",\\"Version\\":\\"2.4.0\\",\\"UniqueID\\":\\"Pathoschild.ContentPatcher\\",\\"EntryDll\\":\\"ContentPatcher.dll\\"}");
+            using (var s = z.CreateEntry("ContentPatcher/ContentPatcher.dll").Open())
+                s.Write([0x4D, 0x5A, 3, 4]);
         }
         z7Mgr.ImportModZip(413150u, cpZip, "Nexus Mods", 1915);
-        var (_, tot2, list2, _) = z7Mgr.ReadMods(413150u);
-        z7Ok &= tot2 == 2 && list2.All(i => i.IssueWarning == null);
+        var (en2, tot2, list2, _) = z7Mgr.ReadMods(413150u);
+        z7Ok &= en2 == 2 && tot2 == 2 && list2.All(i => i.IssueWarning == null && i.On)
+            && z7Mgr.ReadInstalledNexusIds(413150u).Contains(239)
+            && z7Mgr.ReadInstalledNexusIds(413150u).Contains(1915);
+
+        // RC9 Z8-A: Upgrade config.json preservation + mods-settings.json.partial write failure rollback + .staging/.rollback IDs!
+        string npcCfg = Path.Combine(z7Mgr.GetModsFolder(413150u), "Bouhm.NPCMapLocations", "config.json");
+        string npcDll = Path.Combine(z7Mgr.GetModsFolder(413150u), "Bouhm.NPCMapLocations", "NPCMapLocations.dll");
+        File.WriteAllText(npcCfg, "{\\"ShowMinimap\\":true}");
+        z7Mgr.ToggleSingleMod(413150u, "Bouhm.NPCMapLocations");
+        z7Ok &= !z7Mgr.ReadInstalledNexusIds(413150u).Contains(239);
+
+        // Simulate mods-settings.json.partial write failure during upgrade: MUST restore old DLL + old config.json and leave zero .rollback!
+        string partialBlocker = Path.Combine(z7Mgr.GetGameRoot(413150u), "mods-settings.json.partial");
+        Directory.CreateDirectory(partialBlocker);
+        string npcV2Zip = Path.Combine(z7Dir, "npc_v2.zip");
+        using (var z = ZipFile.Open(npcV2Zip, ZipArchiveMode.Create))
+        {
+            using (var w = new StreamWriter(z.CreateEntry("NPCMapLocations/manifest.json").Open()))
+                w.Write("{\\"Name\\":\\"NPC Map Locations\\",\\"Version\\":\\"3.4.0\\",\\"UniqueID\\":\\"Bouhm.NPCMapLocations\\",\\"EntryDll\\":\\"NPCMapLocations.dll\\"}");
+            using (var s = z.CreateEntry("NPCMapLocations/NPCMapLocations.dll").Open())
+                s.Write([0x4D, 0x5A, 9, 9, 9]);
+        }
+        bool partialFailCaught = false;
+        try { z7Mgr.ImportModZip(413150u, npcV2Zip, "Nexus Mods", 239); } catch { partialFailCaught = true; }
+        Directory.Delete(partialBlocker, recursive: true);
+        z7Ok &= partialFailCaught
+            && File.ReadAllBytes(npcDll).SequenceEqual(new byte[] { 0x4D, 0x5A, 1, 2 })
+            && File.Exists(npcCfg) && File.ReadAllText(npcCfg) == "{\\"ShowMinimap\\":true}"
+            && !Directory.EnumerateDirectories(z7Mgr.GetModsFolder(413150u), "*rollback*").Any();
+
+        // Normal upgrade after clearing blocker: MUST upgrade DLL to v2 while preserving config.json AND disabled toggle!
+        z7Mgr.ImportModZip(413150u, npcV2Zip, "Nexus Mods", 239);
+        z7Ok &= File.ReadAllBytes(npcDll).SequenceEqual(new byte[] { 0x4D, 0x5A, 9, 9, 9 })
+            && File.Exists(npcCfg) && File.ReadAllText(npcCfg) == "{\\"ShowMinimap\\":true}"
+            && !z7Mgr.ReadMods(413150u).Items.Single(x => x.Id == "Bouhm.NPCMapLocations").On;
+
+        // RC9 Z8-B: SteaMuxNexusClient SSO rejects 'vortex' & survives > 900ms (1150ms) idle wait without ClientWebSocket Aborted!
+        bool vortexRejected = false;
+        try { SteaMuxNexusClient.BuildSsoAuthorizeUrl("11111111-2222-3333-4444-555555555555", "vortex"); }
+        catch (InvalidOperationException) { vortexRejected = true; }
+        string ownUrl = SteaMuxNexusClient.BuildSsoAuthorizeUrl("11111111-2222-3333-4444-555555555555");
+        z7Ok &= vortexRejected && ownUrl.Contains("application=steamux", StringComparison.Ordinal) && !ownUrl.Contains("vortex", StringComparison.OrdinalIgnoreCase);
+
+        using var tcpRes = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        tcpRes.Start();
+        int wsPort = ((System.Net.IPEndPoint)tcpRes.LocalEndpoint).Port;
+        tcpRes.Stop();
+        using var wsHttp = new System.Net.HttpListener();
+        wsHttp.Prefixes.Add($"http://127.0.0.1:{wsPort}/");
+        wsHttp.Start();
+        string? observedAuthUrl = null;
+        using var ssoCts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var serverTask = Task.Run(async () =>
+        {
+            var ctx = await wsHttp.GetContextAsync().WaitAsync(ssoCts.Token);
+            using var serverWs = (await ctx.AcceptWebSocketAsync(null)).WebSocket;
+            var rbuf = new byte[2048];
+            var hs = await serverWs.ReceiveAsync(rbuf, ssoCts.Token);
+            string hsJson = System.Text.Encoding.UTF8.GetString(rbuf, 0, hs.Count);
+            byte[] tokFrame = System.Text.Encoding.UTF8.GetBytes("{\\"success\\":true,\\"data\\":{\\"connection_token\\":\\"tok-rc9\\"},\\"error\\":null}");
+            await serverWs.SendAsync(tokFrame, System.Net.WebSockets.WebSocketMessageType.Text, true, ssoCts.Token);
+            // Wait 1150ms (> 900ms!) to prove ClientWebSocket stays Open and never enters Aborted!
+            await Task.Delay(1150, ssoCts.Token);
+            byte[] keyFrame = System.Text.Encoding.UTF8.GetBytes("{\\"success\\":true,\\"data\\":{\\"api_key\\":\\"steaMuxTestKey_1234567890\\"},\\"error\\":null}");
+            await serverWs.SendAsync(keyFrame, System.Net.WebSockets.WebSocketMessageType.Text, true, ssoCts.Token);
+            return hsJson.Contains("\\"protocol\\":2");
+        });
+        var nxClient = new SteaMuxNexusClient();
+        var (ssoUser, ssoPrem) = nxClient.AuthorizeViaInAppSsoAsync(
+            onStatus: null,
+            ct: ssoCts.Token,
+            ssoEndpointOverride: new Uri($"ws://127.0.0.1:{wsPort}/"),
+            applicationSlugOverride: "steamux",
+            openWebFlowOverride: u => { observedAuthUrl = u; return true; },
+            pollWebFlowJsonOverride: () => "{\\"state\\":\\"open\\"}",
+            closeWebFlowOverride: () => { },
+            validateApiKeyOverride: (k, _) => Task.FromResult((k == "steaMuxTestKey_1234567890" ? "VerifiedSteaMuxUser" : "Bad", true))
+        ).GetAwaiter().GetResult();
+        bool serverOk = serverTask.GetAwaiter().GetResult();
+        wsHttp.Stop();
+        z7Ok &= serverOk && ssoUser == "VerifiedSteaMuxUser" && ssoPrem
+            && observedAuthUrl != null && observedAuthUrl.Contains("application=steamux", StringComparison.Ordinal);
     }
     Console.WriteLine($"Z7 iOS SMAPI deps, wrapper flatten & failure rollback: {(z7Ok ? "PASS" : "FAIL")}");
     failed |= !z7Ok;

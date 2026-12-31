@@ -58,10 +58,15 @@ public final class IsolatedEngineActivities {
                 blockerTitle = "无法访问本机游戏资源目录";
                 blockerReason = "目录不可读：" + depotDir.getAbsolutePath() + "。请在「导入与设置」重新导入游戏文件。";
             } else {
-                Intent externalRunner = store.getRunnerLaunchIntentForGame(appId);
+                boolean modsOn = store.isModsMasterEnabled(appId);
+                boolean missingSmapiForMods = (appId == SteaMuxCatalogAndStore.APP_STARDEW)
+                        && modsOn
+                        && store.detectStardewSmapiRunnerPackage() == null;
+                Intent externalRunner = missingSmapiForMods ? null : store.getRunnerLaunchIntentForGame(appId);
                 if (externalRunner == null) {
-                    blockerTitle = "未检测到对应的安卓运行器";
-                    blockerReason = expectedRunnerHint() + "\n当前游戏文件与 Mod 已在本机就绪，安装对应运行器后即可直接启动。";
+                    blockerTitle = missingSmapiForMods ? "未检测到安卓 SMAPI 模组运行器" : "未检测到对应的安卓运行器";
+                    blockerReason = expectedRunnerHint()
+                            + "\n受 Android 应用专属存储隔离保护，外部运行器如需读取游戏或模组文件，请先在「导入与设置」导出整理好的目录或存档包。";
                 } else {
                     try {
                         externalRunner.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
