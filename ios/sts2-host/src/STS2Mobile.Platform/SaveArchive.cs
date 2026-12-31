@@ -222,13 +222,14 @@ public static class SaveArchive
                             keepExisting = true;
                             preservedModSidecars.Add(rel);
                         }
-                        else if (!incomingPaths.Contains(rel))
+                        else
                         {
                             string innerRel = rel[(ModdedDirectory.Length + 1)..];
                             if (!SaveImportStore.IsProfileFile(innerRel)
                                 && !innerRel.Equals("profile.save.backup", StringComparison.OrdinalIgnoreCase))
                             {
                                 keepExisting = true;
+                                preservedModSidecars.Add(rel);
                             }
                         }
                     }
@@ -257,9 +258,9 @@ public static class SaveArchive
             foreach (var item in validated.Entries)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                // If the archive carries NO modded save progress and the target already had its own modded file/config at this path,
-                // keep the target's existing modded file untouched rather than overwriting it with a sidecar from a Standard-only export.
-                if (item.IsModded && !validated.HasModded && preservedModSidecars.Contains(item.RelativePath))
+                // When importing save progress (Standard or Modded) and target already had its own non-profile Mod sidecar config,
+                // keep target's existing Mod sidecar untouched; sidecar-only archives explicitly update sidecars.
+                if (item.IsModded && (validated.HasModded || validated.HasStandard) && preservedModSidecars.Contains(item.RelativePath))
                     continue;
 
                 string dest = Path.GetFullPath(Path.Combine(staging, item.RelativePath.Replace('/', Path.DirectorySeparatorChar)));

@@ -612,7 +612,7 @@ public static class SteaMuxGameZipImporter
         }, preserveExistingValidatedBrotatoDlcs: true);
         if (System.IO.Directory.Exists(depotFolder))
         {
-            foreach (string existingPck in System.IO.Directory.EnumerateFiles(depotFolder, "*.pck", System.IO.SearchOption.TopDirectoryOnly))
+            foreach (string existingPck in System.IO.Directory.EnumerateFiles(depotFolder, "*.pck", System.IO.SearchOption.AllDirectories))
             {
                 string fn = System.IO.Path.GetFileName(existingPck);
                 if (!string.Equals(fn, "Brotato.pck", StringComparison.OrdinalIgnoreCase) &&
@@ -654,14 +654,24 @@ public static class SteaMuxGameZipImporter
 
             if (preserveExistingValidatedBrotatoDlcs && System.IO.Directory.Exists(destinationFolder))
             {
-                foreach (string existingPck in System.IO.Directory.EnumerateFiles(destinationFolder, "*.pck", System.IO.SearchOption.TopDirectoryOnly))
+                var stagedPckNames = new HashSet<string>(
+                    System.IO.Directory.EnumerateFiles(staging, "*.pck", System.IO.SearchOption.AllDirectories)
+                        .Select(f => System.IO.Path.GetFileName(f)),
+                    StringComparer.OrdinalIgnoreCase);
+                foreach (string existingPck in System.IO.Directory.EnumerateFiles(destinationFolder, "*.pck", System.IO.SearchOption.AllDirectories))
                 {
                     string fn = System.IO.Path.GetFileName(existingPck);
                     if (string.Equals(fn, "Brotato.pck", StringComparison.OrdinalIgnoreCase)) continue;
-                    string stagedCopy = System.IO.Path.Combine(staging, fn);
-                    if (!System.IO.File.Exists(stagedCopy) && HasValidGodotPackHeader(existingPck, expectedMajor: 3))
+                    if (!stagedPckNames.Contains(fn) && HasValidGodotPackHeader(existingPck, expectedMajor: 3))
                     {
-                        System.IO.File.Copy(existingPck, stagedCopy, overwrite: false);
+                        string relExisting = System.IO.Path.GetRelativePath(destinationFolder, existingPck);
+                        string stagedCopy = System.IO.Path.GetFullPath(System.IO.Path.Combine(staging, relExisting));
+                        if (stagedCopy.StartsWith(rootFull, StringComparison.Ordinal) && !System.IO.File.Exists(stagedCopy))
+                        {
+                            System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(stagedCopy)!);
+                            System.IO.File.Copy(existingPck, stagedCopy, overwrite: false);
+                            stagedPckNames.Add(fn);
+                        }
                     }
                 }
             }
@@ -717,19 +727,62 @@ public static class SteaMuxGameZipImporter
         }
     }
 
+    private static bool ReadExactBytes(System.IO.Stream stream, Span<byte> buffer)
+    {
+        int total = 0;
+        while (total < buffer.Length)
+        {
+            int n = stream.Read(buffer[total..]);
+            if (n <= 0) return false;
+            total += n;
+        }
+        return true;
+    }
+
     internal static bool HasValidGodotPackHeader(string path, int expectedMajor)
     {
         try
         {
             var fi = new System.IO.FileInfo(path);
-            if (!fi.Exists || fi.Length < 88) return false;
-            Span<byte> hdr = stackalloc byte[20];
-            using var fs = System.IO.File.OpenRead(path);
-            if (fs.Read(hdr) < 20) return false;
+            long fileLen = fi.Length;
+            if (!fi.Exists || fileLen < 88) return false;
+            using var fs = new System.IO.FileStream(path, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.Read, bufferSize: 32768);
+            Span<byte> hdr = stackalloc byte[88];
+            if (!ReadExactBytes(fs, hdr)) return false;
             uint magic = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(hdr[..4]);
             if (magic != 0x43504447u) return false;
+            int fmtVer = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(hdr.Slice(4, 4));
             int major = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(hdr.Slice(8, 4));
-            return major == expectedMajor;
+            if (major != expectedMajor) return false;
+
+            if (fmtVer <= 1)
+            {
+                int entryCount = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(hdr.Slice(84, 4));
+                if (entryCount < 0 || entryCount > 500_000) return false;
+                long pos = 88L;
+                Span<byte> lenBuf = stackalloc byte[4];
+                Span<byte> tailBuf = stackalloc byte[32];
+                for (int i = 0; i < entryCount; i++)
+                {
+                    if (pos + 4L > fileLen || !ReadExactBytes(fs, lenBuf)) return false;
+                    int pathLen = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(lenBuf);
+                    if (pathLen <= 0 || pathLen > 16384 || pos + 36L + pathLen > fileLen) return false;
+                    if (fs.Seek(pathLen, System.IO.SeekOrigin.Current) != pos + 4L + pathLen) return false;
+                    if (!ReadExactBytes(fs, tailBuf)) return false;
+                    long entryOffset = System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(tailBuf[..8]);
+                    long entrySize = System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(tailBuf.Slice(8, 8));
+                    if (entryOffset < 0L || entrySize < 0L || entryOffset > fileLen || entrySize > fileLen - entryOffset)
+                        return false;
+                    pos += 36L + pathLen;
+                }
+                return true;
+            }
+
+            long fileBase = System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(hdr.Slice(24, 8));
+            long dirOffset = fmtVer >= 3 ? System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(hdr.Slice(32, 8)) : 0L;
+            if (fileBase < 0L || fileBase > fileLen || dirOffset < 0L || (dirOffset > 0L && dirOffset + 4L > fileLen))
+                return false;
+            return true;
         }
         catch
         {

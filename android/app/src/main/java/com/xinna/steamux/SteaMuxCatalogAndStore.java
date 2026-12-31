@@ -756,17 +756,46 @@ public final class SteaMuxCatalogAndStore {
         return new DepotInspection(hasValidBaseGameDepot(appId), "本地仓库已就绪", "", Collections.<MergedDlcEntry>emptyList());
     }
 
+    private static boolean readFullyExact(InputStream in, byte[] buf, int off, int len) throws java.io.IOException {
+        int total = 0;
+        while (total < len) {
+            int n = in.read(buf, off + total, len - total);
+            if (n <= 0) return false;
+            total += n;
+        }
+        return true;
+    }
+
+    private static boolean skipFullyExact(InputStream in, long bytes) throws java.io.IOException {
+        long remaining = bytes;
+        byte[] scratch = null;
+        while (remaining > 0) {
+            long skipped = in.skip(remaining);
+            if (skipped > 0) {
+                remaining -= skipped;
+                continue;
+            }
+            if (scratch == null) scratch = new byte[4096];
+            int toRead = (int) Math.min(scratch.length, remaining);
+            int n = in.read(scratch, 0, toRead);
+            if (n <= 0) return false;
+            remaining -= n;
+        }
+        return true;
+    }
+
     /**
-     * Inspects Godot .pck binary header (GDPC magic 0x43504447, format v1 for Godot 3.5 vs v2/v3 for Godot 4.5).
+     * Inspects Godot .pck binary header (GDPC magic 0x43504447, format v1 for Godot 3.5 vs v2/v3 for Godot 4.5)
+     * and verifies directory table completeness and entry payload bounds against file length.
      */
     public static String inspectGodotPackSummary(File pckFile, int expectedMajor, int expectedMinor) {
         if (pckFile == null || !pckFile.isFile() || pckFile.length() < 88) {
             return ".pck 文件缺失或长度截断";
         }
-        try (FileInputStream fis = new FileInputStream(pckFile)) {
-            byte[] hdr = new byte[96];
-            int n = fis.read(hdr);
-            if (n < 88) return ".pck 头部读取不完整";
+        long fileLen = pckFile.length();
+        try (java.io.BufferedInputStream bis = new java.io.BufferedInputStream(new FileInputStream(pckFile), 32768)) {
+            byte[] hdr = new byte[88];
+            if (!readFullyExact(bis, hdr, 0, 88)) return ".pck 头部读取不完整";
             ByteBuffer bb = ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN);
             int magic = bb.getInt(0);
             if (magic != 0x43504447) {
@@ -782,8 +811,39 @@ public final class SteaMuxCatalogAndStore {
             }
             if (fmtVer <= 1) {
                 int entryCount = bb.getInt(84);
+                if (entryCount < 0 || entryCount > 500_000) {
+                    return ".pck 目录项数量异常";
+                }
+                long pos = 88L;
+                byte[] lenBuf = new byte[4];
+                byte[] tailBuf = new byte[32];
+                ByteBuffer lenBb = ByteBuffer.wrap(lenBuf).order(ByteOrder.LITTLE_ENDIAN);
+                ByteBuffer tailBb = ByteBuffer.wrap(tailBuf).order(ByteOrder.LITTLE_ENDIAN);
+                for (int i = 0; i < entryCount; i++) {
+                    if (pos + 4L > fileLen || !readFullyExact(bis, lenBuf, 0, 4)) {
+                        return ".pck 目录表已截断损坏";
+                    }
+                    int pathLen = lenBb.getInt(0);
+                    if (pathLen <= 0 || pathLen > 16384 || pos + 36L + pathLen > fileLen) {
+                        return ".pck 目录路径记录越界损坏";
+                    }
+                    if (!skipFullyExact(bis, pathLen) || !readFullyExact(bis, tailBuf, 0, 32)) {
+                        return ".pck 目录条目读取不完整";
+                    }
+                    long entryOffset = tailBb.getLong(0);
+                    long entrySize = tailBb.getLong(8);
+                    if (entryOffset < 0L || entrySize < 0L || entryOffset > fileLen || entrySize > fileLen - entryOffset) {
+                        return ".pck 资源数据区偏移越界截断";
+                    }
+                    pos += 36L + pathLen;
+                }
                 return String.format(Locale.US, "Godot %d.%d.%d (GDPC v%d, %d 项资源) 校验通过",
-                        major, minor, patch, fmtVer, Math.max(0, entryCount));
+                        major, minor, patch, fmtVer, entryCount);
+            }
+            long fileBase = bb.getLong(24);
+            long dirOffset = fmtVer >= 3 ? bb.getLong(32) : 0L;
+            if (fileBase < 0L || fileBase > fileLen || dirOffset < 0L || (dirOffset > 0L && dirOffset + 4L > fileLen)) {
+                return ".pck 目录偏移越界损坏";
             }
             return String.format(Locale.US, "Godot %d.%d.%d (GDPC v%d) 校验通过", major, minor, patch, fmtVer);
         } catch (Exception e) {
@@ -933,6 +993,10 @@ public final class SteaMuxCatalogAndStore {
                     JSONObject o = arr.getJSONObject(i);
                     String fname = o.optString("fileName", "");
                     File pckFile = new File(depot, fname);
+                    if (!pckFile.isFile() && !fname.isEmpty()) {
+                        File nested = findFirstFileNamed(depot, fname);
+                        if (nested != null) pckFile = nested;
+                    }
                     if (!fname.isEmpty() && pckFile.isFile()
                             && inspectGodotPackSummary(pckFile, 3, 5).contains("校验通过")) {
                         out.add(new MergedDlcEntry(
@@ -2532,12 +2596,18 @@ public final class SteaMuxCatalogAndStore {
             collectFilesBySuffix(staging, ".pck", candidatePcks);
             List<String> validNewTitles = new ArrayList<>();
             for (File pck : candidatePcks) {
+                String check = inspectGodotPackSummary(pck, 3, 5);
+                if (!check.contains("校验通过")) {
+                    deleteRecursive(staging);
+                    throw new java.io.IOException("压缩包内包含损坏或截断的 .pck 资源文件 (" + pck.getName() + ")：" + check);
+                }
                 String nm = pck.getName();
                 if (nm.equalsIgnoreCase("Brotato.pck")) continue;
-                if (!looksLikeBrotatoDlcPck(nm)) continue;
-                if (inspectGodotPackSummary(pck, 3, 5).contains("校验通过")) {
-                    validNewTitles.add(inferBrotatoDlcTitleZh(nm, inferBrotatoDlcAppId(nm)));
+                if (!looksLikeBrotatoDlcPck(nm)) {
+                    deleteRecursive(staging);
+                    throw new java.io.IOException("压缩包内包含无法识别的《土豆兄弟》扩展包文件名：" + nm);
                 }
+                validNewTitles.add(inferBrotatoDlcTitleZh(nm, inferBrotatoDlcAppId(nm)));
             }
             if (validNewTitles.isEmpty()) {
                 deleteRecursive(staging);
@@ -2630,7 +2700,13 @@ public final class SteaMuxCatalogAndStore {
                     if (nm.equalsIgnoreCase("Brotato.pck") || !looksLikeBrotatoDlcPck(nm)) continue;
                     if (!inspectGodotPackSummary(oldPck, 3, 5).contains("校验通过")) continue;
                     if (findFirstFileNamed(staging, nm) == null) {
-                        copyFile(oldPck, new File(staging, nm));
+                        String depotPrefix = destDepot.getCanonicalPath() + File.separator;
+                        String oldPath = oldPck.getCanonicalPath();
+                        File targetCopy = oldPath.startsWith(depotPrefix)
+                                ? new File(staging, oldPath.substring(depotPrefix.length()))
+                                : new File(staging, nm);
+                        if (targetCopy.getParentFile() != null) targetCopy.getParentFile().mkdirs();
+                        copyFile(oldPck, targetCopy);
                     }
                 }
             }

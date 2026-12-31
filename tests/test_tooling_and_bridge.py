@@ -495,13 +495,46 @@ import java.util.zip.*;
 
 public class AndroidFullRegressionRunner {
     static byte[] validGodotPck(int fmtVer, int maj, int min, int pat) {
+        if (fmtVer <= 1) {
+            byte[] pathBytes = new byte[20];
+            byte[] rawPath = "res://pack_info.txt".getBytes(StandardCharsets.UTF_8);
+            System.arraycopy(rawPath, 0, pathBytes, 0, rawPath.length);
+            byte[] payload = "godot35-payload!".getBytes(StandardCharsets.UTF_8); // 16 bytes
+            int dirOffset = 88;
+            int dataOffset = dirOffset + 4 + pathBytes.length + 8 + 8 + 16; // 144
+            ByteBuffer bb = ByteBuffer.allocate(dataOffset + payload.length).order(ByteOrder.LITTLE_ENDIAN);
+            bb.putInt(0, 0x43504447);
+            bb.putInt(4, fmtVer);
+            bb.putInt(8, maj);
+            bb.putInt(12, min);
+            bb.putInt(16, pat);
+            bb.putInt(84, 1);
+            bb.position(dirOffset);
+            bb.putInt(pathBytes.length);
+            bb.put(pathBytes);
+            bb.putLong(dataOffset);
+            bb.putLong(payload.length);
+            bb.position(dataOffset);
+            bb.put(payload);
+            return bb.array();
+        }
         ByteBuffer bb = ByteBuffer.allocate(108).order(ByteOrder.LITTLE_ENDIAN);
         bb.putInt(0, 0x43504447);
         bb.putInt(4, fmtVer);
         bb.putInt(8, maj);
         bb.putInt(12, min);
         bb.putInt(16, pat);
-        if (fmtVer <= 1) bb.putInt(84, 12);
+        return bb.array();
+    }
+
+    static byte[] missingDirGodotPck() {
+        ByteBuffer bb = ByteBuffer.allocate(88).order(ByteOrder.LITTLE_ENDIAN);
+        bb.putInt(0, 0x43504447);
+        bb.putInt(4, 1);
+        bb.putInt(8, 3);
+        bb.putInt(12, 5);
+        bb.putInt(16, 3);
+        bb.putInt(84, 1); // declares 1 entry at offset 84, but file ends at byte 88!
         return bb.array();
     }
 
@@ -897,6 +930,77 @@ public class AndroidFullRegressionRunner {
         System.out.println("brotato_damaged_and_dlc_order=PASS");
     }
 
+    static void testRc5BrotatoTruncatedPckAndMixedDlcAtomicity(File base) throws Exception {
+        byte[] g35 = validGodotPck(1, 3, 5, 3);
+        byte[] missingDir = missingDirGodotPck();
+
+        // 1. All 6 Brotato invalid/truncated/mixed-DLC cases must leave existing depot + DLCs + manifest untouched!
+        String[] cases = new String[]{
+            "full_zip_bad_dlc",
+            "append_bad_dlc_only",
+            "append_valid_and_bad_dlcs",
+            "full_zip_main_missing_directory",
+            "full_zip_dlc_missing_directory",
+            "append_dlc_missing_directory"
+        };
+        for (String mode : cases) {
+            Context ctx = new Context(new File(base, mode));
+            SteaMuxCatalogAndStore store = new SteaMuxCatalogAndStore(ctx);
+            Map<String, byte[]> seed = new LinkedHashMap<>();
+            seed.put("Brotato.pck", g35);
+            seed.put("BrotatoAbyssalTerrors.pck", g35);
+            store.importGameZip(SteaMuxCatalogAndStore.APP_BROTATO, Uri.fromFile(makeZip(new File(base, mode + "_seed.zip"), seed)));
+            File depot = new File(store.gameRoot(SteaMuxCatalogAndStore.APP_BROTATO), "depot");
+            Map<String, String> before = snapshotTree(depot);
+
+            Map<String, byte[]> candidate = new LinkedHashMap<>();
+            boolean additive = mode.startsWith("append_");
+            if ("full_zip_bad_dlc".equals(mode)) {
+                candidate.put("Brotato.pck", g35);
+                candidate.put("BrotatoNewDawn.pck", "not-a-godot-pack".getBytes(StandardCharsets.UTF_8));
+            } else if ("append_bad_dlc_only".equals(mode)) {
+                candidate.put("BrotatoNewDawn.pck", "corrupt-dlc".getBytes(StandardCharsets.UTF_8));
+            } else if ("append_valid_and_bad_dlcs".equals(mode)) {
+                candidate.put("BrotatoNewDawn.pck", g35);
+                candidate.put("BrotatoBroken_dlc.pck", "corrupt-second-dlc".getBytes(StandardCharsets.UTF_8));
+            } else if ("full_zip_main_missing_directory".equals(mode)) {
+                candidate.put("Brotato.pck", missingDir);
+            } else if ("full_zip_dlc_missing_directory".equals(mode)) {
+                candidate.put("Brotato.pck", g35);
+                candidate.put("BrotatoNewDawn.pck", missingDir);
+            } else if ("append_dlc_missing_directory".equals(mode)) {
+                candidate.put("BrotatoNewDawn.pck", missingDir);
+            }
+            File candZip = makeZip(new File(base, mode + "_cand.zip"), candidate);
+            boolean rejected = false;
+            try {
+                if (additive) store.importBrotatoDlcArchive(Uri.fromFile(candZip));
+                else store.importGameZip(SteaMuxCatalogAndStore.APP_BROTATO, Uri.fromFile(candZip));
+            } catch (IOException expected) {
+                rejected = true;
+            }
+            Map<String, String> after = snapshotTree(depot);
+            if (!rejected || !before.equals(after) || store.readMergedDlcs(SteaMuxCatalogAndStore.APP_BROTATO).size() != 1) {
+                throw new AssertionError("RC5 Brotato guard failed in mode=" + mode + " rejected=" + rejected + " equal=" + before.equals(after));
+            }
+        }
+
+        // 2. Nested DLC/Brotato_Abyssal_Terrors.pck preserved across subsequent base-only Brotato.pck re-import!
+        Context nestedCtx = new Context(new File(base, "nested_dlc"));
+        SteaMuxCatalogAndStore nestedStore = new SteaMuxCatalogAndStore(nestedCtx);
+        Map<String, byte[]> first = new LinkedHashMap<>();
+        first.put("Brotato.pck", g35);
+        first.put("DLC/Brotato_Abyssal_Terrors.pck", g35);
+        nestedStore.importGameZip(SteaMuxCatalogAndStore.APP_BROTATO, Uri.fromFile(makeZip(new File(base, "nested_1.zip"), first)));
+        Map<String, byte[]> second = new LinkedHashMap<>();
+        second.put("Brotato.pck", g35);
+        nestedStore.importGameZip(SteaMuxCatalogAndStore.APP_BROTATO, Uri.fromFile(makeZip(new File(base, "nested_2.zip"), second)));
+        if (nestedStore.readMergedDlcs(SteaMuxCatalogAndStore.APP_BROTATO).size() != 1) {
+            throw new AssertionError("Nested DLC was lost on Android base reimport!");
+        }
+        System.out.println("rc5_brotato_pck_and_mixed_dlc=PASS");
+    }
+
     static void testGuestClaimCollisionAndLegacyBackups(File base) throws Exception {
         SteaMuxKeystoreVault.activeSid = null;
         SteaMuxKeystoreVault.switchCountdown = -1;
@@ -1050,6 +1154,7 @@ public class AndroidFullRegressionRunner {
         testAccountSwitchRaceAndGuestClaim(new File(root, "acct_race"));
         testSaveImportAtomicityAndModVerify(new File(root, "import_mod"));
         testBrotatoDamagedWithValidDlcAndDlcOrder(new File(root, "brotato_rc4"));
+        testRc5BrotatoTruncatedPckAndMixedDlcAtomicity(new File(root, "brotato_rc5"));
         testGuestClaimCollisionAndLegacyBackups(new File(root, "claim_rc4"));
         testConcurrentOverlapChangingProviderAndLargeRoundtrip(new File(root, "conc_rc4"));
     }
@@ -1095,6 +1200,7 @@ public class AndroidFullRegressionRunner {
             self.assertIn("account_switch_race_and_guest_claim=PASS", proc.stdout)
             self.assertIn("brotato_base_and_2dlc_merge=PASS", proc.stdout)
             self.assertIn("brotato_damaged_and_dlc_order=PASS", proc.stdout)
+            self.assertIn("rc5_brotato_pck_and_mixed_dlc=PASS", proc.stdout)
             self.assertIn("guest_claim_collision_and_legacy_backup=PASS", proc.stdout)
             self.assertIn("concurrent_provider_and_130m_roundtrip=PASS", proc.stdout)
 
@@ -1207,6 +1313,7 @@ public class AndroidFullRegressionRunner {
                 extract_cs_member("private void RecoverInterruptedSavesSwap(uint appId)"),
                 extract_cs_member("private static List<(SteaMuxBackupSlot Slot, string ZipPath)> ReadAllBackupSlots(string folder)"),
                 extract_cs_member("private static void CopySubtreeIfPresent(string fromDir, string toDir)"),
+                extract_cs_member("private static void CopyConfigSidecarsIfPresent(string fromDir, string toDir)"),
                 extract_cs_member("private static void ExtractEntryVerified(ZipArchiveEntry entry, string destPath, long maxTotalBytes, ref long runningTotal)"),
                 extract_cs_member("private static void WriteJsonAtomically(string path, JsonObject obj)"),
             ]
@@ -1583,6 +1690,138 @@ try
         failed |= !isolated;
     }
 
+    // Z5 (RC5): S5 Mod progress import for 1942280 & 413150 preserves destination mod_cfg.json whether ZIP omits or includes mod_cfg.json,
+    // while config-only archive still updates mod_cfg.json without touching progress!
+    bool s5AllOk = true;
+    foreach (var (s5App, s5Rel, oldPayload, newPayload) in new[]
+    {
+        (1942280u, "progress.save", "{\\"gold\\":1}", "{\\"gold\\":99}"),
+        (413150u, "Farm_123/Farm_123", "<SaveGame>old</SaveGame>", "<SaveGame>new</SaveGame>"),
+    })
+    {
+        foreach (bool cfgInZip in new[] { false, true })
+        {
+            string s5Dir = Path.Combine(tmp.FullName, $"s5_{s5App}_{cfgInZip}");
+            var dstMgr = new SteaMuxMultiGameManager(Path.Combine(s5Dir, "dst")) { CurrentAccountKey = acct };
+            dstMgr.EnsureIsolatedFolders(s5App);
+            string dstStd = Path.Combine(dstMgr.GetSavesFolder(s5App, false), s5Rel);
+            string dstMod = Path.Combine(dstMgr.GetSavesFolder(s5App, true), s5Rel);
+            string dstCfg = Path.Combine(dstMgr.GetSavesFolder(s5App, true), "mod_cfg.json");
+            Directory.CreateDirectory(Path.GetDirectoryName(dstStd)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(dstMod)!);
+            File.WriteAllText(dstStd, "KEEP_STD");
+            File.WriteAllText(dstMod, oldPayload);
+            File.WriteAllText(dstCfg, "{\\"setting\\":2}");
+
+            var srcMgr = new SteaMuxMultiGameManager(Path.Combine(s5Dir, "src")) { CurrentAccountKey = acct };
+            srcMgr.EnsureIsolatedFolders(s5App);
+            string srcMod = Path.Combine(srcMgr.GetSavesFolder(s5App, true), s5Rel);
+            Directory.CreateDirectory(Path.GetDirectoryName(srcMod)!);
+            File.WriteAllText(srcMod, newPayload);
+            if (cfgInZip)
+                File.WriteAllText(Path.Combine(srcMgr.GetSavesFolder(s5App, true), "mod_cfg.json"), "{\\"setting\\":1}");
+
+            string exported = srcMgr.ExportSavesZip(new SteaMuxGameEntry(s5App, "Game" + s5App))!;
+            var insp = dstMgr.InspectSaveZip(s5App, exported);
+            dstMgr.ImportSaveZip(s5App, exported);
+            bool caseOk = !insp.HasStandard && insp.HasModded
+                && File.ReadAllText(dstStd) == "KEEP_STD"
+                && File.ReadAllText(dstMod) == newPayload
+                && File.ReadAllText(dstCfg) == "{\\"setting\\":2}";
+            s5AllOk &= caseOk;
+        }
+    }
+    // Config-only archive updates mod_cfg.json while keeping both Standard and Modded progress
+    {
+        string cOnlyDir = Path.Combine(tmp.FullName, "s5_cfg_only");
+        var cm = new SteaMuxMultiGameManager(cOnlyDir) { CurrentAccountKey = acct };
+        cm.EnsureIsolatedFolders(1942280u);
+        string cs = Path.Combine(cm.GetSavesFolder(1942280u, false), "progress.save");
+        string cmd = Path.Combine(cm.GetSavesFolder(1942280u, true), "progress.save");
+        string ccfg = Path.Combine(cm.GetSavesFolder(1942280u, true), "mod_cfg.json");
+        File.WriteAllText(cs, "KEEP_STD");
+        File.WriteAllText(cmd, "KEEP_MOD");
+        File.WriteAllText(ccfg, "{\\"setting\\":2}");
+        string czip = Path.Combine(cOnlyDir, "cfg_only.zip");
+        using (var z = ZipFile.Open(czip, ZipArchiveMode.Create))
+        {
+            using var w = new StreamWriter(z.CreateEntry("modded/mod_cfg.json").Open());
+            w.Write("{\\"setting\\":9}");
+        }
+        var cinsp = cm.InspectSaveZip(1942280u, czip);
+        cm.ImportSaveZip(1942280u, czip);
+        s5AllOk &= !cinsp.HasStandard && !cinsp.HasModded && cinsp.HasModSidecarsOnly
+            && File.ReadAllText(cs) == "KEEP_STD"
+            && File.ReadAllText(cmd) == "KEEP_MOD"
+            && File.ReadAllText(ccfg) == "{\\"setting\\":9}";
+    }
+    Console.WriteLine($"Z5 S5 Mod progress + sidecar preservation: {(s5AllOk ? "PASS" : "FAIL")}");
+    failed |= !s5AllOk;
+
+    // Z6 (RC5): iOS SteaMuxGameZipImporter truncated PCK directory rejection + nested DLC/Brotato_Abyssal_Terrors.pck retention!
+    static byte[] MakeGdpcV1(int totalLen, int entryCount)
+    {
+        byte[] b = new byte[totalLen];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(0, 4), 0x43504447u);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(b.AsSpan(4, 4), 1);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(b.AsSpan(8, 4), 3);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(b.AsSpan(12, 4), 5);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(b.AsSpan(16, 4), 3);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(b.AsSpan(84, 4), entryCount);
+        return b;
+    }
+    bool z6Ok = true;
+    foreach (var (tag, entriesMap) in new (string, Dictionary<string, byte[]>)[]
+    {
+        ("main_missing_dir", new() { ["Brotato.pck"] = MakeGdpcV1(88, 1) }),
+        ("dlc_missing_dir", new() { ["Brotato.pck"] = MakeGdpcV1(112, 0), ["Brotato_New_Dawn.pck"] = MakeGdpcV1(88, 1) }),
+    })
+    {
+        string dir6 = Directory.CreateDirectory(Path.Combine(tmp.FullName, "z6_" + tag)).FullName;
+        string dep6 = Directory.CreateDirectory(Path.Combine(dir6, "depot")).FullName;
+        byte[] origBase = MakeGdpcV1(120, 0);
+        byte[] origDlc = MakeGdpcV1(124, 0);
+        File.WriteAllBytes(Path.Combine(dep6, "Brotato.pck"), origBase);
+        File.WriteAllBytes(Path.Combine(dep6, "Brotato_Abyssal_Terrors.pck"), origDlc);
+        string zip6 = Path.Combine(dir6, "bad.zip");
+        using (var z = ZipFile.Open(zip6, ZipArchiveMode.Create))
+        {
+            foreach (var kv in entriesMap)
+            {
+                using var s = z.CreateEntry(kv.Key).Open();
+                s.Write(kv.Value);
+            }
+        }
+        var r6 = SteaMuxGameZipImporter.ImportArchive(1942280u, zip6, dep6, CancellationToken.None);
+        z6Ok &= !r6.Ok
+            && File.ReadAllBytes(Path.Combine(dep6, "Brotato.pck")).SequenceEqual(origBase)
+            && File.ReadAllBytes(Path.Combine(dep6, "Brotato_Abyssal_Terrors.pck")).SequenceEqual(origDlc)
+            && !File.Exists(Path.Combine(dep6, "Brotato_New_Dawn.pck"));
+    }
+    {
+        string dirNested = Directory.CreateDirectory(Path.Combine(tmp.FullName, "z6_nested")).FullName;
+        string depNested = Path.Combine(dirNested, "depot");
+        string zFirst = Path.Combine(dirNested, "first.zip");
+        using (var z = ZipFile.Open(zFirst, ZipArchiveMode.Create))
+        {
+            using (var s1 = z.CreateEntry("Brotato/Brotato.pck").Open()) s1.Write(MakeGdpcV1(112, 0));
+            using (var s2 = z.CreateEntry("Brotato/DLC/Brotato_Abyssal_Terrors.pck").Open()) s2.Write(MakeGdpcV1(116, 0));
+        }
+        var res1 = SteaMuxGameZipImporter.ImportArchive(1942280u, zFirst, depNested, CancellationToken.None);
+        string zSecond = Path.Combine(dirNested, "second.zip");
+        using (var z = ZipFile.Open(zSecond, ZipArchiveMode.Create))
+        {
+            using var s1 = z.CreateEntry("Brotato/Brotato.pck").Open();
+            s1.Write(MakeGdpcV1(140, 0));
+        }
+        var res2 = SteaMuxGameZipImporter.ImportArchive(1942280u, zSecond, depNested, CancellationToken.None);
+        z6Ok &= res1.Ok && res2.Ok
+            && File.Exists(Path.Combine(depNested, "DLC", "Brotato_Abyssal_Terrors.pck"))
+            && res2.MergedDlcPacks.Count == 1;
+    }
+    Console.WriteLine($"Z6 iOS Brotato PCK bounds & nested DLC retention: {(z6Ok ? "PASS" : "FAIL")}");
+    failed |= !z6Ok;
+
     return failed ? 1 : 0;
 }
 finally
@@ -1603,6 +1842,239 @@ finally
             self.assertIn("Z4 S1+S4+GameZipImporter guards: PASS", proc.stdout)
             self.assertIn("Account cold-restart & alias migration: coldOk=True migOk=True PASS", proc.stdout)
             self.assertIn("S2 N=10 pick=oldest active=SAVE-1 expected=SAVE-1 slotsAfter=10 PASS", proc.stdout)
+            self.assertIn("Z5 S5 Mod progress + sidecar preservation: PASS", proc.stdout)
+            self.assertIn("Z6 iOS Brotato PCK bounds & nested DLC retention: PASS", proc.stdout)
+
+    def test_09_ios_spire2_update_rollback_low_space_and_prepare_cancel(self) -> None:
+        dotnet = shutil.which("dotnet") or "/home/zhangjiaen.cpfo/miniconda3/envs/mini_tk/bin/dotnet"
+        if not pathlib.Path(dotnet).exists() and shutil.which("dotnet") is None:
+            self.skipTest("dotnet SDK not installed on this runner")
+
+        base = REPO_ROOT / "ios" / "sts2-host" / "src"
+        installer_lines = (base / "STS2Mobile.Launcher" / "GameInstaller.cs").read_text(encoding="utf-8").splitlines()
+        installer_cs = "\n".join(installer_lines[0:3] + installer_lines[9:268])
+
+        stea_src = (base / "STS2Mobile.FullGame" / "Launcher.SteaMux.cs").read_text(encoding="utf-8")
+        launcher_base_src = (base / "STS2Mobile.FullGame" / "Launcher.cs").read_text(encoding="utf-8")
+
+        def slice_between(src: str, start_marker: str, end_marker: str) -> str:
+            s = src.index(start_marker)
+            e = src.index(end_marker, s)
+            return src[s:e]
+
+        extracted_launcher = "\n\n".join([
+            slice_between(stea_src, "private void RefreshHall(", "internal bool HallIsAppDownloading("),
+            slice_between(stea_src, "internal void HallCancelActiveOperation()", "internal void HallCancelAuthIfPending()"),
+            slice_between(stea_src, "internal const string CancelledUpdateSentinel", "/// <summary>Runs Stardew Valley (413150)"),
+            slice_between(stea_src, "internal async Task HallApplySelectedUpdatesAsync(", "private void CreatePreUpdateBackupFailClosed("),
+            slice_between(launcher_base_src, "private async Task<bool> FinishSetupAsync()", "/// <summary>The screen the player closes the app from.</summary>"),
+        ])
+        exc_line = "public sealed class SteaMuxInsufficientSpaceException(string message) : System.IO.IOException(message);"
+
+        harness_cs = r'''
+using System.Globalization;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+bool allPassed = true;
+foreach (string mode in new[] {
+    "normal", "cancel_download", "download_error", "prepare_refused", "mount_failed",
+    "cancel_prepare", "low_cancel", "low_confirm", "low_confirm_error", "no_space"
+}) {
+    State.Mode = mode;
+    var dir = Path.Combine(Directory.GetCurrentDirectory(), mode);
+    string root = Path.Combine(dir, "game");
+    Directory.CreateDirectory(root);
+    string oldMarker = Path.Combine(root, "old-build-marker");
+    File.WriteAllBytes(oldMarker, new byte[800]);
+    string save = Path.Combine(dir, "saves.marker");
+    File.WriteAllText(save, "unchanged");
+    State.Target = "none";
+    State.OldMarker = oldMarker;
+    State.SheetOpenedCleanly = true;
+    DeviceStorage.Available = mode == "no_space" ? 100 : mode.StartsWith("low") ? 300 : 2000;
+
+    var l = new Launcher(root);
+    State.Cancel = l.HallCancelActiveOperation;
+    var update = new SteaMuxUpdatePlan(2868840, true, new("public", 100, 42), []);
+    var ui = l._hall!;
+    await l.HallApplySelectedUpdatesAsync(update, true, []);
+    if (!State.SheetOpenedCleanly) allPassed = false;
+
+    bool old = File.Exists(oldMarker);
+    bool rollback = File.Exists(Path.Combine(root + ".rollback", "old-build-marker"));
+    bool livePending = File.Exists(root + ".download.json");
+    bool stagedPending = File.Exists(root + ".staging.download.json");
+    bool installed = l.HallIsAppInstalled(2868840);
+    var step = l._view.Step;
+
+    bool modeOk = mode switch {
+        "normal" => !old && !rollback && step == SetupStep.Reopen && installed,
+        "cancel_download" => old && !rollback && stagedPending && step == SetupStep.None && installed && !ui.ToastIsError,
+        "download_error" => old && !rollback && stagedPending && step == SetupStep.None && installed && ui.RetryOpened && ui.Toast.Contains("injected connection drop"),
+        "prepare_refused" => old && !rollback && step == SetupStep.None && installed && ui.Toast.Contains("injected preparation failure"),
+        "mount_failed" => old && !rollback && step == SetupStep.None && installed && ui.Toast.Contains("挂载校验未通过"),
+        "cancel_prepare" => old && !rollback && step == SetupStep.None && installed && !ui.ToastIsError,
+        "low_cancel" => old && !rollback && !livePending && step == SetupStep.None && installed && !ui.ToastIsError && !ui.Toast.Contains("待确认覆盖更新"),
+        "low_confirm" => !old && !rollback && !livePending && step == SetupStep.Reopen && installed && !ui.Toast.Contains("待确认覆盖更新"),
+        "low_confirm_error" => livePending && step == SetupStep.None && ui.RetryOpened && ui.Toast.Contains("injected connection drop") && !ui.Toast.Contains("待确认覆盖更新"),
+        "no_space" => old && !rollback && step == SetupStep.None && installed && ui.SpaceSheetOpened,
+        _ => false,
+    };
+    if (File.ReadAllText(save) != "unchanged") modeOk = false;
+    Console.WriteLine($"{mode}: old={old} rollback={rollback} step={step} installed={installed} retry={ui.RetryOpened} toast={ui.Toast} {(modeOk ? "PASS" : "FAIL")}");
+    allPassed &= modeOk;
+}
+return allPassed ? 0 : 1;
+
+static class State {
+    public static string Mode = "", Target = "", OldMarker = "";
+    public static bool SheetOpenedCleanly = true;
+    public static Action Cancel = null!;
+    public static void FireAndForget(this Task task, string tag) => _ = task;
+}
+class Launcher {
+    public Launcher(string live) { ActiveGameFolder = live; _installer = new(live, GameProfile.Known, () => DeviceStorage.Available); }
+    readonly GameInstaller _installer;
+    readonly string ActiveGameFolder;
+    readonly CancellationTokenSource _stop = new();
+    CancellationTokenSource? _attempt = null, _hallOp;
+    uint? _hallDownloadingAppId;
+    double _hallDownloadFraction;
+    bool _hallDownloadCanPause = true, _hallSpireRollbackAvailable;
+    string _hallDownloadTitle = "", _hallDownloadDetail = "", LauncherFolder = "launcher", NoGame = "no game", Damaged = "mount failed", Reopen = "reopen", HallAccountKey = "test";
+    string? _noGameReason, _tourSandboxUserRoot = null;
+    bool _modsPrepared, _gameStarted = false;
+    public Ui? _hall = new(); public Ui _view = new(), _warmup = new(), MultiGames = new();
+    Ui _install = new(), _login = new();
+    InstalledBuild? Installed => null;
+    void HallCancelAuthIfPending() {}
+    void SyncHallAccountContext(bool clearTransientCaches) {}
+    void SetLegacyViewSuspended(bool mode) {}
+    void UpdateInlineProgress(double fraction, string text, string detail) {}
+    void InvalidateHallDiskCaches() {}
+    void ShowEntry() => RefreshHall();
+    void ShowReopen(string s, bool openGameNext = false, bool skipWarmup = false) { _view.Step = SetupStep.Reopen; }
+    void AddChild(Ui c) {} void MoveChild(Ui c, int i) {}
+    Task WarmShadersAsync(CancellationToken t) => Task.CompletedTask;
+    bool ShouldAskBeforeCellular() => false;
+    void Play() => throw new NotSupportedException();
+    void HallPrimaryPlayOrDownload(uint id, bool cellularConfirmed) {}
+    void CreatePreUpdateBackupFailClosed(uint id) {}
+    Task<(bool, string, bool)> HallInstallWorkshopItemCoreAsync(uint a, ulong b, CancellationToken t) => throw new NotSupportedException();
+    Task<string?> HallRunDownloadMultiGameAsync(uint id, string? forceBranch, bool showReadySheetAfter, bool quietSuccess) => throw new NotSupportedException();
+''' + extracted_launcher + r'''
+}
+class Ui {
+    public SetupStep Step; public bool Visible;
+    public string CurrentAccountKey = "", Toast = "-";
+    public bool ToastIsError, RetryOpened, SpaceSheetOpened;
+    public object Connection => this;
+    public Task ConnectAndVerifyAsync(CancellationToken t) => Task.CompletedTask;
+    public Task<Builds> ReadBuildsAsync(CancellationToken t) => Task.FromResult(new Builds());
+    public void OpenLowSpaceOverwriteConfirmSheet(Action onConfirm, Action? onCancel = null) {
+        State.SheetOpenedCleanly = File.Exists(State.OldMarker) && State.Target == "none" && Toast == "-";
+        Task.Run(() => {
+            if (State.Mode == "low_cancel") onCancel!();
+            else onConfirm();
+        });
+    }
+    public void ShowBannerToast(string t, bool isErr) { Toast = t; ToastIsError = isErr; }
+    public void OpenCellularConfirmSheet(string a, string b, Action f) => throw new NotSupportedException();
+    public void SetBusyOverlay(string? s) {}
+    public void CloseSheet() {}
+    public void OpenNotOwnedSheet(uint id) {}
+    public void OpenInsufficientSpaceSheet(uint id, string t) { SpaceSheetOpened = true; }
+    public void OpenQueryFailureRetrySheet(uint id, string t, Action retry) { RetryOpened = true; }
+    public void Rebuild() {} public void Hide() {} public Ui? GetParent() => null;
+    public bool IsInstalled(uint id) => false;
+}
+enum SetupStep { None, Effects, Reopen }
+static class GameLoader { public static bool GameIsPresent => true; }
+static class ShaderWarmup { public static bool IsNeeded => false; }
+static class GameMount { public static bool MountPrepared() => State.Mode != "mount_failed"; }
+static class GamePreparation {
+    public static Task<CodeCheck> CheckCodeAsync(string f) => throw new NotSupportedException();
+    public static Task<Result> RunAsync(Action<int, int> progress) {
+        if (State.Mode == "cancel_prepare") State.Cancel();
+        progress(1, 1);
+        return Task.FromResult(State.Mode == "prepare_refused"
+            ? new Result(PreparationStatus.Refused, "injected preparation failure")
+            : new Result(PreparationStatus.Prepared, null));
+    }
+}
+enum PreparationStatus { Prepared, Cached, Refused }
+record Result(PreparationStatus Status, string? Message);
+static class GD { public static void PushError(string s) {} }
+record Callable(Action Action) { public static Callable From(Action a) => new(a); public void CallDeferred() => Action(); }
+static class DeviceStorage { public static long Available; public static long FreeBytes(string path) => Available; public static void ExcludeFromBackup(string p) {} }
+static class AppStorage { public static string FormatBytes(long n) => n + " bytes"; }
+static class SteamBuildsSeen { public static void Write(string p, Builds builds) {} }
+static class SteamApp { public const uint Id = 2868840; }
+class Builds { public BranchBuild? For(string s) => new(s, 100, 42); public BranchBuild? Normal => null; public BranchBuild? Beta => null; }
+public record BranchBuild(string Branch, uint BuildId, ulong ManifestId);
+record SteaMuxUpdatePlan(uint AppId, bool GameHasUpdate, BranchBuild? TargetGameBuild, List<Mod> ModUpdates, long EstimatedGameBytes = 96, bool IsEstimatedSize = true);
+record Mod(Entry Item); record Entry(ulong Id, string Title, long Bytes);
+public record ModLeftOut;
+public record CodeCheck(string? Reason, IReadOnlyList<string> Skipped, IReadOnlyList<ModLeftOut>? LeftOut);
+public record GameProfile(string Version = "fake") {
+    public static IReadOnlyList<GameProfile> Known = [new()];
+    public ProfileMetadata? Steam => new(42, 1000);
+    public string? Pin(string path) => null;
+}
+public record ProfileMetadata(ulong Manifest, long PeakDiskBytes);
+record InstalledBuild(string Branch, ulong ManifestId, uint BuildId, string Version, bool Tested) {
+    public const string NormalBranch = "public", BetaBranch = "beta";
+    public static InstalledBuild? Read(string p) => null;
+    public static string? ReadVersion(string f) => null;
+    public void Write(string p) => File.WriteAllText(Path.Combine(p, "new-build-marker"), Version);
+}
+static class GameFolder { public const string Original = "orig", GamePack = "pack.pck"; }
+static class GameLayout { public const uint Depot = 1; public const string ReleaseInfo = "release"; public static LayoutFile[] Files = [new("new.dat", "new.dat", false)]; }
+record LayoutFile(string GamePath, string DepotPath, bool Optional);
+public record Chunk(int CompressedLength);
+public record SourceFile(string FileName, long TotalSize, List<Chunk> Chunks);
+public record DepotManifest() { public List<SourceFile> Files => [new("new.dat", 1000, [new(1000)])]; }
+public record DepotFile(SourceFile Source, string Path, string? Pin);
+public interface IDepotChunkSource {}
+class SteamDepot : IDepotChunkSource, IDisposable {
+    public static Task<SteamDepot> OpenAsync(object conn, uint app, uint depot, ulong manifest, string branch, CancellationToken t) => Task.FromResult(new SteamDepot());
+    public DepotManifest Manifest => new(); public void Dispose() {}
+}
+public record DepotDownloadResult;
+public class DepotDownload(IDepotChunkSource source, IReadOnlyList<DepotFile> files, Action<long, long>? progress = null) {
+    public Task<DepotDownloadResult> RunAsync(CancellationToken cancellationToken) {
+        _ = source; string path = files.Single().Path; State.Target = Path.GetFileName(Path.GetDirectoryName(path))!;
+        File.WriteAllBytes(path, new byte[100]); progress?.Invoke(100, 1000);
+        if (State.Mode == "cancel_download") { State.Cancel(); cancellationToken.ThrowIfCancellationRequested(); }
+        if (State.Mode.EndsWith("error")) throw new IOException("injected connection drop");
+        File.WriteAllBytes(path, new byte[1000]); progress?.Invoke(1000, 1000); return Task.FromResult(new DepotDownloadResult());
+    }
+}
+''' + exc_line
+
+        with tempfile.TemporaryDirectory(prefix="steamux-spire-update-proof-") as td:
+            d = pathlib.Path(td)
+            (d / "Program.cs").write_text(harness_cs, encoding="utf-8")
+            (d / "GameInstaller.cs").write_text(installer_cs, encoding="utf-8")
+            (d / "SpireUpdateProof.csproj").write_text(
+                '<Project Sdk="Microsoft.NET.Sdk">\n'
+                "  <PropertyGroup>\n"
+                "    <OutputType>Exe</OutputType>\n"
+                "    <TargetFramework>net8.0</TargetFramework>\n"
+                "    <ImplicitUsings>enable</ImplicitUsings>\n"
+                "    <Nullable>enable</Nullable>\n"
+                "    <LangVersion>preview</LangVersion>\n"
+                "    <NoWarn>CS0414;CS8602</NoWarn>\n"
+                "  </PropertyGroup>\n"
+                "</Project>\n",
+                encoding="utf-8",
+            )
+            proc = subprocess.run([dotnet, "run", "--project", str(d / "SpireUpdateProof.csproj"), "-c", "Release"], cwd=str(d), capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+            for m in ("normal", "cancel_download", "download_error", "prepare_refused", "mount_failed", "cancel_prepare", "low_cancel", "low_confirm", "low_confirm_error", "no_space"):
+                self.assertIn(f"{m}:", proc.stdout)
+                self.assertNotIn("FAIL", proc.stdout)
 
 
 if __name__ == "__main__":

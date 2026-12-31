@@ -74,6 +74,8 @@ public partial class Launcher
     private double _hallDownloadFraction;
     private string _hallDownloadTitle = "";
     private string _hallDownloadDetail = "";
+    private bool _hallDownloadCanPause = true;
+    private bool _hallSpireRollbackAvailable;
     private double _updaterPollElapsed;
     private bool _hallStartupSettled;
 
@@ -117,6 +119,7 @@ public partial class Launcher
     internal double HallDownloadFraction => _hallDownloadFraction;
     internal string HallDownloadTitle => _hallDownloadTitle;
     internal string HallDownloadDetail => _hallDownloadDetail;
+    internal bool HallDownloadCanPause => _hallDownloadCanPause;
 
     private string? ActiveAccountId => _tourSandboxAccountId ?? (_login?.HasStoredCredentials == true ? TryHallAccountId() : null);
 
@@ -734,7 +737,8 @@ public partial class Launcher
 
     internal void HallCancelActiveOperation()
     {
-        _hallOp?.Cancel();
+        if (_hallDownloadingAppId != 2868840 || _hallDownloadCanPause || _hallSpireRollbackAvailable)
+            _hallOp?.Cancel();
         _attempt?.Cancel();
         HallCancelAuthIfPending();
     }
@@ -954,6 +958,8 @@ public partial class Launcher
         finally { _hallOp = null; }
     }
 
+    internal const string CancelledUpdateSentinel = "已取消下载";
+
     /// <summary>Runs Spire 2 (2868840) Steam depot download + ASTC texture conversion with in-place button progress (Screen 05).</summary>
     internal async Task<string?> HallRunDownloadSpire2Async(bool autoEnterAfter, string? forceBranch = null, bool quietSuccess = false, bool allowInPlaceOverwriteWhenLowSpace = false)
     {
@@ -961,6 +967,8 @@ public partial class Launcher
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
         _hallOp = cts;
         _hallDownloadingAppId = 2868840;
+        _hallDownloadCanPause = true;
+        _hallSpireRollbackAvailable = false;
         _hallDownloadFraction = 0.01;
         _hallDownloadTitle = "正在核验入库状态";
         _hallDownloadDetail = "直连 Steam 验证账号授权...";
@@ -969,6 +977,7 @@ public partial class Launcher
         bool hadInstalledPlayableGame = HallIsAppInstalled(2868840);
         string liveGameFolder = ActiveGameFolder.TrimEnd(System.IO.Path.DirectorySeparatorChar);
         string stagedGameFolder = liveGameFolder + ".staging";
+        bool swappedWithRollback = false;
         var stagedInstaller = new GameInstaller(
             stagedGameFolder,
             GameProfile.Known,
@@ -982,11 +991,13 @@ public partial class Launcher
             UpdateInlineProgress(0.03, "正在读取仓库清单", "正在获取《杀戮尖塔 2》最新构建...");
 
             GameVersionCheck chosenCheck;
-            if (_installer.Pending is { } pending && forceBranch == null)
+            if (_installer.Pending is { } pending &&
+                (forceBranch == null || string.Equals(pending.Branch, forceBranch, StringComparison.OrdinalIgnoreCase)))
             {
                 chosenCheck = _installer.CheckPending(pending);
             }
-            else if (hadInstalledPlayableGame && stagedInstaller.Pending is { } stagedPending && forceBranch == null)
+            else if (hadInstalledPlayableGame && stagedInstaller.Pending is { } stagedPending &&
+                     (forceBranch == null || string.Equals(stagedPending.Branch, forceBranch, StringComparison.OrdinalIgnoreCase)))
             {
                 chosenCheck = stagedInstaller.CheckPending(stagedPending);
             }
@@ -1024,12 +1035,25 @@ public partial class Launcher
                 }
                 else if (!allowInPlaceOverwriteWhenLowSpace)
                 {
+                    if (_hall == null)
+                        throw new OperationCanceledException(cts.Token);
+
+                    var confirmTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    using var cancelReg = cts.Token.Register(() => confirmTcs.TrySetCanceled(cts.Token));
                     _hallDownloadingAppId = null;
                     RefreshHall();
-                    _hall?.OpenLowSpaceOverwriteConfirmSheet(
-                        () => HallRunDownloadSpire2Async(autoEnterAfter, forceBranch, quietSuccess, allowInPlaceOverwriteWhenLowSpace: true)
-                            .FireAndForget("Hall Spire 2 low-space update"));
-                    return "待确认覆盖更新";
+                    _hall.OpenLowSpaceOverwriteConfirmSheet(
+                        () => confirmTcs.TrySetResult(true),
+                        () => confirmTcs.TrySetResult(false));
+
+                    bool confirmed = await confirmTcs.Task;
+                    if (!confirmed)
+                        throw new OperationCanceledException(cts.Token);
+
+                    _hallDownloadingAppId = 2868840;
+                    _hallDownloadCanPause = true;
+                    UpdateInlineProgress(0.04, "正在准备覆盖更新", "已确认释放旧版空间，正在校验下载计划...");
+                    RefreshHall();
                 }
             }
 
@@ -1067,20 +1091,27 @@ public partial class Launcher
 
             if (useStagedInstaller)
             {
-                CommitStagedSpire2GameFolder(liveGameFolder, stagedGameFolder);
+                SwapStagedSpire2GameFolderWithRollback(liveGameFolder, stagedGameFolder);
+                swappedWithRollback = true;
+                _hallSpireRollbackAvailable = true;
             }
 
+            _hallDownloadCanPause = false;
             _noGameReason = NoGame;
-            UpdateInlineProgress(0.76, "正在优化移动端贴图", "首次运行 ASTC 贴图转码与补丁编织...");
+            UpdateInlineProgress(0.76, "正在优化移动端贴图", "正在完成贴图转码与校验，请勿关闭应用...");
+            RefreshHall();
             var prepared = await GamePreparation.RunAsync((done, total) =>
             {
                 double f = total > 0 ? done / (double)total : 0;
                 Callable.From(() =>
                 {
                     if (!cts.IsCancellationRequested)
-                        UpdateInlineProgress(0.76 + 0.22 * f, "正在优化移动端贴图", $"已完成 {done} / {total} 张贴图");
+                        UpdateInlineProgress(0.76 + 0.22 * f, "正在优化移动端贴图", $"已完成 {done} / {total} 张贴图  ·  即将完成");
                 }).CallDeferred();
             });
+
+            if (cts.IsCancellationRequested && swappedWithRollback)
+                throw new OperationCanceledException(cts.Token);
 
             if (prepared.Status != PreparationStatus.Prepared && prepared.Status != PreparationStatus.Cached)
                 throw new InvalidOperationException(prepared.Message ?? "游戏资源准备失败，请重试。");
@@ -1094,9 +1125,28 @@ public partial class Launcher
             {
                 _hall?.Hide();
                 bool mounted = await FinishSetupAsync();
-                return mounted ? null : "游戏资源包挂载校验未通过，请重试";
+                if (!mounted)
+                {
+                    if (swappedWithRollback)
+                    {
+                        RestoreSpire2RollbackFolder(liveGameFolder);
+                        swappedWithRollback = false;
+                        _hallSpireRollbackAvailable = false;
+                        _noGameReason = null;
+                        InvalidateHallDiskCaches();
+                        RefreshHall();
+                    }
+                    return "游戏资源包挂载校验未通过，请重试";
+                }
+                CleanupSpire2RollbackFolder(liveGameFolder);
+                swappedWithRollback = false;
+                _hallSpireRollbackAvailable = false;
+                return null;
             }
 
+            CleanupSpire2RollbackFolder(liveGameFolder);
+            swappedWithRollback = false;
+            _hallSpireRollbackAvailable = false;
             if (!quietSuccess)
                 RefreshHall("《杀戮尖塔 2》已就绪，存档默认保存在本机");
             if (autoEnterAfter) Play();
@@ -1104,7 +1154,15 @@ public partial class Launcher
         }
         catch (OperationCanceledException)
         {
+            if (swappedWithRollback)
+            {
+                RestoreSpire2RollbackFolder(liveGameFolder);
+                swappedWithRollback = false;
+                _hallSpireRollbackAvailable = false;
+                _noGameReason = null;
+            }
             _hallDownloadingAppId = null;
+            InvalidateHallDiskCaches();
             if (!quietSuccess)
             {
                 string cancelNote = HallIsAppInstalled(2868840)
@@ -1112,10 +1170,21 @@ public partial class Launcher
                     : "已暂停下载，下次点击开始游戏可断点续传";
                 RefreshHall(cancelNote);
             }
-            return "已取消下载";
+            else
+            {
+                RefreshHall();
+            }
+            return CancelledUpdateSentinel;
         }
         catch (UnauthorizedAccessException)
         {
+            if (swappedWithRollback)
+            {
+                RestoreSpire2RollbackFolder(liveGameFolder);
+                swappedWithRollback = false;
+                _hallSpireRollbackAvailable = false;
+                _noGameReason = null;
+            }
             _hallDownloadingAppId = null;
             RefreshHall();
             _hall?.OpenNotOwnedSheet(2868840);
@@ -1123,27 +1192,38 @@ public partial class Launcher
         }
         catch (Exception error)
         {
-            _hallDownloadingAppId = null;
-            if (!quietSuccess)
+            if (swappedWithRollback)
             {
-                RefreshHall("下载中断：" + error.Message, isError: true);
-                if (error is SteaMuxInsufficientSpaceException)
-                    _hall?.OpenInsufficientSpaceSheet(2868840, error.Message);
-                else if (error is TimeoutException or System.IO.IOException)
-                    _hall?.OpenQueryFailureRetrySheet(2868840, error.Message, () => HallPrimaryPlayOrDownload(2868840, cellularConfirmed: false));
+                RestoreSpire2RollbackFolder(liveGameFolder);
+                swappedWithRollback = false;
+                _hallSpireRollbackAvailable = false;
+                _noGameReason = null;
             }
+            _hallDownloadingAppId = null;
+            InvalidateHallDiskCaches();
+            if (!quietSuccess)
+                RefreshHall("下载中断：" + error.Message, isError: true);
+            else
+                RefreshHall();
+
+            if (error is SteaMuxInsufficientSpaceException)
+                _hall?.OpenInsufficientSpaceSheet(2868840, error.Message);
+            else if (error is TimeoutException or System.IO.IOException)
+                _hall?.OpenQueryFailureRetrySheet(2868840, error.Message, () => HallPrimaryPlayOrDownload(2868840, cellularConfirmed: false));
             return error.Message;
         }
         finally
         {
             _hallDownloadingAppId = null;
+            _hallDownloadCanPause = true;
+            _hallSpireRollbackAvailable = false;
             _hallOp = null;
             try { _installer.DeleteCheckedCode(); } catch { }
             try { stagedInstaller.DeleteCheckedCode(); } catch { }
         }
     }
 
-    internal static void CommitStagedSpire2GameFolder(string liveGameFolder, string stagedGameFolder)
+    internal static void SwapStagedSpire2GameFolderWithRollback(string liveGameFolder, string stagedGameFolder)
     {
         string rollback = liveGameFolder + ".rollback";
         if (System.IO.Directory.Exists(rollback))
@@ -1162,8 +1242,37 @@ public partial class Launcher
                 System.IO.Directory.Move(rollback, liveGameFolder);
             throw;
         }
+    }
+
+    internal static void RestoreSpire2RollbackFolder(string liveGameFolder)
+    {
+        string rollback = liveGameFolder + ".rollback";
+        if (!System.IO.Directory.Exists(rollback))
+            return;
+        if (System.IO.Directory.Exists(liveGameFolder))
+        {
+            try { System.IO.Directory.Delete(liveGameFolder, recursive: true); } catch { }
+        }
+        if (!System.IO.Directory.Exists(liveGameFolder))
+        {
+            System.IO.Directory.Move(rollback, liveGameFolder);
+            DeviceStorage.ExcludeFromBackup(liveGameFolder);
+        }
+    }
+
+    internal static void CleanupSpire2RollbackFolder(string liveGameFolder)
+    {
+        string rollback = liveGameFolder + ".rollback";
         if (System.IO.Directory.Exists(rollback))
-            System.IO.Directory.Delete(rollback, recursive: true);
+        {
+            try { System.IO.Directory.Delete(rollback, recursive: true); } catch { }
+        }
+    }
+
+    internal static void CommitStagedSpire2GameFolder(string liveGameFolder, string stagedGameFolder)
+    {
+        SwapStagedSpire2GameFolderWithRollback(liveGameFolder, stagedGameFolder);
+        CleanupSpire2RollbackFolder(liveGameFolder);
     }
 
     /// <summary>Runs Stardew Valley (413150) or Brotato (1942280) Steam depot + Multi-DLC auto-merge download.</summary>
@@ -2299,12 +2408,21 @@ public partial class Launcher
 
             if (gameErr == null)
                 succeeded.Add("游戏本体");
+            else if (string.Equals(gameErr, CancelledUpdateSentinel, StringComparison.Ordinal))
+                cancelled = true;
             else
                 failures.Add($"游戏本体（{gameErr}）");
         }
 
         InvalidateHallDiskCaches();
         if (_view.Step == SetupStep.Reopen) return;
+
+        if (cancelled && failures.Count == 0)
+        {
+            string partialNote = succeeded.Count > 0 ? $"（已完成 {succeeded.Count} 项，游戏本体已停止）" : "（未改动现有可玩版本与存档）";
+            RefreshHall("已取消更新" + partialNote, isError: false);
+            return;
+        }
 
         if (failures.Count > 0)
         {

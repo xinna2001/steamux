@@ -934,12 +934,17 @@ public sealed class SteaMuxMultiGameManager
                 var parsed = ParseAndValidateMultiGameSaveZip(appId, zip, ct);
 
                 // Preserve any save set NOT targeted by this archive so unselected progress is NEVER wiped!
-                // Note: unprefixed (flat) archives consistently target standard/ (HasStandard=true, HasModded=false),
-                // matching InspectSaveZip regardless of the runtime Mods switch!
+                // When save progress IS being replaced (HasStandard or HasModded), also preserve existing local
+                // Mod/config sidecar files (e.g. modded/mod_cfg.json) per Screen 15 ("Mod 附属配置保留").
                 if (!parsed.HasStandard)
                     CopySubtreeIfPresent(System.IO.Path.Combine(savesRoot, "standard"), System.IO.Path.Combine(stageDir, "standard"));
+                else
+                    CopyConfigSidecarsIfPresent(System.IO.Path.Combine(savesRoot, "standard"), System.IO.Path.Combine(stageDir, "standard"));
+
                 if (!parsed.HasModded)
                     CopySubtreeIfPresent(System.IO.Path.Combine(savesRoot, "modded"), System.IO.Path.Combine(stageDir, "modded"));
+                else
+                    CopyConfigSidecarsIfPresent(System.IO.Path.Combine(savesRoot, "modded"), System.IO.Path.Combine(stageDir, "modded"));
 
                 string stageRootFull = System.IO.Path.GetFullPath(stageDir).TrimEnd(System.IO.Path.DirectorySeparatorChar) + System.IO.Path.DirectorySeparatorChar;
                 long totalExtractedBytes = 0;
@@ -955,9 +960,9 @@ public sealed class SteaMuxMultiGameManager
                         throw new System.IO.InvalidDataException("存档路径越界，已拒绝导入。");
                     if (System.IO.Directory.Exists(dest))
                         throw new System.IO.InvalidDataException($"存档文件与已有目录同名冲突：{item.InnerRelative}");
-                    // When an archive has Standard progress + Mod sidecar config (no Mod progress) and target already has its own Mod config,
-                    // preserve target's existing Mod config alongside target's Mod progress.
-                    if (item.IsModded && item.IsConfigSidecar && !parsed.HasModded && parsed.HasStandard && System.IO.File.Exists(dest))
+                    // When importing save progress (Standard or Modded) and target already has its own local config sidecar,
+                    // keep target's existing local config sidecar untouched; config-only archives explicitly update sidecars.
+                    if (item.IsConfigSidecar && (parsed.HasModded || parsed.HasStandard) && System.IO.File.Exists(dest))
                         continue;
                     System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(dest)!);
                     ExtractEntryVerified(item.Entry, dest, MaxBackupArchiveBytes, ref totalExtractedBytes);
@@ -1819,6 +1824,20 @@ public sealed class SteaMuxMultiGameManager
         foreach (var file in SaveBackupStore.EnumerateRegularFiles(fromDir))
         {
             string rel = System.IO.Path.GetRelativePath(fromDir, file.FullName);
+            string dest = System.IO.Path.Combine(toDir, rel);
+            System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(dest)!);
+            System.IO.File.Copy(file.FullName, dest, overwrite: true);
+            System.IO.File.SetLastWriteTimeUtc(dest, file.LastWriteTimeUtc);
+        }
+    }
+
+    private static void CopyConfigSidecarsIfPresent(string fromDir, string toDir)
+    {
+        foreach (var file in SaveBackupStore.EnumerateRegularFiles(fromDir))
+        {
+            string rel = System.IO.Path.GetRelativePath(fromDir, file.FullName);
+            string normRel = rel.Replace(System.IO.Path.DirectorySeparatorChar, '/');
+            if (!IsMultiSaveConfigSidecar(normRel)) continue;
             string dest = System.IO.Path.Combine(toDir, rel);
             System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(dest)!);
             System.IO.File.Copy(file.FullName, dest, overwrite: true);

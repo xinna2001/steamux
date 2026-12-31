@@ -417,9 +417,13 @@ public sealed partial class SteaMuxHall : Control
         }).CallDeferred();
     }
 
+    private Action? _onSheetDismissed;
+
     public void CloseSheet()
     {
         bool wasAuthOpen = _isAuthSheetOpen;
+        var dismiss = _onSheetDismissed;
+        _onSheetDismissed = null;
         _isAuthSheetOpen = false;
         _isSelfUpdateSheetOpen = false;
         _sheetLayer.Visible = false;
@@ -432,6 +436,7 @@ public sealed partial class SteaMuxHall : Control
         {
             _launcher?.HallCancelAuthIfPending();
         }
+        dismiss?.Invoke();
     }
 
     internal void OnAccountContextChanged(string newAccountKey)
@@ -1290,7 +1295,8 @@ public sealed partial class SteaMuxHall : Control
         int pct = (int)Math.Round(Math.Clamp(_launcher.HallDownloadFraction, 0.0, 1.0) * 100);
         _inlineDownloadPctLabel = MakeLabel($"{pct}%", 35, InkPrimary, bold: true);
         topRow.AddChild(_inlineDownloadPctLabel);
-        topRow.AddChild(SteaMuxIconView.Create(SteaMuxIconKind.Pause, InkPrimary, 34));
+        if (_launcher.HallDownloadCanPause)
+            topRow.AddChild(SteaMuxIconView.Create(SteaMuxIconKind.Pause, InkPrimary, 34));
         innerCol.AddChild(topRow);
 
         _inlineDownloadBar = new ProgressBar
@@ -1310,7 +1316,8 @@ public sealed partial class SteaMuxHall : Control
         var clickHost = new Control { SizeFlagsHorizontal = SizeFlags.ExpandFill, CustomMinimumSize = new Vector2(0, 100) };
         innerCol.SetAnchorsPreset(LayoutPreset.FullRect);
         clickHost.AddChild(innerCol);
-        clickHost.AddChild(OverlayTap(_launcher.HallCancelActiveOperation));
+        if (_launcher.HallDownloadCanPause)
+            clickHost.AddChild(OverlayTap(_launcher.HallCancelActiveOperation));
         card.AddChild(clickHost);
         stack.AddChild(card);
 
@@ -2726,14 +2733,16 @@ public sealed partial class SteaMuxHall : Control
         PresentSheet();
     }
 
-    public void OpenLowSpaceOverwriteConfirmSheet(Action onConfirm)
+    public void OpenLowSpaceOverwriteConfirmSheet(Action onConfirm, Action? onCancel = null)
     {
         CloseSheet();
+        _onSheetDismissed = onCancel;
         _sheetContent.AddChild(MakeSheetHeader(
             "存储空间较紧，是否覆盖更新？",
             "当前剩余空间不足以同时保留新旧两版《杀戮尖塔 2》游戏本体。继续更新将先释放旧版文件，需等待下载完成后才能进入游戏（本机存档与 Mod 配置不受影响）。"));
         _sheetContent.AddChild(MakeSheetPrimaryButton("继续覆盖更新", () =>
         {
+            _onSheetDismissed = null;
             CloseSheet();
             onConfirm();
         }));
