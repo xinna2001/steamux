@@ -13,6 +13,8 @@ public class SteamNetworkPolicyTests
     [InlineData("wss://cm0.steampowered.com/cmsocket/")]
     [InlineData("https://API.STEAMPOWERED.COM:443/")]
     [InlineData("wss://cmp1-sea1.steamserver.net/cmsocket/")]
+    [InlineData("wss://cmp1-hkg1.steamserver.net:27021/cmsocket/")]
+    [InlineData("wss://cmp2-hkg1.steamserver.net:27025/cmsocket/")]
     public void AllowsSteamEndpoints(string address) => Assert.True(SteamNetworkPolicy.IsAllowed(new Uri(address)));
 
     [Theory]
@@ -27,6 +29,8 @@ public class SteamNetworkPolicyTests
     [InlineData("https://steamcontent.com@attacker.test/")]
     [InlineData("https://attacker@steamcontent.com/")]
     [InlineData("https://steamcontent.com:8443/")]
+    [InlineData("https://steamcontent.com:27021/")]
+    [InlineData("wss://cmp1-hkg1.steamserver.net:27099/cmsocket/")]
     [InlineData("http://steamcontent.com/")]
     [InlineData("ws://cm0.steampowered.com/")]
     [InlineData("https://127.0.0.1/")]

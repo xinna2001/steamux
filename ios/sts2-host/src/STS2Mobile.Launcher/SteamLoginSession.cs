@@ -325,13 +325,19 @@ public sealed class SteamLoginSession : IDisposable
 
     /// <summary>
     /// Authenticates via password + Steam Guard for the multi-game SteaMux Hall without requiring Spire 2 ownership upfront.
+    /// Route failover across official Valve CM nodes happens strictly BEFORE password credentials are submitted.
     /// </summary>
-    public async Task SignInWithPasswordGeneralAsync(string accountName, string password, ISteamGuardPrompt guard, CancellationToken cancellationToken)
+    public async Task SignInWithPasswordGeneralAsync(
+        string accountName,
+        string password,
+        ISteamGuardPrompt guard,
+        CancellationToken cancellationToken,
+        Action<string>? onRouteProgress = null)
     {
         DisconnectActiveConnection();
         using (var steam = new SteamSignInClient())
         {
-            await steam.EnsureConnectedAsync(cancellationToken).ConfigureAwait(false);
+            await steam.EnsureConnectedAsync(onRouteProgress, cancellationToken).ConfigureAwait(false);
             var authenticator = new SteamGuardAuthenticator(guard);
             CredentialsAuthSession session = await steam.Client.Authentication.BeginAuthSessionViaCredentialsAsync(new AuthSessionDetails
             {

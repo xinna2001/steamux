@@ -104,7 +104,12 @@ public partial class Launcher : Control
 
     public override void _Input(InputEvent @event)
     {
-        if (_gameStarted || (_hall != null && _hall.Visible)) return;
+        if (_gameStarted) return;
+        if (_hall != null && _hall.Visible)
+        {
+            _hall.HandleEdgeSwipe(@event);
+            return;
+        }
         _view?.HandleEdgeSwipe(@event);
     }
 

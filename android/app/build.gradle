@@ -43,4 +43,17 @@ android {
         sourceCompatibility JavaVersion.VERSION_11
         targetCompatibility JavaVersion.VERSION_11
     }
+
+    sourceSets {
+        main {
+            assets.srcDirs += ["$buildDir/generated/bundled_store_art"]
+        }
+    }
 }
+
+tasks.register("syncBundledStoreArt", Copy) {
+    from("../../assets/store-art")
+    into("$buildDir/generated/bundled_store_art/store-art")
+}
+
+preBuild.dependsOn("syncBundledStoreArt")

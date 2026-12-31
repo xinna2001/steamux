@@ -42,6 +42,53 @@ public final class SteaMuxArtworkLoader {
 
     private SteaMuxArtworkLoader() {}
 
+    public static void warmBundledArtwork(Context context) {
+        final Context appCtx = context.getApplicationContext();
+        final int[] appIds = new int[]{
+                SteaMuxCatalogAndStore.APP_STS2,
+                SteaMuxCatalogAndStore.APP_STARDEW,
+                SteaMuxCatalogAndStore.APP_BROTATO,
+                SteaMuxCatalogAndStore.APP_CARD_SURVIVAL,
+                SteaMuxCatalogAndStore.APP_DST
+        };
+        for (int aid : appIds) {
+            loadBundledIntoCacheSync(appCtx, aid, false);
+            loadBundledIntoCacheSync(appCtx, aid, true);
+        }
+    }
+
+    private static Bitmap loadBundledIntoCacheSync(Context context, int appId, boolean hero) {
+        final String rawKey = appId + (hero ? "_hero" : "_poster");
+        Bitmap existing = MEM_CACHE.get(rawKey);
+        if (existing != null && !existing.isRecycled()) {
+            return existing;
+        }
+        try (InputStream is = context.getAssets().open("store-art/" + rawKey + ".jpg")) {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream(65536);
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = is.read(buf)) > 0) {
+                bos.write(buf, 0, n);
+            }
+            byte[] bytes = bos.toByteArray();
+            if (bytes.length > 512) {
+                Bitmap decoded = decodeBoundedBytes(bytes, hero ? 1024 : 720);
+                if (decoded != null) {
+                    MEM_CACHE.put(rawKey, decoded);
+                    if (!hero && appId == SteaMuxCatalogAndStore.APP_BROTATO && decoded.getHeight() > 32 && decoded.getWidth() > 32) {
+                        int bw = decoded.getWidth();
+                        int bh = decoded.getHeight();
+                        int targetH = Math.max(32, Math.min(bh, Math.round(bw * 1.03f)));
+                        MEM_CACHE.put(rawKey + "_topanchor", Bitmap.createBitmap(decoded, 0, 0, bw, targetH));
+                    }
+                    return decoded;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
     public static void bind(Context context, int appId, boolean hero, ImageView target) {
         bind(context, appId, hero, 0f, false, target);
     }
@@ -66,6 +113,22 @@ public final class SteaMuxArtworkLoader {
         if (cached != null && !cached.isRecycled()) {
             target.setImageBitmap(cached);
             return;
+        }
+
+        // Zero-latency synchronous path for pre-bundled store posters & heroes
+        if (cropKeyPct == 0 && !topAnchorPoster) {
+            Bitmap bundledNow = loadBundledIntoCacheSync(context, appId, hero);
+            if (bundledNow != null && !bundledNow.isRecycled()) {
+                target.setImageBitmap(bundledNow);
+                return;
+            }
+        } else if (topAnchorPoster) {
+            loadBundledIntoCacheSync(context, appId, hero);
+            Bitmap anchoredNow = MEM_CACHE.get(memKey);
+            if (anchoredNow != null && !anchoredNow.isRecycled()) {
+                target.setImageBitmap(anchoredNow);
+                return;
+            }
         }
 
         synchronized (LOCK) {

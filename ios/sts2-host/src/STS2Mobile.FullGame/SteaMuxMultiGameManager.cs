@@ -51,7 +51,8 @@ public sealed record SteaMuxUnifiedModItem(
     string VersionLabel,
     bool On,
     string? IssueWarning,
-    ulong? WorkshopItemId);
+    ulong? WorkshopItemId,
+    int? NexusModId = null);
 
 public sealed record SteaMuxBackupSlot(
     string Id,
@@ -1319,15 +1320,24 @@ public sealed class SteaMuxMultiGameManager
                 string id = System.IO.Path.GetFileName(subDir);
                 if (string.IsNullOrEmpty(id) || id.StartsWith('.')) continue;
 
-                var (name, version, source, wsId) = ReadSingleModMeta(subDir, id, state);
+                var (name, version, source, wsId, nxId) = ReadSingleModMeta(subDir, id, state);
                 if (wsId is > 0 and ulong validWs) wsIds.Add(validWs);
                 bool on = !state.DisabledIds.Contains(id);
-                items.Add(new SteaMuxUnifiedModItem(id, name, source, version, on, null, wsId));
+                items.Add(new SteaMuxUnifiedModItem(id, name, source, version, on, null, wsId, nxId));
             }
         }
 
         int enabledCount = items.Count(i => i.On);
         return (enabledCount, items.Count, items, wsIds);
+    }
+
+    public HashSet<int> ReadInstalledNexusIds(uint appId)
+    {
+        var (_, _, items, _) = ReadMods(appId);
+        return items
+            .Where(i => i.NexusModId is > 0)
+            .Select(i => i.NexusModId!.Value)
+            .ToHashSet();
     }
 
     public void ToggleSingleMod(uint appId, string modId)
@@ -1350,7 +1360,10 @@ public sealed class SteaMuxMultiGameManager
         SaveModsSettings(appId, state);
     }
 
-    public (bool Ok, string DisplayName) ImportModZip(uint appId, string archivePath)
+    public (bool Ok, string DisplayName) ImportModZip(uint appId, string archivePath) =>
+        ImportModZip(appId, archivePath, sourceOverride: null, nexusModId: null);
+
+    public (bool Ok, string DisplayName) ImportModZip(uint appId, string archivePath, string? sourceOverride, int? nexusModId = null)
     {
         EnsureIsolatedFolders(appId);
         using var zip = ZipFile.OpenRead(archivePath);
@@ -1365,12 +1378,20 @@ public sealed class SteaMuxMultiGameManager
         string modName = fallbackName;
         string modVersion = "v1.0.0";
         string modId = SanitizeModId(fallbackName);
+        string stripPrefix = "";
 
-        // Parse SMAPI or Brotato manifest.json if present
+        // Parse SMAPI or Brotato manifest.json if present, and flatten single outer wrapper folder so Mods/<ModId>/manifest.json sits directly at root!
         var manifestEntry = entries.FirstOrDefault(e =>
             string.Equals(System.IO.Path.GetFileName(e.Norm), "manifest.json", StringComparison.OrdinalIgnoreCase));
         if (manifestEntry.Entry != null)
         {
+            int slashIdx = manifestEntry.Norm.LastIndexOf('/');
+            if (slashIdx > 0)
+            {
+                string candidatePrefix = manifestEntry.Norm[..(slashIdx + 1)];
+                if (entries.All(e => e.Norm.StartsWith(candidatePrefix, StringComparison.OrdinalIgnoreCase)))
+                    stripPrefix = candidatePrefix;
+            }
             try
             {
                 using var stream = manifestEntry.Entry.Open();
@@ -1397,7 +1418,11 @@ public sealed class SteaMuxMultiGameManager
         {
             if (norm.Contains("..", StringComparison.Ordinal) || norm.Contains(':'))
                 throw new System.IO.InvalidDataException("Mod 压缩包包含越界路径。");
-            string dest = System.IO.Path.GetFullPath(System.IO.Path.Combine(staging, norm));
+            string rel = stripPrefix.Length > 0 && norm.StartsWith(stripPrefix, StringComparison.OrdinalIgnoreCase)
+                ? norm[stripPrefix.Length..]
+                : norm;
+            if (rel.Length == 0) continue;
+            string dest = System.IO.Path.GetFullPath(System.IO.Path.Combine(staging, rel));
             if (!dest.StartsWith(rootFull, StringComparison.Ordinal))
                 throw new System.IO.InvalidDataException("Mod 压缩包包含越界路径。");
             System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(dest)!);
@@ -1408,14 +1433,18 @@ public sealed class SteaMuxMultiGameManager
         {
             ["name"] = modName,
             ["version"] = modVersion,
-            ["source"] = appId == 413150 ? "Nexus Mods" : "本地导入",
+            ["source"] = sourceOverride ?? (appId == 413150 ? "Nexus Mods" : "本地导入"),
         };
+        if (nexusModId is > 0 and int nxId)
+            metaObj["nexusModId"] = nxId;
         System.IO.File.WriteAllText(System.IO.Path.Combine(staging, ".steamux-mod.json"), metaObj.ToJsonString() + "\n");
 
         if (System.IO.Directory.Exists(destDir)) System.IO.Directory.Delete(destDir, recursive: true);
         System.IO.Directory.Move(staging, destDir);
 
+        // Auto-enable both the newly installed mod AND MasterEnabled so one-tap install is ready to play out-of-the-box!
         var state = LoadModsSettings(appId);
+        state.MasterEnabled = true;
         state.DisabledIds.Remove(modId);
         SaveModsSettings(appId, state);
         return (true, modName);
@@ -1484,6 +1513,7 @@ public sealed class SteaMuxMultiGameManager
                 if (System.IO.Directory.Exists(finalDir)) System.IO.Directory.Delete(finalDir, recursive: true);
                 System.IO.Directory.Move(itemStage, finalDir);
 
+                state.MasterEnabled = true;
                 state.DisabledIds.Remove(modId);
                 state.WorkshopRecords[modId] = new MultiGameWorkshopRecord(dl.Item.Id, dl.Manifest, dl.Item.TimeUpdated);
                 installedTitles.Add(dl.Item.Title);
@@ -1970,7 +2000,7 @@ public sealed class SteaMuxMultiGameManager
         WriteJsonAtomically(System.IO.Path.Combine(GetGameRoot(appId), ModsSettingsFile), obj);
     }
 
-    private static (string Name, string Version, string Source, ulong? WorkshopId) ReadSingleModMeta(
+    private static (string Name, string Version, string Source, ulong? WorkshopId, int? NexusModId) ReadSingleModMeta(
         string modFolder,
         string fallbackId,
         MultiGameModsState state)
@@ -1980,6 +2010,7 @@ public sealed class SteaMuxMultiGameManager
         string ver = "v1.0.0";
         string src = "本地导入";
         ulong? wsId = state.WorkshopRecords.TryGetValue(fallbackId, out var rec) ? rec.ItemId : null;
+        int? nxId = null;
 
         if (System.IO.File.Exists(metaFile))
         {
@@ -1992,10 +2023,12 @@ public sealed class SteaMuxMultiGameManager
                 if (r.TryGetProperty("source", out var s) && s.GetString() is { Length: > 0 } ss) src = ss;
                 if (r.TryGetProperty("workshopId", out var w) && ulong.TryParse(w.GetString(), CultureInfo.InvariantCulture, out ulong wu) && wu > 0)
                     wsId = wu;
+                if (r.TryGetProperty("nexusModId", out var nx) && nx.TryGetInt32(out int nxi) && nxi > 0)
+                    nxId = nxi;
             }
             catch { }
         }
-        return (name, ver, src, wsId);
+        return (name, ver, src, wsId, nxId);
     }
 
     private static string SanitizeModId(string raw)

@@ -80,4 +80,44 @@ public static unsafe class AppAbout
         var call = (delegate* unmanaged<int>)NativeExports.Find("sts2_network_is_cellular");
         return call != null && call() != 0;
     }
+
+    /// <summary>Live fraction [0..0.78] of window height occluded from the bottom by the iOS keyboard (including IME candidate bar).</summary>
+    public static double KeyboardBottomFraction()
+    {
+        string? forced = Environment.GetEnvironmentVariable("STEAMUX_TEST_KEYBOARD_FRACTION");
+        if (!string.IsNullOrWhiteSpace(forced) &&
+            double.TryParse(forced, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double fv) &&
+            fv >= 0.0 && fv <= 0.78)
+        {
+            return fv;
+        }
+        var call = (delegate* unmanaged<double>)NativeExports.Find("sts2_keyboard_bottom_fraction");
+        return call != null ? Math.Clamp(call(), 0.0, 0.78) : 0.0;
+    }
+
+    public static bool OpenNexusWebFlow(string url, string title)
+    {
+        var call = (delegate* unmanaged<byte*, byte*, int>)NativeExports.Find("sts2_nexus_web_open");
+        if (call == null || string.IsNullOrWhiteSpace(url)) return false;
+        byte[] u = Encoding.UTF8.GetBytes(url + '\0');
+        byte[] t = Encoding.UTF8.GetBytes((title ?? "Nexus Mods") + '\0');
+        fixed (byte* pu = u)
+        fixed (byte* pt = t)
+        {
+            return call(pu, pt) != 0;
+        }
+    }
+
+    public static string PollNexusWebFlowJson(bool consumeTerminal = true)
+    {
+        var call = (delegate* unmanaged<int, byte*>)NativeExports.Find("sts2_nexus_web_poll_json");
+        if (call == null) return "{\"state\":\"idle\"}";
+        return Marshal.PtrToStringUTF8((nint)call(consumeTerminal ? 1 : 0)) ?? "{\"state\":\"idle\"}";
+    }
+
+    public static void CloseNexusWebFlow()
+    {
+        var call = (delegate* unmanaged<void>)NativeExports.Find("sts2_nexus_web_close");
+        if (call != null) call();
+    }
 }

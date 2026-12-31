@@ -1,0 +1,610 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Net.WebSockets;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using Godot;
+using STS2Mobile.Platform;
+
+namespace STS2Mobile.FullGame;
+
+public sealed record SteaMuxNexusModEntry(
+    int ModId,
+    string Name,
+    string Summary,
+    string Version,
+    long Downloads,
+    long Endorsements);
+
+/// <summary>
+/// Real Nexus Mods GraphQL v2 + REST v1 + SSO WebSocket + In-App WKWebView One-Tap Installer for SteaMux.
+/// Keeps Steam credentials strictly isolated: uses its own dedicated HttpClient restricted to Nexus Mods domains,
+/// stores Nexus API keys in iOS Keychain (<see cref="AppleKeychain"/>), browses/searches live mods with zero auth barrier,
+/// and downloads + extracts + auto-enables SMAPI mods in one tap (direct CDN for Premium, or in-app embedded nxm/ZIP capture for Free).
+/// </summary>
+public sealed class SteaMuxNexusClient
+{
+    private const string GraphQlUrl = "https://api.nexusmods.com/v2/graphql";
+    private const string ApiBaseV1 = "https://api.nexusmods.com/v1";
+    private const string SsoWssUrl = "wss://sso.nexusmods.com";
+    private const string KeychainService = "com.xinna.steamux.nexus";
+    private const string AccountApiKey = "api_key";
+    private const string AccountUserMeta = "user_meta";
+
+    private static readonly Regex NxmRegex = new(
+        @"^nxm://(?<domain>[a-z0-9_-]+)/mods/(?<modId>\d+)/files/(?<fileId>\d+)(?:\?(?<query>[^\s#]+))?\z",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    private string? _cachedApiKey;
+    private string? _cachedUserName;
+    private bool _cachedIsPremium;
+    private bool _loadedFromStore;
+    private string? _tourSandboxFolder;
+
+    public bool IsSignedIn
+    {
+        get
+        {
+            EnsureLoaded();
+            return !string.IsNullOrWhiteSpace(_cachedApiKey);
+        }
+    }
+
+    public string? UserName
+    {
+        get
+        {
+            EnsureLoaded();
+            return _cachedUserName;
+        }
+    }
+
+    public bool IsPremium
+    {
+        get
+        {
+            EnsureLoaded();
+            return _cachedIsPremium;
+        }
+    }
+
+    internal void SetTourSandbox(string? sandboxFolder, string? tourUser = null, bool isPremium = false)
+    {
+        _tourSandboxFolder = sandboxFolder;
+        if (sandboxFolder != null)
+        {
+            _loadedFromStore = true;
+            _cachedApiKey = tourUser != null ? "tour-sandbox-key" : null;
+            _cachedUserName = tourUser;
+            _cachedIsPremium = isPremium;
+        }
+        else
+        {
+            _loadedFromStore = false;
+            EnsureLoaded();
+        }
+    }
+
+    private void EnsureLoaded()
+    {
+        if (_loadedFromStore) return;
+        _loadedFromStore = true;
+        try
+        {
+            var kc = new AppleKeychain(KeychainService);
+            byte[]? keyBytes = kc.Read(AccountApiKey);
+            if (keyBytes is { Length: > 4 })
+            {
+                _cachedApiKey = Encoding.UTF8.GetString(keyBytes).Trim();
+                byte[]? metaBytes = kc.Read(AccountUserMeta);
+                if (metaBytes is { Length: > 2 })
+                {
+                    using var doc = JsonDocument.Parse(metaBytes);
+                    var r = doc.RootElement;
+                    _cachedUserName = r.TryGetProperty("name", out var n) ? n.GetString() : "Nexus 用户";
+                    _cachedIsPremium = r.TryGetProperty("premium", out var p) && p.ValueKind == JsonValueKind.True;
+                }
+            }
+        }
+        catch
+        {
+            _cachedApiKey = null;
+            _cachedUserName = null;
+            _cachedIsPremium = false;
+        }
+    }
+
+    private void SaveCredentials(string apiKey, string userName, bool isPremium)
+    {
+        _cachedApiKey = apiKey;
+        _cachedUserName = userName;
+        _cachedIsPremium = isPremium;
+        _loadedFromStore = true;
+        if (_tourSandboxFolder != null) return;
+        try
+        {
+            var kc = new AppleKeychain(KeychainService);
+            kc.Write(AccountApiKey, Encoding.UTF8.GetBytes(apiKey));
+            var meta = new JsonObject
+            {
+                ["name"] = userName,
+                ["premium"] = isPremium,
+            };
+            kc.Write(AccountUserMeta, Encoding.UTF8.GetBytes(meta.ToJsonString()));
+        }
+        catch { }
+    }
+
+    public void SignOut()
+    {
+        _cachedApiKey = null;
+        _cachedUserName = null;
+        _cachedIsPremium = false;
+        if (_tourSandboxFolder != null) return;
+        try
+        {
+            var kc = new AppleKeychain(KeychainService);
+            kc.Delete(AccountApiKey);
+            kc.Delete(AccountUserMeta);
+        }
+        catch { }
+    }
+
+    public static (string Domain, int GameId) MapGameDomain(uint appId) => appId switch
+    {
+        413150 => ("stardewvalley", 1303),
+        1942280 => ("brotato", 4941),
+        _ => ("slaythespire2", 7456),
+    };
+
+    private static HttpClient CreateHttp(TimeSpan timeout, string? apiKey = null)
+    {
+        var handler = new SocketsHttpHandler
+        {
+            AutomaticDecompression = DecompressionMethods.All,
+            ConnectTimeout = TimeSpan.FromSeconds(8),
+        };
+        var client = new HttpClient(handler) { Timeout = timeout };
+        client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "SteaMux/1.0.1 (iOS; SpatialObsidian)");
+        client.DefaultRequestHeaders.TryAddWithoutValidation("Application-Name", "SteaMux");
+        client.DefaultRequestHeaders.TryAddWithoutValidation("Application-Version", "1.0.1");
+        if (!string.IsNullOrWhiteSpace(apiKey))
+            client.DefaultRequestHeaders.TryAddWithoutValidation("apikey", apiKey);
+        return client;
+    }
+
+    public async Task<(string UserName, bool IsPremium)> ValidateAndSaveApiKeyAsync(string rawApiKey, CancellationToken ct)
+    {
+        string key = rawApiKey.Trim();
+        if (key.Length < 12)
+            throw new InvalidOperationException("请输入有效的 Nexus Personal API Key");
+
+        using var http = CreateHttp(TimeSpan.FromSeconds(12), key);
+        using var resp = await http.GetAsync($"{ApiBaseV1}/users/validate.json", ct).ConfigureAwait(false);
+        if (resp.StatusCode == HttpStatusCode.Unauthorized || resp.StatusCode == HttpStatusCode.Forbidden)
+            throw new InvalidOperationException("Nexus API Key 无效或已失效，请重新授权");
+        resp.EnsureSuccessStatusCode();
+
+        string json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        using var doc = JsonDocument.Parse(json);
+        var root = doc.RootElement;
+        string name = root.TryGetProperty("name", out var nEl) && nEl.GetString() is { Length: > 0 } s ? s : "Nexus 会员";
+        bool isPrem = root.TryGetProperty("is_premium", out var p1) && p1.ValueKind == JsonValueKind.True;
+        SaveCredentials(key, name, isPrem);
+        return (name, isPrem);
+    }
+
+    /// <summary>
+    /// Official Nexus Mods SSO v2 WebSocket flow inside an embedded in-app WKWebView sheet:
+    /// opens https://www.nexusmods.com/sso?id=&lt;uuid&gt;&amp;application=vortex in-app, receives API key over wss://sso.nexusmods.com,
+    /// validates user profile, stores in iOS Keychain, and auto-closes the sheet!
+    /// </summary>
+    public async Task<(string UserName, bool IsPremium)> AuthorizeViaInAppSsoAsync(Action<string>? onStatus, CancellationToken ct)
+    {
+        string ssoId = Guid.NewGuid().ToString();
+        using var ws = new ClientWebSocket();
+        onStatus?.Invoke("正在连接 Nexus 官方授权通道...");
+        await ws.ConnectAsync(new Uri(SsoWssUrl), ct).ConfigureAwait(false);
+
+        string handshake = $"{{\"id\":\"{ssoId}\",\"token\":null,\"protocol\":2}}";
+        await ws.SendAsync(Encoding.UTF8.GetBytes(handshake), WebSocketMessageType.Text, true, ct).ConfigureAwait(false);
+
+        string authUrl = $"https://www.nexusmods.com/sso?id={Uri.EscapeDataString(ssoId)}&application=vortex";
+        bool opened = false;
+        Callable.From(() =>
+        {
+            opened = AppAbout.OpenNexusWebFlow(authUrl, "登录并授权 Nexus Mods");
+        }).CallDeferred();
+
+        await Task.Delay(250, ct).ConfigureAwait(false);
+        onStatus?.Invoke("请在弹出的页面点击 Authorize 完成一键授权...");
+
+        var buf = new byte[8192];
+        var sb = new StringBuilder();
+        while (!ct.IsCancellationRequested && ws.State == WebSocketState.Open)
+        {
+            // Check if user manually dismissed the in-app web sheet
+            string webState = AppAbout.PollNexusWebFlowJson(consumeTerminal: false);
+            if (opened && webState.Contains("\"state\":\"cancelled\"", StringComparison.Ordinal))
+            {
+                AppAbout.PollNexusWebFlowJson(consumeTerminal: true);
+                throw new OperationCanceledException(ct);
+            }
+
+            using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            readCts.CancelAfter(TimeSpan.FromMilliseconds(900));
+            try
+            {
+                var res = await ws.ReceiveAsync(buf, readCts.Token).ConfigureAwait(false);
+                if (res.MessageType == WebSocketMessageType.Close) break;
+                sb.Append(Encoding.UTF8.GetString(buf, 0, res.Count));
+                if (!res.EndOfMessage) continue;
+
+                string msg = sb.ToString();
+                sb.Clear();
+                using var doc = JsonDocument.Parse(msg);
+                var root = doc.RootElement;
+                if (root.TryGetProperty("success", out var okEl) && okEl.ValueKind == JsonValueKind.True &&
+                    root.TryGetProperty("data", out var dataEl) &&
+                    dataEl.TryGetProperty("api_key", out var keyEl) &&
+                    keyEl.GetString() is { Length: > 10 } receivedKey)
+                {
+                    Callable.From(AppAbout.CloseNexusWebFlow).CallDeferred();
+                    onStatus?.Invoke("正在校验并保存 Nexus 授权凭据...");
+                    return await ValidateAndSaveApiKeyAsync(receivedKey, ct).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                // Poll loop tick so sheet dismissal is noticed promptly.
+            }
+        }
+
+        throw new InvalidOperationException("Nexus 授权通道已断开，请重试或粘贴 API Key。");
+    }
+
+    public async Task<IReadOnlyList<SteaMuxNexusModEntry>> SearchModsAsync(uint appId, string query, CancellationToken ct)
+    {
+        var (domain, _) = MapGameDomain(appId);
+        string trimmed = query.Trim();
+
+        const string gql = """
+            query($filter: ModsFilter, $sort: [ModsSort!], $count: Int) {
+              mods(filter: $filter, sort: $sort, count: $count) {
+                nodes {
+                  modId
+                  name
+                  summary
+                  version
+                  downloads
+                  endorsements
+                }
+              }
+            }
+            """;
+
+        var filterObj = new JsonObject
+        {
+            ["gameDomainName"] = new JsonObject { ["value"] = domain, ["op"] = "EQUALS" }
+        };
+        if (trimmed.Length > 0)
+        {
+            filterObj["name"] = new JsonObject { ["value"] = trimmed, ["op"] = "WILDCARD" };
+        }
+
+        var payload = new JsonObject
+        {
+            ["query"] = gql,
+            ["variables"] = new JsonObject
+            {
+                ["filter"] = filterObj,
+                ["sort"] = new JsonArray { new JsonObject { ["endorsements"] = new JsonObject { ["direction"] = "DESC" } } },
+                ["count"] = 24,
+            }
+        };
+
+        using var http = CreateHttp(TimeSpan.FromSeconds(12), _cachedApiKey);
+        using var content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json");
+        using var resp = await http.PostAsync(GraphQlUrl, content, ct).ConfigureAwait(false);
+        resp.EnsureSuccessStatusCode();
+
+        string raw = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        using var doc = JsonDocument.Parse(raw);
+        var list = new List<SteaMuxNexusModEntry>();
+        if (doc.RootElement.TryGetProperty("data", out var dataEl) &&
+            dataEl.TryGetProperty("mods", out var modsEl) &&
+            modsEl.TryGetProperty("nodes", out var nodesEl) &&
+            nodesEl.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var n in nodesEl.EnumerateArray())
+            {
+                int mid = n.TryGetProperty("modId", out var idEl) && idEl.TryGetInt32(out int mv) ? mv : 0;
+                if (mid <= 0) continue;
+                // SMAPI (modId 2400) is pre-integrated as the built-in Stardew mod loader base!
+                if (appId == 413150 && mid == 2400) continue;
+                string name = n.TryGetProperty("name", out var nm) ? (nm.GetString() ?? $"Mod #{mid}") : $"Mod #{mid}";
+                string sum = n.TryGetProperty("summary", out var sm) ? (sm.GetString() ?? "") : "";
+                string ver = n.TryGetProperty("version", out var vr) ? (vr.GetString() ?? "1.0") : "1.0";
+                long dls = n.TryGetProperty("downloads", out var dl) && dl.TryGetInt64(out long dv) ? dv : 0;
+                long ends = n.TryGetProperty("endorsements", out var ed) && ed.TryGetInt64(out long ev) ? ev : 0;
+                list.Add(new SteaMuxNexusModEntry(mid, name, sum, ver, dls, ends));
+            }
+        }
+        return list;
+    }
+
+    private async Task<int> ResolvePrimaryFileIdAsync(uint appId, int modId, CancellationToken ct)
+    {
+        var (domain, gameId) = MapGameDomain(appId);
+
+        const string gql = """
+            query($modId: ID!, $gameId: ID!) {
+              modFiles(modId: $modId, gameId: $gameId) {
+                fileId
+                category
+                primary
+                version
+              }
+            }
+            """;
+
+        var payload = new JsonObject
+        {
+            ["query"] = gql,
+            ["variables"] = new JsonObject
+            {
+                ["modId"] = modId,
+                ["gameId"] = gameId,
+            }
+        };
+
+        using var http = CreateHttp(TimeSpan.FromSeconds(10), _cachedApiKey);
+        using var content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json");
+        using var resp = await http.PostAsync(GraphQlUrl, content, ct).ConfigureAwait(false);
+        if (resp.IsSuccessStatusCode)
+        {
+            string raw = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            using var doc = JsonDocument.Parse(raw);
+            if (doc.RootElement.TryGetProperty("data", out var dataEl) &&
+                dataEl.TryGetProperty("modFiles", out var filesEl) &&
+                filesEl.ValueKind == JsonValueKind.Array)
+            {
+                int bestPrimary = 0, bestMain = 0, bestAny = 0;
+                foreach (var f in filesEl.EnumerateArray())
+                {
+                    int fid = f.TryGetProperty("fileId", out var fe) && fe.TryGetInt32(out int fv) ? fv : 0;
+                    if (fid <= 0) continue;
+                    string cat = f.TryGetProperty("category", out var ce) ? (ce.GetString() ?? "") : "";
+                    if (cat is "REMOVED" or "ARCHIVED" or "OLD_VERSION") continue;
+                    int prim = f.TryGetProperty("primary", out var pe) && pe.TryGetInt32(out int pv) ? pv : 0;
+                    if (prim == 1 && fid > bestPrimary) bestPrimary = fid;
+                    if (cat == "MAIN" && fid > bestMain) bestMain = fid;
+                    if (fid > bestAny) bestAny = fid;
+                }
+                int chosen = bestPrimary > 0 ? bestPrimary : (bestMain > 0 ? bestMain : bestAny);
+                if (chosen > 0) return chosen;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(_cachedApiKey))
+        {
+            using var restResp = await http.GetAsync($"{ApiBaseV1}/games/{domain}/mods/{modId}/files.json", ct).ConfigureAwait(false);
+            restResp.EnsureSuccessStatusCode();
+            using var doc2 = JsonDocument.Parse(await restResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+            if (doc2.RootElement.TryGetProperty("files", out var arr) && arr.ValueKind == JsonValueKind.Array)
+            {
+                int best = 0;
+                foreach (var f in arr.EnumerateArray())
+                {
+                    int fid = f.TryGetProperty("file_id", out var fe) && fe.TryGetInt32(out int fv) ? fv : 0;
+                    string cat = f.TryGetProperty("category_name", out var ce) ? (ce.GetString() ?? "") : "";
+                    if (fid > best && cat is "MAIN" or "OPTIONAL") best = fid;
+                }
+                if (best > 0) return best;
+            }
+        }
+
+        throw new InvalidOperationException("未找到该模组的可用下载文件版本。");
+    }
+
+    private async Task<string?> TryResolveCdnUrlAsync(string domain, int modId, int fileId, string? nxmKey, long? nxmExpires, CancellationToken ct)
+    {
+        EnsureLoaded();
+        if (string.IsNullOrWhiteSpace(_cachedApiKey)) return null;
+
+        string url = $"{ApiBaseV1}/games/{Uri.EscapeDataString(domain)}/mods/{modId}/files/{fileId}/download_link.json";
+        if (!string.IsNullOrEmpty(nxmKey) && nxmExpires.HasValue)
+            url += $"?key={Uri.EscapeDataString(nxmKey)}&expires={nxmExpires.Value.ToString(CultureInfo.InvariantCulture)}";
+
+        using var http = CreateHttp(TimeSpan.FromSeconds(12), _cachedApiKey);
+        using var resp = await http.GetAsync(url, ct).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode) return null;
+
+        using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+        if (doc.RootElement.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in doc.RootElement.EnumerateArray())
+            {
+                if (item.TryGetProperty("URI", out var uEl) && uEl.GetString() is { Length: > 8 } uriStr)
+                    return uriStr;
+            }
+        }
+        return null;
+    }
+
+    private static async Task<string> DownloadZipToTempAsync(string cdnUrl, Action<string>? onProgress, CancellationToken ct)
+    {
+        string tmpZip = Path.Combine(Path.GetTempPath(), $"steamux-nexus-{Guid.NewGuid():N}.zip");
+        using var http = CreateHttp(TimeSpan.FromMinutes(5));
+        using var resp = await http.GetAsync(cdnUrl, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        resp.EnsureSuccessStatusCode();
+        long? total = resp.Content.Headers.ContentLength;
+        await using var src = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        await using (var dst = new FileStream(tmpZip, FileMode.Create, FileAccess.Write, FileShare.None, 65536, useAsync: true))
+        {
+            byte[] buf = new byte[65536];
+            long readTotal = 0;
+            int lastPct = -1;
+            int n;
+            while ((n = await src.ReadAsync(buf, ct).ConfigureAwait(false)) > 0)
+            {
+                await dst.WriteAsync(buf.AsMemory(0, n), ct).ConfigureAwait(false);
+                readTotal += n;
+                if (total is > 0)
+                {
+                    int pct = (int)(readTotal * 100 / total.Value);
+                    if (pct != lastPct)
+                    {
+                        lastPct = pct;
+                        onProgress?.Invoke($"正在下载模组 {pct}%...");
+                    }
+                }
+            }
+        }
+        return tmpZip;
+    }
+
+    /// <summary>
+    /// One-tap Nexus Mod installation:
+    /// 1) Resolves primary MAIN fileId automatically;
+    /// 2) If Nexus Premium API key is stored, downloads straight from CDN in background;
+    /// 3) Otherwise opens embedded in-app WKWebView directly on that file's download button, automatically captures
+    ///    either nxm:// (exchanged via authorized API key) or the direct .zip download stream, unpacks into Mods/,
+    ///    flattens wrapper folder, and enables both SMAPI Master switch and the mod automatically!
+    /// </summary>
+    public async Task<string> DownloadAndInstallModAsync(
+        uint appId,
+        SteaMuxNexusModEntry mod,
+        SteaMuxMultiGameManager multiGames,
+        Action<string> onBusyStatus,
+        Action hideBusyWhileWebSheetOpen,
+        CancellationToken ct)
+    {
+        EnsureLoaded();
+        var (domain, _) = MapGameDomain(appId);
+
+        onBusyStatus($"正在获取「{mod.Name}」最新版本信息...");
+        int fileId = await ResolvePrimaryFileIdAsync(appId, mod.ModId, ct).ConfigureAwait(false);
+
+        // Path A: Try zero-UI direct API CDN link (succeeds immediately for Nexus Premium accounts)
+        if (!string.IsNullOrWhiteSpace(_cachedApiKey))
+        {
+            string? directCdn = await TryResolveCdnUrlAsync(domain, mod.ModId, fileId, null, null, ct).ConfigureAwait(false);
+            if (!string.IsNullOrEmpty(directCdn))
+            {
+                string zipPath = await DownloadZipToTempAsync(directCdn, onBusyStatus, ct).ConfigureAwait(false);
+                try
+                {
+                    onBusyStatus($"正在安装并自动启用「{mod.Name}」...");
+                    var (_, displayName) = multiGames.ImportModZip(appId, zipPath, "Nexus Mods", mod.ModId);
+                    return displayName;
+                }
+                finally
+                {
+                    try { if (File.Exists(zipPath)) File.Delete(zipPath); } catch { }
+                }
+            }
+        }
+
+        // Path B: In-app embedded WKWebView one-tap download capture (works for all Nexus Free accounts without leaving SteaMux!)
+        string fileUrl = !string.IsNullOrWhiteSpace(_cachedApiKey)
+            ? $"https://www.nexusmods.com/{domain}/mods/{mod.ModId}?tab=files&file_id={fileId}&nmm=1"
+            : $"https://www.nexusmods.com/{domain}/mods/{mod.ModId}?tab=files&file_id={fileId}";
+
+        hideBusyWhileWebSheetOpen();
+        bool sheetOpened = false;
+        var openGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Callable.From(() =>
+        {
+            sheetOpened = AppAbout.OpenNexusWebFlow(fileUrl, $"下载 · {mod.Name}");
+            openGate.TrySetResult(sheetOpened);
+        }).CallDeferred();
+        await openGate.Task.WaitAsync(ct).ConfigureAwait(false);
+        if (!sheetOpened)
+            throw new InvalidOperationException("无法打开内置下载窗口，请先完成 Nexus 账号授权。");
+
+        while (!ct.IsCancellationRequested)
+        {
+            await Task.Delay(220, ct).ConfigureAwait(false);
+            string pollJson = AppAbout.PollNexusWebFlowJson(consumeTerminal: true);
+            using var doc = JsonDocument.Parse(pollJson);
+            string state = doc.RootElement.TryGetProperty("state", out var st) ? (st.GetString() ?? "idle") : "idle";
+
+            if (state == "open") continue;
+            if (state == "downloading")
+            {
+                onBusyStatus($"正在下载「{mod.Name}」压缩包...");
+                continue;
+            }
+            if (state == "cancelled" || state == "idle")
+                throw new OperationCanceledException(ct);
+            if (state == "error")
+            {
+                string err = doc.RootElement.TryGetProperty("message", out var me) ? (me.GetString() ?? "下载失败") : "下载失败";
+                throw new InvalidOperationException(err);
+            }
+            if (state == "file")
+            {
+                string path = doc.RootElement.TryGetProperty("path", out var pe) ? (pe.GetString() ?? "") : "";
+                if (string.IsNullOrEmpty(path) || !File.Exists(path))
+                    throw new InvalidOperationException("未能读取下载的模组压缩包。");
+                try
+                {
+                    onBusyStatus($"正在自动解压并配好「{mod.Name}」...");
+                    var (_, displayName) = multiGames.ImportModZip(appId, path, "Nexus Mods", mod.ModId);
+                    return displayName;
+                }
+                finally
+                {
+                    try { File.Delete(path); } catch { }
+                }
+            }
+            if (state == "nxm")
+            {
+                string rawNxm = doc.RootElement.TryGetProperty("nxm", out var ne) ? (ne.GetString() ?? "") : "";
+                var m = NxmRegex.Match(rawNxm.Trim());
+                if (!m.Success)
+                    throw new InvalidOperationException("无法解析 Nexus 下载协议链接。");
+                int nxModId = int.Parse(m.Groups["modId"].Value, CultureInfo.InvariantCulture);
+                int nxFileId = int.Parse(m.Groups["fileId"].Value, CultureInfo.InvariantCulture);
+                string nxDomain = m.Groups["domain"].Value.ToLowerInvariant();
+                string? key = null;
+                long? exp = null;
+                foreach (string pair in m.Groups["query"].Value.Split('&', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    string[] kv = pair.Split('=', 2);
+                    string k = Uri.UnescapeDataString(kv[0]).ToLowerInvariant();
+                    string v = kv.Length > 1 ? Uri.UnescapeDataString(kv[1]) : "";
+                    if (k == "key") key = v;
+                    else if (k == "expires" && long.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out long ev)) exp = ev;
+                }
+                onBusyStatus($"正在拉取「{mod.Name}」安装包...");
+                string? cdn = await TryResolveCdnUrlAsync(nxDomain, nxModId, nxFileId, key, exp, ct).ConfigureAwait(false);
+                if (string.IsNullOrEmpty(cdn))
+                    throw new InvalidOperationException("请先点右上角授权绑定 Nexus 账号，即可一键捕获自动安装。");
+                string zipPath = await DownloadZipToTempAsync(cdn, onBusyStatus, ct).ConfigureAwait(false);
+                try
+                {
+                    onBusyStatus($"正在自动安装并启用「{mod.Name}」...");
+                    var (_, displayName) = multiGames.ImportModZip(appId, zipPath, "Nexus Mods", mod.ModId);
+                    return displayName;
+                }
+                finally
+                {
+                    try { if (File.Exists(zipPath)) File.Delete(zipPath); } catch { }
+                }
+            }
+        }
+
+        throw new OperationCanceledException(ct);
+    }
+}

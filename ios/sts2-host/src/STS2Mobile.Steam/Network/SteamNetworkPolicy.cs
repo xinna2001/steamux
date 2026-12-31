@@ -70,10 +70,28 @@ public static class SteamNetworkPolicy
 
     public static bool IsAllowed(Uri? uri)
     {
-        return uri is { IsAbsoluteUri: true } &&
-            (uri.Scheme == "https" || uri.Scheme == "wss") &&
-            uri.Port == 443 && string.IsNullOrEmpty(uri.UserInfo) &&
-            string.IsNullOrEmpty(uri.Fragment) && IsAllowedHost(uri.IdnHost);
+        if (uri is not { IsAbsoluteUri: true } ||
+            !string.IsNullOrEmpty(uri.UserInfo) ||
+            !string.IsNullOrEmpty(uri.Fragment) ||
+            !IsAllowedHost(uri.IdnHost))
+        {
+            return false;
+        }
+
+        if (uri.Scheme == "https")
+            return uri.Port == 443;
+
+        if (uri.Scheme == "wss")
+        {
+            if (uri.Port == 443) return true;
+            string host = uri.IdnHost.ToLowerInvariant();
+            bool isCmHost = host == "steamserver.net" ||
+                            host.EndsWith(".steamserver.net", StringComparison.Ordinal) ||
+                            host.EndsWith(".steampowered.com", StringComparison.Ordinal);
+            return isCmHost && uri.Port is >= 27017 and <= 27045;
+        }
+
+        return false;
     }
 
     /// <summary>A Steam Cloud storage address, over HTTPS on port 443. See <see cref="CloudStorageHosts"/> and <see cref="CloudStorageAccess"/>.</summary>

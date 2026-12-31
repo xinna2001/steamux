@@ -471,6 +471,13 @@ def write_main_pack(host_pack: Path, output: Path) -> None:
     brand_icon = ROOT.parents[1] / "assets/icon-1024-rgb.png"
     if brand_icon.is_file():
         files["assets/steamux-brand-icon.png"] = brand_icon.read_bytes()
+    store_art_dir = ROOT.parents[1] / "assets/store-art"
+    if store_art_dir.is_dir():
+        for app_id in (2868840, 413150, 1942280):
+            for kind in ("poster", "hero"):
+                jpg = store_art_dir / f"{app_id}_{kind}.jpg"
+                if jpg.is_file():
+                    files[f"assets/store-art/{jpg.name}"] = jpg.read_bytes()
     with output.open("wb") as stream:
         godot_pack.write_pack(stream, files.items())
 

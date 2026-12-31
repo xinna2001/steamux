@@ -316,14 +316,76 @@ public sealed class SteaMuxArtCache
     {
         _cacheFolder = System.IO.Path.Combine(launcherFolder, "steamux-art");
         try { System.IO.Directory.CreateDirectory(_cacheFolder); } catch { }
+        WarmBundled();
     }
 
     public bool HasInflight => _inflight.Count > 0;
+
+    /// <summary>
+    /// Pre-decodes all bundled official store posters and hero banners into GPU textures at startup
+    /// so opening the Library or any Game Detail screen renders in 0ms even completely offline.
+    /// </summary>
+    public void WarmBundled()
+    {
+        foreach (var g in SteaMuxCatalog.Games)
+        {
+            TryLoadBundled(g.AppId, hero: false);
+            TryLoadBundled(g.AppId, hero: true);
+        }
+    }
+
+    private Texture2D? TryLoadBundled(uint appId, bool hero)
+    {
+        string key = $"{appId}_{(hero ? "hero" : "poster")}";
+        if (_memory.TryGetValue(key, out var existing)) return existing;
+
+        try
+        {
+            string resPath = $"res://assets/store-art/{key}.jpg";
+            if (FileAccess.FileExists(resPath))
+            {
+                byte[] bytes = FileAccess.GetFileAsBytes(resPath);
+                if (bytes is { Length: > 512 })
+                {
+                    var img = new Image();
+                    if (img.LoadJpgFromBuffer(bytes) == Error.Ok)
+                    {
+                        var tex = ImageTexture.CreateFromImage(img);
+                        _memory[key] = tex;
+                        return tex;
+                    }
+                }
+            }
+        }
+        catch { }
+
+        // Fallback for desktop/macOS Godot preview runs before pack injection
+        try
+        {
+            string projRoot = ProjectSettings.GlobalizePath("res://");
+            string repoArt = System.IO.Path.GetFullPath(System.IO.Path.Combine(projRoot, "..", "..", "..", "..", "assets", "store-art", key + ".jpg"));
+            if (System.IO.File.Exists(repoArt))
+            {
+                var tex = DecodeJpg(repoArt);
+                if (tex != null)
+                {
+                    _memory[key] = tex;
+                    return tex;
+                }
+            }
+        }
+        catch { }
+
+        return null;
+    }
 
     public Texture2D? TryGetOrFetch(uint appId, bool hero, Action onLoaded)
     {
         string key = $"{appId}_{(hero ? "hero" : "poster")}";
         if (_memory.TryGetValue(key, out var cached)) return cached;
+
+        var bundled = TryLoadBundled(appId, hero);
+        if (bundled != null) return bundled;
 
         string diskPath = System.IO.Path.Combine(_cacheFolder, key + ".jpg");
         if (System.IO.File.Exists(diskPath))

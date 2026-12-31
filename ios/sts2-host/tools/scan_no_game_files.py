@@ -62,6 +62,7 @@ MAIN_PACK_ALLOWED = (
     ".godot/imported/SteaMuxCJK.otf-*.fontdata",
     "fonts/SteaMuxCJK-OFL.txt",
     "assets/steamux-brand-icon.png",
+    "assets/store-art/*.jpg",
     # Empty entries Godot's export writes for each script of the launcher's assembly.
     "*.cs",
 )

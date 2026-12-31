@@ -5,6 +5,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using Godot;
 using STS2Mobile.GamePatcher;
+using STS2Mobile.Launcher;
 using STS2Mobile.Platform;
 using STS2Mobile.Steam.Cloud;
 using STS2Mobile.Steam.Depot;
@@ -66,22 +67,33 @@ public sealed partial class SteaMuxHall : Control
     private const int SidePad = 44;
 
     private readonly Launcher _launcher;
+    private readonly EdgeSwipeDetector _edgeSwipe = new();
     private HallScreen _screen = HallScreen.Library;
     private uint _selectedAppId = 2868840;
-    private bool _browseNexusTab;
     private bool _workshopSubscribedOnly;
     private string _workshopQuery = "";
     private string? _workshopStatusNote;
     private int _workshopRequestToken = 1;
     private IReadOnlyList<WorkshopItem> _workshopItems = [];
     private HashSet<ulong> _workshopInstalledIds = [];
+
+    private string _nexusQuery = "";
+    private string? _nexusStatusNote;
+    private int _nexusRequestToken = 1;
+    private IReadOnlyList<SteaMuxNexusModEntry> _nexusItems = [];
+    private HashSet<int> _nexusInstalledIds = [];
+
     private bool _isAuthSheetOpen;
     private bool _isSelfUpdateSheetOpen;
 
     private float _safeTopInset = 76f;
     private float _safeBottomInset = 36f;
+    private float _lastKeyboardPx = -1f;
+    private Vector2 _lastSheetCanvasSize = Vector2.Zero;
+    private double _toastRemainingSec;
 
     private VBoxContainer _mainStack = null!;
+    private Control _floatingBackLayer = null!;
     private MarginContainer _toastWrap = null!;
     private PanelContainer _toastBanner = null!;
     private Label _toastLabel = null!;
@@ -97,13 +109,15 @@ public sealed partial class SteaMuxHall : Control
     private Label? _inlineDownloadPctLabel;
     private Label? _inlineDownloadDetailLabel;
 
-    // Bottom sheet layer
+    // Centered floating modal card layer (dynamically avoids iOS keyboard + Chinese candidate bar)
     private Control _sheetLayer = null!;
+    private MarginContainer _sheetViewportBox = null!;
     private VBoxContainer _sheetAlign = null!;
     private PanelContainer _sheetPanel = null!;
+    private ScrollContainer _sheetScroll = null!;
     private VBoxContainer _sheetContent = null!;
+    private LineEdit? _authUserEdit;
     private Label? _authStatusLabel;
-    private TextureRect? _authQrTexture;
     private VBoxContainer? _authGuardBox;
     private LineEdit? _authGuardEdit;
 
@@ -133,10 +147,89 @@ public sealed partial class SteaMuxHall : Control
 
     public override void _Ready()
     {
+        SetProcess(true);
         string tourDir = OS.GetEnvironment("STEAMUX_TOUR_DIR");
         if (!string.IsNullOrWhiteSpace(tourDir))
         {
             RunAutomatedVisualTourAsync(tourDir).FireAndForget("SteaMux visual tour");
+        }
+    }
+
+    public override void _Process(double delta)
+    {
+        if (_toastWrap != null && _toastWrap.Visible)
+        {
+            _toastRemainingSec -= delta;
+            if (_toastRemainingSec <= 0)
+            {
+                _toastWrap.Visible = false;
+                _toastWrap.Modulate = Colors.White;
+            }
+            else if (_toastRemainingSec < 0.28)
+            {
+                float alpha = Math.Clamp((float)(_toastRemainingSec / 0.28), 0f, 1f);
+                _toastWrap.Modulate = new Color(1f, 1f, 1f, alpha);
+            }
+        }
+
+        if (_sheetLayer != null && _sheetLayer.Visible)
+        {
+            UpdateSheetKeyboardLayout(force: false);
+        }
+    }
+
+    public bool CanNavigateBack => _screen is HallScreen.GameDetail or HallScreen.ImportAndSettings or HallScreen.ModConfig or HallScreen.BrowseMods;
+
+    public void NavigateBack()
+    {
+        switch (_screen)
+        {
+            case HallScreen.BrowseMods:
+                _screen = HallScreen.ModConfig;
+                Rebuild();
+                break;
+            case HallScreen.ModConfig:
+            case HallScreen.ImportAndSettings:
+                _screen = HallScreen.GameDetail;
+                Rebuild();
+                break;
+            case HallScreen.GameDetail:
+                _screen = HallScreen.Library;
+                Rebuild();
+                break;
+        }
+    }
+
+    public void HandleEdgeSwipe(InputEvent @event)
+    {
+        if (_busyOverlay != null && _busyOverlay.Visible)
+        {
+            _edgeSwipe.Reset();
+            return;
+        }
+        bool modalOpen = _sheetLayer != null && _sheetLayer.Visible;
+        if (!modalOpen && !CanNavigateBack)
+        {
+            _edgeSwipe.Reset();
+            return;
+        }
+
+        if (@event is InputEventScreenTouch touch)
+        {
+            if (touch.Pressed)
+            {
+                _edgeSwipe.OnTouchDown(touch.Index, touch.Position.X, touch.Position.Y, 0f);
+            }
+            else if (_edgeSwipe.OnTouchUp(touch.Index, touch.Position.X, touch.Position.Y))
+            {
+                if (modalOpen) CloseSheet();
+                else NavigateBack();
+                GetViewport().SetInputAsHandled();
+            }
+        }
+        else if (@event is InputEventScreenDrag drag)
+        {
+            _edgeSwipe.OnDrag(drag.Index, drag.Position.X, drag.Position.Y);
         }
     }
 
@@ -201,31 +294,41 @@ public sealed partial class SteaMuxHall : Control
         _bottomNavWrap.AddChild(_bottomNav);
         _mainStack.AddChild(_bottomNavWrap);
 
-        // Floating Top Toast Banner
+        // Non-scrolling pinned top-left Back button overlay (>= 44pt / 128px hit target, never scrolls away!)
+        _floatingBackLayer = new Control
+        {
+            AnchorRight = 1,
+            AnchorBottom = 1,
+            MouseFilter = MouseFilterEnum.Ignore,
+        };
+        AddChild(_floatingBackLayer);
+
+        // Sleek Non-Blocking Auto-Dismissing Pill Toast (MouseFilter.Ignore throughout; clears Back & primary CTA!)
         _toastWrap = new MarginContainer
         {
             Visible = false,
             AnchorRight = 1,
             MouseFilter = MouseFilterEnum.Ignore,
         };
-        _toastBanner = new PanelContainer
+        var toastCenter = new CenterContainer
         {
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
-            MouseFilter = MouseFilterEnum.Stop,
+            MouseFilter = MouseFilterEnum.Ignore,
         };
-        _toastBanner.AddThemeStyleboxOverride("panel", Box(new Color("0e261e"), Emerald, 2, 24, 28, 20));
-        var toastRow = new HBoxContainer();
-        toastRow.AddThemeConstantOverride("separation", 18);
-        _toastLabel = MakeLabel("", 32, InkPrimary, bold: true, wrap: true);
-        _toastLabel.SizeFlagsHorizontal = SizeFlags.ExpandFill;
-        var closeToast = MakeIconTap(SteaMuxIconKind.Close, InkSecondary, 48, () => _toastWrap.Visible = false);
-        toastRow.AddChild(_toastLabel);
-        toastRow.AddChild(closeToast);
-        _toastBanner.AddChild(toastRow);
-        _toastWrap.AddChild(_toastBanner);
+        _toastBanner = new PanelContainer
+        {
+            MouseFilter = MouseFilterEnum.Ignore,
+        };
+        _toastBanner.AddThemeStyleboxOverride("panel", Box(new Color(0.05f, 0.14f, 0.11f, 0.95f), Emerald, 2, 99, 32, 16));
+        _toastLabel = MakeLabel("", 29, InkPrimary, bold: true, wrap: true);
+        _toastLabel.HorizontalAlignment = HorizontalAlignment.Center;
+        _toastLabel.CustomMinimumSize = new Vector2(0, 0);
+        _toastBanner.AddChild(_toastLabel);
+        toastCenter.AddChild(_toastBanner);
+        _toastWrap.AddChild(toastCenter);
         AddChild(_toastWrap);
 
-        // Modal Bottom Sheet Layer (explicit ColorRect backdrop guarantees ~82% dimming even with Flat=true hit target)
+        // Centered Floating Obsidian Modal Card Layer (88% width, 4 rounded corners, zero grabber, keyboard-aware)
         _sheetLayer = new Control
         {
             Visible = false,
@@ -235,7 +338,7 @@ public sealed partial class SteaMuxHall : Control
         };
         var sheetDimBackdrop = new ColorRect
         {
-            Color = new Color(0.01f, 0.02f, 0.04f, 0.82f),
+            Color = new Color(0.01f, 0.02f, 0.04f, 0.78f),
             AnchorRight = 1,
             AnchorBottom = 1,
             MouseFilter = MouseFilterEnum.Ignore,
@@ -255,53 +358,65 @@ public sealed partial class SteaMuxHall : Control
         dimmer.Pressed += CloseSheet;
         _sheetLayer.AddChild(dimmer);
 
-        _sheetAlign = new VBoxContainer
+        _sheetViewportBox = new MarginContainer
         {
             AnchorRight = 1,
             AnchorBottom = 1,
-            Alignment = BoxContainer.AlignmentMode.End,
+            MouseFilter = MouseFilterEnum.Ignore,
+        };
+        _sheetAlign = new VBoxContainer
+        {
+            SizeFlagsHorizontal = SizeFlags.ExpandFill,
+            SizeFlagsVertical = SizeFlags.ExpandFill,
+            Alignment = BoxContainer.AlignmentMode.Center,
             MouseFilter = MouseFilterEnum.Ignore,
         };
         _sheetPanel = new PanelContainer
         {
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
-            SizeFlagsVertical = SizeFlags.ShrinkEnd,
+            SizeFlagsVertical = SizeFlags.ShrinkCenter,
             MouseFilter = MouseFilterEnum.Stop,
         };
         var sheetStyle = new StyleBoxFlat
         {
-            BgColor = BgCard,
-            BorderColor = BorderSheet,
+            BgColor = new Color("0f1723"),
+            BorderColor = new Color("223247"),
+            BorderWidthLeft = 2,
             BorderWidthTop = 2,
-            CornerRadiusTopLeft = 46,
-            CornerRadiusTopRight = 46,
-            ContentMarginLeft = 44,
-            ContentMarginRight = 44,
-            ContentMarginTop = 22,
-            ContentMarginBottom = (int)MathF.Max(58f, _safeBottomInset + 32f),
+            BorderWidthRight = 2,
+            BorderWidthBottom = 2,
+            CornerRadiusTopLeft = 40,
+            CornerRadiusTopRight = 40,
+            CornerRadiusBottomLeft = 40,
+            CornerRadiusBottomRight = 40,
+            ContentMarginLeft = 40,
+            ContentMarginRight = 40,
+            ContentMarginTop = 34,
+            ContentMarginBottom = 38,
+            ShadowColor = new Color(0f, 0f, 0f, 0.45f),
+            ShadowSize = 28,
             AntiAliasing = true,
             AntiAliasingSize = 1.5f,
         };
         _sheetPanel.AddThemeStyleboxOverride("panel", sheetStyle);
 
-        var sheetOuter = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
-        sheetOuter.AddThemeConstantOverride("separation", 24);
-        var handleCenter = new CenterContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
-        var handleBar = new PanelContainer { CustomMinimumSize = new Vector2(88, 9) };
-        handleBar.AddThemeStyleboxOverride("panel", Box(new Color("334155"), Colors.Transparent, 0, 5, 0, 0));
-        handleCenter.AddChild(handleBar);
-        sheetOuter.AddChild(handleCenter);
-
+        _sheetScroll = new ScrollContainer
+        {
+            SizeFlagsHorizontal = SizeFlags.ExpandFill,
+            HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled,
+            VerticalScrollMode = ScrollContainer.ScrollMode.Auto,
+            ScrollDeadzone = 20,
+        };
         _sheetContent = new VBoxContainer
         {
-            CustomMinimumSize = new Vector2(880, 0),
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
         };
         _sheetContent.AddThemeConstantOverride("separation", 24);
-        sheetOuter.AddChild(_sheetContent);
-        _sheetPanel.AddChild(sheetOuter);
+        _sheetScroll.AddChild(_sheetContent);
+        _sheetPanel.AddChild(_sheetScroll);
         _sheetAlign.AddChild(_sheetPanel);
-        _sheetLayer.AddChild(_sheetAlign);
+        _sheetViewportBox.AddChild(_sheetAlign);
+        _sheetLayer.AddChild(_sheetViewportBox);
         AddChild(_sheetLayer);
 
         // Busy Overlay
@@ -372,19 +487,24 @@ public sealed partial class SteaMuxHall : Control
         }
         if (_toastWrap != null)
         {
-            _toastWrap.AddThemeConstantOverride("margin_left", SidePad);
-            _toastWrap.AddThemeConstantOverride("margin_right", SidePad);
-            _toastWrap.AddThemeConstantOverride("margin_top", (int)_safeTopInset + 12);
+            _toastWrap.AddThemeConstantOverride("margin_left", 68);
+            _toastWrap.AddThemeConstantOverride("margin_right", 68);
+            _toastWrap.AddThemeConstantOverride("margin_top", (int)_safeTopInset + 148);
         }
     }
 
     public void ShowBannerToast(string message, bool isError)
     {
+        bool longText = message.Length > 26;
+        _toastLabel.AutowrapMode = longText ? TextServer.AutowrapMode.Arbitrary : TextServer.AutowrapMode.Off;
+        _toastLabel.CustomMinimumSize = new Vector2(longText ? 760 : 0, 0);
         _toastLabel.Text = message;
         _toastBanner.AddThemeStyleboxOverride("panel", Box(
-            isError ? new Color("2a1316") : new Color("0e261e"),
+            isError ? new Color(0.18f, 0.07f, 0.09f, 0.95f) : new Color(0.05f, 0.14f, 0.11f, 0.95f),
             isError ? Danger : Emerald,
-            2, 24, 28, 20));
+            2, longText ? 32 : 99, 32, 16));
+        _toastRemainingSec = 2.25;
+        _toastWrap.Modulate = Colors.White;
         _toastWrap.Visible = true;
     }
 
@@ -404,17 +524,60 @@ public sealed partial class SteaMuxHall : Control
     private void PresentSheet()
     {
         _sheetLayer.Visible = true;
-        _sheetAlign.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
-        _sheetPanel.ResetSize();
-        _sheetAlign.QueueSort();
+        _lastKeyboardPx = -1f;
+        UpdateSheetKeyboardLayout(force: true);
         Callable.From(() =>
         {
             if (_sheetLayer.Visible)
-            {
-                _sheetPanel.ResetSize();
-                _sheetAlign.QueueSort();
-            }
+                UpdateSheetKeyboardLayout(force: true);
         }).CallDeferred();
+    }
+
+    private void UpdateSheetKeyboardLayout(bool force)
+    {
+        UpdateSafeInsets();
+        Vector2 canvas = GetViewportRect().Size;
+        if (canvas.X <= 0 || canvas.Y <= 0) canvas = new Vector2(1080, 2340);
+
+        Vector2I win = DisplayServer.WindowGetSize();
+        float scale = win.Y > 0 ? canvas.Y / win.Y : 1f;
+        float godotKbPx = DisplayServer.VirtualKeyboardGetHeight() * scale;
+        float nativeKbPx = (float)(AppAbout.KeyboardBottomFraction() * canvas.Y);
+        float kbPx = MathF.Max(0f, MathF.Max(nativeKbPx, godotKbPx));
+
+        if (!force && MathF.Abs(kbPx - _lastKeyboardPx) < 2f && canvas.DistanceTo(_lastSheetCanvasSize) < 2f)
+            return;
+
+        _lastKeyboardPx = kbPx;
+        _lastSheetCanvasSize = canvas;
+
+        // 88% screen width on phones, capped cleanly on iPad / wide tablets
+        float cardW = Math.Clamp(canvas.X * 0.88f, 640f, 940f);
+        int sideMargin = Math.Max(28, (int)MathF.Round((canvas.X - cardW) * 0.5f));
+        float topBound = _safeTopInset + 22f;
+        float bottomInset = kbPx > 10f ? kbPx + 22f : _safeBottomInset + 28f;
+        float availH = MathF.Max(360f, canvas.Y - topBound - bottomInset);
+
+        _sheetViewportBox.AddThemeConstantOverride("margin_left", sideMargin);
+        _sheetViewportBox.AddThemeConstantOverride("margin_right", sideMargin);
+        _sheetViewportBox.AddThemeConstantOverride("margin_top", (int)topBound);
+        _sheetViewportBox.AddThemeConstantOverride("margin_bottom", (int)bottomInset);
+
+        float contentMinY = _sheetContent.GetCombinedMinimumSize().Y;
+        float maxInnerH = MathF.Max(260f, availH - 76f);
+        float scrollH = contentMinY > 0f ? MathF.Min(contentMinY, maxInnerH) : 0f;
+        _sheetScroll.CustomMinimumSize = new Vector2(0, scrollH);
+        _sheetPanel.ResetSize();
+        _sheetAlign.QueueSort();
+
+        if (kbPx > 10f && GetViewport()?.GuiGetFocusOwner() is Control focused && _sheetContent.IsAncestorOf(focused))
+        {
+            Callable.From(() =>
+            {
+                if (_sheetLayer.Visible && GodotObject.IsInstanceValid(focused))
+                    _sheetScroll.EnsureControlVisible(focused);
+            }).CallDeferred();
+        }
     }
 
     private Action? _onSheetDismissed;
@@ -427,11 +590,12 @@ public sealed partial class SteaMuxHall : Control
         _isAuthSheetOpen = false;
         _isSelfUpdateSheetOpen = false;
         _sheetLayer.Visible = false;
+        _authUserEdit = null;
         _authStatusLabel = null;
-        _authQrTexture = null;
         _authGuardBox = null;
         _authGuardEdit = null;
         ClearChildren(_sheetContent);
+        DisplayServer.VirtualKeyboardHide();
         if (wasAuthOpen)
         {
             _launcher?.HallCancelAuthIfPending();
@@ -445,6 +609,8 @@ public sealed partial class SteaMuxHall : Control
         _workshopItems = [];
         _workshopInstalledIds = [];
         _workshopStatusNote = null;
+        _nexusRequestToken++;
+        _nexusInstalledIds = _launcher.MultiGames.ReadInstalledNexusIds(_selectedAppId);
         Rebuild();
     }
 
@@ -459,14 +625,13 @@ public sealed partial class SteaMuxHall : Control
     public void OpenCellularConfirmSheet(string title, string bodyText, Action onConfirm)
     {
         CloseSheet();
-        _sheetContent.AddChild(MakeSheetHeader(title, "你已开启「使用移动数据前询问」。"));
+        _sheetContent.AddChild(MakeSheetHeader(title, ""));
         _sheetContent.AddChild(MakeLabel(bodyText, 30, InkSecondary, wrap: true));
-        _sheetContent.AddChild(MakeSheetPrimaryButton("继续使用移动数据下载", () =>
+        _sheetContent.AddChild(MakeSheetPrimaryButton("继续下载", () =>
         {
             CloseSheet();
             onConfirm();
         }));
-        _sheetContent.AddChild(MakeSheetCancelTextButton("取消", CloseSheet));
         PresentSheet();
     }
 
@@ -496,11 +661,14 @@ public sealed partial class SteaMuxHall : Control
 
         ClearChildren(_pageBody);
         ClearChildren(_bottomNav);
+        ClearChildren(_floatingBackLayer);
 
         bool showBottomTabs = _screen is HallScreen.Library or HallScreen.AccountAndSettings;
         _bottomNavSep.Visible = showBottomTabs;
         _bottomNavWrap.Visible = showBottomTabs;
         if (showBottomTabs) BuildBottomTabs();
+
+        RebuildFloatingBackButton();
 
         switch (_screen)
         {
@@ -1009,11 +1177,17 @@ public sealed partial class SteaMuxHall : Control
             _workshopInstalledIds = [];
             _workshopQuery = "";
             _workshopStatusNote = null;
+            _nexusRequestToken++;
+            _nexusItems = [];
+            _nexusInstalledIds = [];
+            _nexusQuery = "";
+            _nexusStatusNote = null;
         }
         _selectedAppId = appId;
         _launcher.HallPrefs.LastSelectedAppId = appId;
         _launcher.HallPrefs.Save(ProjectSettings.GlobalizePath("user://launcher"));
         _screen = HallScreen.GameDetail;
+        _scroll.ScrollVertical = 0;
         Rebuild();
     }
 
@@ -1070,30 +1244,6 @@ public sealed partial class SteaMuxHall : Control
             MouseFilter = MouseFilterEnum.Ignore,
         });
         heroComposite.AddChild(bannerBox);
-
-        // Floating compact dark translucent pill `< 游戏库` at top-left of hero banner
-        var backFloatMargin = new MarginContainer
-        {
-            OffsetLeft = SidePad,
-            OffsetTop = _safeTopInset + 14f,
-        };
-        var backPill = new PanelContainer();
-        backPill.AddThemeStyleboxOverride("panel", Box(
-            new Color(10f / 255f, 15f / 255f, 24f / 255f, 0.72f),
-            new Color("263548"),
-            2, 99, 24, 14));
-        var backRow = new HBoxContainer { MouseFilter = MouseFilterEnum.Ignore };
-        backRow.AddThemeConstantOverride("separation", 8);
-        backRow.AddChild(SteaMuxIconView.Create(SteaMuxIconKind.Back, InkPrimary, 30));
-        backRow.AddChild(MakeLabel("游戏库", 31, InkPrimary, bold: true));
-        backPill.AddChild(backRow);
-        backPill.AddChild(OverlayTap(() =>
-        {
-            _screen = HallScreen.Library;
-            Rebuild();
-        }));
-        backFloatMargin.AddChild(backPill);
-        heroComposite.AddChild(backFloatMargin);
 
         // Overlapping bottom row: 184x264 mini poster + right metadata column
         var overlapWrap = new MarginContainer
@@ -1236,6 +1386,7 @@ public sealed partial class SteaMuxHall : Control
             () =>
             {
                 _screen = HallScreen.ModConfig;
+                _scroll.ScrollVertical = 0;
                 Rebuild();
             }));
         rowsStack.AddChild(MakeHairline());
@@ -1249,17 +1400,21 @@ public sealed partial class SteaMuxHall : Control
             () =>
             {
                 _screen = HallScreen.ImportAndSettings;
+                _scroll.ScrollVertical = 0;
                 Rebuild();
             }));
-        rowsStack.AddChild(MakeHairline());
 
-        rowsStack.AddChild(MakeMonolineActionRow(
-            SteaMuxIconKind.UpdateSync,
-            "一键更新",
-            installed ? "检查更新" : "尚未安装",
-            rightPillText: null,
-            mutedNoChevron: !installed,
-            () => _launcher.HallOpenOneTapUpdateSheetAsync(game.AppId).FireAndForget("Check updates")));
+        if (installed)
+        {
+            rowsStack.AddChild(MakeHairline());
+            rowsStack.AddChild(MakeMonolineActionRow(
+                SteaMuxIconKind.UpdateSync,
+                "一键更新",
+                "检查更新",
+                rightPillText: null,
+                mutedNoChevron: false,
+                () => _launcher.HallOpenOneTapUpdateSheetAsync(game.AppId).FireAndForget("Check updates")));
+        }
 
         threeRowsCard.AddChild(rowsStack);
         lowerCol.AddChild(threeRowsCard);
@@ -1339,11 +1494,7 @@ public sealed partial class SteaMuxHall : Control
     private void BuildImportAndSettingsScreen()
     {
         var game = SteaMuxCatalog.Find(_selectedAppId);
-        _pageBody.AddChild(BuildFadedSubpageHeader(game.AppId, game.TitleZh, "导入与设置", () =>
-        {
-            _screen = HallScreen.GameDetail;
-            Rebuild();
-        }));
+        _pageBody.AddChild(BuildFadedSubpageHeader(game.AppId, "导入与设置"));
 
         var body = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
         body.AddThemeConstantOverride("separation", 26);
@@ -1470,16 +1621,12 @@ public sealed partial class SteaMuxHall : Control
     }
 
     // =========================================================================
-    // 09: Mod 配置 (04-img left 1:1)
+    // 09: Mod 配置 (极简一体入口：内置加载器自动挂载 + 单一直达浏览卡片)
     // =========================================================================
     private void BuildModConfigScreen()
     {
         var game = SteaMuxCatalog.Find(_selectedAppId);
-        _pageBody.AddChild(BuildFadedSubpageHeader(game.AppId, game.TitleZh, "Mod 配置", () =>
-        {
-            _screen = HallScreen.GameDetail;
-            Rebuild();
-        }));
+        _pageBody.AddChild(BuildFadedSubpageHeader(game.AppId, "Mod 配置"));
 
         var body = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
         body.AddThemeConstantOverride("separation", 26);
@@ -1487,7 +1634,7 @@ public sealed partial class SteaMuxHall : Control
         bool masterOn = _launcher.HallModsMasterEnabled(game.AppId);
         var (enabledCount, totalCount, modItems) = _launcher.HallReadUnifiedMods(game.AppId);
 
-        // 1. Master Switch Card (Emerald-tinted when ON, matching 04-img left 1:1!)
+        // 1. Master Switch Card
         var masterCard = new PanelContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
         masterCard.AddThemeStyleboxOverride("panel", Box(
             masterOn ? EmeraldCardBg : BgCard,
@@ -1498,61 +1645,52 @@ public sealed partial class SteaMuxHall : Control
         var masterCol = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
         masterCol.AddThemeConstantOverride("separation", 6);
         masterCol.AddChild(MakeLabel("启用 Mod", 38, InkPrimary, bold: true));
-        masterCol.AddChild(MakeLabel("关闭后使用原版存档，触控仍可用", 29, InkSecondary, wrap: true));
+        string loaderHint = game.AppId == 413150
+            ? "SMAPI 加载器已内置自动挂载，关闭后使用原版存档"
+            : "开启后使用独立 Mod 存档槽，关闭后切回原版存档";
+        masterCol.AddChild(MakeLabel(loaderHint, 28, InkSecondary, wrap: true));
         masterRow.AddChild(masterCol);
         masterRow.AddChild(MakeTogglePill(masterOn, () => _launcher.HallToggleModsMaster(game.AppId)));
         masterCard.AddChild(masterRow);
         body.AddChild(masterCard);
 
-        // 2. Two Side-by-Side Source Cards: [创意工坊 ↗] | [Nexus Mods ↗]
-        var browseGrid = new GridContainer { Columns = 2, SizeFlagsHorizontal = SizeFlags.ExpandFill };
-        browseGrid.AddThemeConstantOverride("h_separation", 22);
-        browseGrid.AddChild(BuildModSourceTile(
-            SteaMuxIconKind.WorkshopCube,
-            Cyan,
-            new Color("0b1a2a"),
-            new Color("183b59"),
-            game.SupportsWorkshop ? "创意工坊" : "SMAPI 生态",
-            () =>
-            {
-                _browseNexusTab = !game.SupportsWorkshop;
-                _screen = HallScreen.BrowseMods;
-                Rebuild();
-                if (game.SupportsWorkshop && _launcher.HallIsSignedIn && _workshopItems.Count == 0)
-                {
-                    int tok = ++_workshopRequestToken;
-                    _launcher.HallSearchWorkshopAsync(game.AppId, "", subscribedOnly: false, requestToken: tok).FireAndForget("Initial workshop");
-                }
-            }));
-        browseGrid.AddChild(BuildModSourceTile(
-            SteaMuxIconKind.Compass,
-            Amber,
-            new Color("1d1610"),
-            new Color("42301b"),
-            "Nexus Mods",
-            () =>
-            {
-                _browseNexusTab = true;
-                _screen = HallScreen.BrowseMods;
-                Rebuild();
-            }));
-        body.AddChild(browseGrid);
+        // 2. Single Unified Mod Store Card (Workshop for Spire 2 / Brotato; In-App Nexus Mods for Stardew Valley)
+        string storeTitle = game.SupportsWorkshop ? "浏览创意工坊" : "浏览 Nexus 模组";
+        string storeSubtitle = game.SupportsWorkshop
+            ? "搜索热门模组，点按即可一键下载启用"
+            : "在线搜索星露谷 SMAPI 模组，点按即可一键安装启用";
+        var storeCard = MakeCardGroup(radius: 30);
+        storeCard.AddChild(MakeMonolineSubtitleRow(
+            game.SupportsWorkshop ? SteaMuxIconKind.WorkshopCube : SteaMuxIconKind.Compass,
+            storeTitle,
+            storeSubtitle,
+            "",
+            () => OpenBrowseModsForSelectedGame()));
+        body.AddChild(storeCard);
 
-        // 3. My Mods Header: 我的 Mod  X / Y 已启用   + 本地导入
+        // 3. My Mods Header: 我的 Mod  X / Y 已启用   + 本地导入 (>= 44pt touch target)
         var myHeader = new HBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
         var myTitle = MakeLabel($"我的 Mod   {enabledCount} / {totalCount} 已启用", 32, InkSecondary, bold: true);
         myTitle.SizeFlagsHorizontal = SizeFlags.ExpandFill;
+        myTitle.VerticalAlignment = VerticalAlignment.Center;
         myHeader.AddChild(myTitle);
 
-        var importAction = new HBoxContainer();
+        var importTapHost = new Control { CustomMinimumSize = new Vector2(210, 108) };
+        var importAction = new HBoxContainer
+        {
+            AnchorRight = 1,
+            AnchorBottom = 1,
+            Alignment = BoxContainer.AlignmentMode.End,
+            MouseFilter = MouseFilterEnum.Ignore,
+        };
         importAction.AddThemeConstantOverride("separation", 8);
         importAction.AddChild(SteaMuxIconView.Create(SteaMuxIconKind.Plus, Cyan, 28));
-        importAction.AddChild(MakeLabel("本地导入", 32, Cyan, bold: true));
-        var importTapWrap = new PanelContainer();
-        importTapWrap.AddThemeStyleboxOverride("panel", new StyleBoxEmpty());
-        importTapWrap.AddChild(importAction);
-        importTapWrap.AddChild(OverlayTap(() => _launcher.HallOpenFilePicker(game.AppId, SteaMuxPickMode.ModZip)));
-        myHeader.AddChild(importTapWrap);
+        var impLbl = MakeLabel("本地导入", 31, Cyan, bold: true);
+        impLbl.VerticalAlignment = VerticalAlignment.Center;
+        importAction.AddChild(impLbl);
+        importTapHost.AddChild(importAction);
+        importTapHost.AddChild(OverlayTap(() => _launcher.HallOpenFilePicker(game.AppId, SteaMuxPickMode.ModZip)));
+        myHeader.AddChild(importTapHost);
         body.AddChild(myHeader);
 
         // 4. Installed Mods Card
@@ -1562,11 +1700,11 @@ public sealed partial class SteaMuxHall : Control
             var emptyPad = Pad(36, 44);
             var emptyCol = new VBoxContainer { Alignment = BoxContainer.AlignmentMode.Center };
             emptyCol.AddThemeConstantOverride("separation", 12);
-            var t1 = MakeLabel("尚未安装任何第三方 Mod", 35, InkPrimary, bold: true);
+            var t1 = MakeLabel("尚未安装模组", 35, InkPrimary, bold: true);
             t1.HorizontalAlignment = HorizontalAlignment.Center;
             string sourceGuide = game.SupportsWorkshop
-                ? "可点上方「创意工坊」直接搜索安装，或点右上角「+ 本地导入」选择 Mod ZIP 包。"
-                : "可点上方「Nexus Mods」下载 SMAPI 模组包，再点右上角「+ 本地导入」一键安装。";
+                ? "点按上方「浏览创意工坊」一键安装，或从本地导入 ZIP。"
+                : "点按上方「浏览 Nexus 模组」在线一键安装，无需手动配环境。";
             var t2 = MakeLabel(sourceGuide, 29, InkSecondary, wrap: true);
             t2.HorizontalAlignment = HorizontalAlignment.Center;
             emptyCol.AddChild(t1);
@@ -1587,60 +1725,28 @@ public sealed partial class SteaMuxHall : Control
         }
         body.AddChild(myCard);
 
-        // 5. Built-in Dependencies Section
-        body.AddChild(MakeSectionHeader("依赖组件"));
-        var depCard = MakeCardGroup(radius: 30);
-        var depPad = Pad(32, 26);
-        var depRow = new HBoxContainer();
-        depRow.AddThemeConstantOverride("separation", 22);
-        depRow.AddChild(MakeIconBadge(SteaMuxIconKind.Layers, new Color("131e2c"), IconMonoline, border: new Color("223247")));
-        var depCol = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill, SizeFlagsVertical = SizeFlags.ShrinkCenter };
-        depCol.AddThemeConstantOverride("separation", 4);
-        string depTitle = game.AppId == 2868840 ? "BaseLib · 移动端编织层" : (game.AppId == 413150 ? "SMAPI · 模组加载清单" : "ModLoader · 扩展包挂载层");
-        string depSub = enabledCount > 0 ? $"{enabledCount} 个 Mod 依赖此组件" : "内置运行库 · 自动挂载无需手动配置";
-        depCol.AddChild(MakeLabel(depTitle, 35, InkPrimary, bold: true));
-        depCol.AddChild(MakeLabel(depSub, 28, InkSecondary));
-        depRow.AddChild(depCol);
-        depRow.AddChild(MakeLabel("随 Mod 启用", 30, Cyan, bold: true));
-        depPad.AddChild(depRow);
-        depCard.AddChild(depPad);
-        body.AddChild(depCard);
-
-        body.AddChild(MakeLabel("更改在下次开始游戏时生效。", 28, InkMuted));
         _pageBody.AddChild(WrapPadded(body, top: 4, bottom: (int)_safeBottomInset + 32));
     }
 
-    private static Control BuildModSourceTile(
-        SteaMuxIconKind icon,
-        Color accent,
-        Color cardFill,
-        Color cardBorder,
-        string title,
-        Action onTap)
+    private void OpenBrowseModsForSelectedGame()
     {
-        var card = new PanelContainer
+        var game = SteaMuxCatalog.Find(_selectedAppId);
+        _screen = HallScreen.BrowseMods;
+        _scroll.ScrollVertical = 0;
+        Rebuild();
+        if (game.SupportsWorkshop)
         {
-            CustomMinimumSize = new Vector2(0, 178),
-            SizeFlagsHorizontal = SizeFlags.ExpandFill,
-        };
-        card.AddThemeStyleboxOverride("panel", Box(cardFill, cardBorder, 2, 28, 30, 26));
-
-        var col = new VBoxContainer { SizeFlagsVertical = SizeFlags.ExpandFill, MouseFilter = MouseFilterEnum.Ignore };
-        var topRow = new HBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill, MouseFilter = MouseFilterEnum.Ignore };
-        topRow.AddChild(SteaMuxIconView.Create(icon, accent, 44));
-        topRow.AddChild(new Control { SizeFlagsHorizontal = SizeFlags.ExpandFill, MouseFilter = MouseFilterEnum.Ignore });
-        topRow.AddChild(SteaMuxIconView.Create(SteaMuxIconKind.ExternalLink, accent, 32));
-        col.AddChild(topRow);
-
-        col.AddChild(new Control { SizeFlagsVertical = SizeFlags.ExpandFill, MouseFilter = MouseFilterEnum.Ignore });
-        col.AddChild(MakeLabel(title, 36, InkPrimary, bold: true));
-
-        var wrap = new Control { CustomMinimumSize = new Vector2(0, 126), SizeFlagsHorizontal = SizeFlags.ExpandFill };
-        col.SetAnchorsPreset(LayoutPreset.FullRect);
-        wrap.AddChild(col);
-        wrap.AddChild(OverlayTap(onTap));
-        card.AddChild(wrap);
-        return card;
+            if (_launcher.HallIsSignedIn && _workshopItems.Count == 0)
+            {
+                int tok = ++_workshopRequestToken;
+                _launcher.HallSearchWorkshopAsync(game.AppId, _workshopQuery, _workshopSubscribedOnly, tok).FireAndForget("Initial workshop");
+            }
+        }
+        else if (_nexusItems.Count == 0)
+        {
+            int tok = ++_nexusRequestToken;
+            _launcher.HallSearchNexusModsAsync(game.AppId, _nexusQuery, tok).FireAndForget("Initial nexus");
+        }
     }
 
     private Control BuildInstalledModRow(uint appId, SteaMuxUnifiedModItem item, int index)
@@ -1652,9 +1758,9 @@ public sealed partial class SteaMuxHall : Control
             _ => (SteaMuxIconKind.Layers, new Color("1b1630"), new Color("a78bfa")),
         };
 
-        var pad = Pad(30, 24);
+        var pad = Pad(30, 22);
         var row = new HBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
-        row.AddThemeConstantOverride("separation", 20);
+        row.AddThemeConstantOverride("separation", 18);
         row.AddChild(MakeIconBadge(icon, wellBg, wellFg));
 
         var textCol = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill, SizeFlagsVertical = SizeFlags.ShrinkCenter };
@@ -1674,23 +1780,20 @@ public sealed partial class SteaMuxHall : Control
     }
 
     // =========================================================================
-    // 10 & 11: 逛 Mod (06-img left 1:1)
+    // 10 & 11: 模组浏览与直装 (创意工坊 / 内置 Nexus Mods 一键安装启用)
     // =========================================================================
     private void BuildBrowseModsScreen()
     {
         var game = SteaMuxCatalog.Find(_selectedAppId);
-        _pageBody.AddChild(BuildFadedSubpageHeader(game.AppId, "Mod 配置", "逛 Mod", () =>
-        {
-            _screen = HallScreen.ModConfig;
-            Rebuild();
-        }));
+        string pageTitle = game.SupportsWorkshop ? "创意工坊" : "Nexus 模组";
+        _pageBody.AddChild(BuildFadedSubpageHeader(game.AppId, pageTitle));
 
         var body = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
         body.AddThemeConstantOverride("separation", 24);
 
-        // 1. Rounded Search Box with Leading Magnifier Icon (shown only on Steam Workshop tab; hidden on Nexus portal tab)
-        if (!_browseNexusTab && game.SupportsWorkshop)
+        if (game.SupportsWorkshop)
         {
+            // Search Box
             var searchBox = new PanelContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
             searchBox.AddThemeStyleboxOverride("panel", Box(BgCard, BorderSubtle, 2, 26, 26, 8));
             var searchInner = new HBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
@@ -1700,9 +1803,9 @@ public sealed partial class SteaMuxHall : Control
             var queryEdit = new LineEdit
             {
                 Text = _workshopQuery,
-                PlaceholderText = $"搜索《{game.TitleZh}》的 Mod",
+                PlaceholderText = $"搜索《{game.TitleZh}》模组",
                 SizeFlagsHorizontal = SizeFlags.ExpandFill,
-                CustomMinimumSize = new Vector2(0, 88),
+                CustomMinimumSize = new Vector2(0, 92),
             };
             var emptyField = new StyleBoxEmpty();
             queryEdit.AddThemeStyleboxOverride("normal", emptyField);
@@ -1719,199 +1822,325 @@ public sealed partial class SteaMuxHall : Control
             searchInner.AddChild(queryEdit);
             searchBox.AddChild(searchInner);
             body.AddChild(searchBox);
-        }
 
-        // 2. Segmented Source Bar: [ 创意工坊 | Nexus Mods ] (Active uses #10273D + #38BDF8!)
-        var segCard = new PanelContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
-        segCard.AddThemeStyleboxOverride("panel", Box(BgCard, BorderSubtle, 2, 24, 8, 8));
-        var segRow = new HBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
-        segRow.AddThemeConstantOverride("separation", 8);
-        segRow.AddChild(MakeSegmentTab("创意工坊", !_browseNexusTab, () =>
-        {
-            _browseNexusTab = false;
-            Rebuild();
-            if (game.SupportsWorkshop && _launcher.HallIsSignedIn && _workshopItems.Count == 0)
+            // Header: 热门模组 / 我已订阅
+            var listHeader = new HBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
+            var leftLabel = MakeLabel(_workshopSubscribedOnly ? "我已订阅" : "热门模组", 31, InkSecondary, bold: true);
+            leftLabel.SizeFlagsHorizontal = SizeFlags.ExpandFill;
+            leftLabel.VerticalAlignment = VerticalAlignment.Center;
+            listHeader.AddChild(leftLabel);
+
+            var sortHost = new Control { CustomMinimumSize = new Vector2(180, 84) };
+            var sortRow = new HBoxContainer
             {
+                AnchorRight = 1,
+                AnchorBottom = 1,
+                Alignment = BoxContainer.AlignmentMode.End,
+                MouseFilter = MouseFilterEnum.Ignore,
+            };
+            sortRow.AddThemeConstantOverride("separation", 8);
+            var sortLbl = MakeLabel(_workshopSubscribedOnly ? "查看热门" : "已订阅", 30, Cyan, bold: true);
+            sortLbl.VerticalAlignment = VerticalAlignment.Center;
+            sortRow.AddChild(sortLbl);
+            sortHost.AddChild(sortRow);
+            sortHost.AddChild(OverlayTap(() =>
+            {
+                _workshopSubscribedOnly = !_workshopSubscribedOnly;
                 int tok = ++_workshopRequestToken;
-                _launcher.HallSearchWorkshopAsync(game.AppId, _workshopQuery, _workshopSubscribedOnly, tok).FireAndForget("Workshop load");
-            }
-        }));
-        segRow.AddChild(MakeSegmentTab("Nexus Mods", _browseNexusTab, () =>
-        {
-            _browseNexusTab = true;
-            Rebuild();
-        }));
-        segCard.AddChild(segRow);
-        body.AddChild(segCard);
+                _launcher.HallSearchWorkshopAsync(game.AppId, _workshopSubscribedOnly ? "" : _workshopQuery, _workshopSubscribedOnly, tok)
+                    .FireAndForget("Toggle workshop mode");
+            }));
+            listHeader.AddChild(sortHost);
+            body.AddChild(listHeader);
 
-        if (!_browseNexusTab)
-        {
-            if (!game.SupportsWorkshop)
+            if (!_launcher.HallIsSignedIn && _workshopItems.Count == 0)
             {
-                var noteCard = MakeCardGroup(radius: 30);
-                var notePad = Pad(36, 40);
-                var col = new VBoxContainer();
-                col.AddThemeConstantOverride("separation", 18);
-                col.AddChild(MakeLabel($"《{game.TitleZh}》采用 Nexus Mods (SMAPI) 社区模组", 36, InkPrimary, bold: true));
-                col.AddChild(MakeLabel("Steam 官方未对该游戏开放创意工坊。请切换到右侧「Nexus Mods」打开模组专区下载 ZIP 后直接导入。", 30, InkSecondary, wrap: true));
-                col.AddChild(MakeFullPrimaryButton("切换到 Nexus Mods", Cyan, EmeraldDarkInk, () =>
-                {
-                    _browseNexusTab = true;
-                    Rebuild();
-                }, height: 120f));
-                notePad.AddChild(col);
-                noteCard.AddChild(notePad);
-                body.AddChild(noteCard);
+                var signCard = MakeCardGroup(radius: 30);
+                var signPad = Pad(36, 40);
+                var signCol = new VBoxContainer();
+                signCol.AddThemeConstantOverride("separation", 20);
+                signCol.AddChild(MakeLabel($"登录 Steam 后即可搜索并一键安装《{game.TitleZh}》创意工坊模组。", 32, InkSecondary, wrap: true));
+                signCol.AddChild(MakeFullPrimaryButton("登录 Steam", Emerald, EmeraldDarkInk, () => OpenSteamLoginPromptSheet(game.AppId), height: 120f));
+                signPad.AddChild(signCol);
+                signCard.AddChild(signPad);
+                body.AddChild(signCard);
+            }
+            else if (_workshopStatusNote != null && _workshopItems.Count == 0)
+            {
+                var loadingCard = MakeCardGroup(radius: 30);
+                var p = Pad(36, 40);
+                p.AddChild(MakeLabel(_workshopStatusNote, 32, InkSecondary, wrap: true));
+                loadingCard.AddChild(p);
+                body.AddChild(loadingCard);
             }
             else
             {
-                // Header: 热门 Mod / 我已订阅   |   按热度 v
-                var listHeader = new HBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
-                var leftLabel = MakeLabel(_workshopSubscribedOnly ? "我已订阅" : "热门 Mod", 31, InkSecondary, bold: true);
-                leftLabel.SizeFlagsHorizontal = SizeFlags.ExpandFill;
-                listHeader.AddChild(leftLabel);
-
-                var sortWrap = new PanelContainer();
-                sortWrap.AddThemeStyleboxOverride("panel", new StyleBoxEmpty());
-                var sortRow = new HBoxContainer();
-                sortRow.AddThemeConstantOverride("separation", 8);
-                sortRow.AddChild(MakeLabel(_workshopSubscribedOnly ? "切换热门" : "按热度", 30, InkSecondary));
-                sortRow.AddChild(SteaMuxIconView.Create(SteaMuxIconKind.ChevronDown, InkSecondary, 28));
-                sortWrap.AddChild(sortRow);
-                sortWrap.AddChild(OverlayTap(() =>
+                var listCard = MakeCardGroup(radius: 30);
+                var listCol = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
+                listCol.AddThemeConstantOverride("separation", 0);
+                for (int i = 0; i < _workshopItems.Count; i++)
                 {
-                    _workshopSubscribedOnly = !_workshopSubscribedOnly;
-                    int tok = ++_workshopRequestToken;
-                    _launcher.HallSearchWorkshopAsync(game.AppId, _workshopSubscribedOnly ? "" : _workshopQuery, _workshopSubscribedOnly, tok)
-                        .FireAndForget("Toggle workshop mode");
-                }));
-                listHeader.AddChild(sortWrap);
-                body.AddChild(listHeader);
+                    if (i > 0) listCol.AddChild(MakeHairline());
+                    var item = _workshopItems[i];
+                    bool here = _workshopInstalledIds.Contains(item.Id);
+                    var (icon, wellBg, wellFg) = (i % 4) switch
+                    {
+                        0 => (SteaMuxIconKind.ChartBar, new Color("0f2236"), Cyan),
+                        1 => (SteaMuxIconKind.Compass, new Color("241b11"), Amber),
+                        2 => (SteaMuxIconKind.ClockHistory, new Color("1b1630"), new Color("a78bfa")),
+                        _ => (SteaMuxIconKind.ModPuzzle, new Color("0f2520"), Emerald),
+                    };
 
-                if (!_launcher.HallIsSignedIn && _workshopItems.Count == 0)
-                {
-                    var signCard = MakeCardGroup(radius: 30);
-                    var signPad = Pad(36, 40);
-                    var signCol = new VBoxContainer();
-                    signCol.AddThemeConstantOverride("separation", 18);
-                    signCol.AddChild(MakeLabel($"登录 Steam 后即可实时搜索并一键下载《{game.TitleZh}》创意工坊模组。", 33, InkSecondary, wrap: true));
-                    signCol.AddChild(MakeFullPrimaryButton("登录 Steam", Emerald, EmeraldDarkInk, () => OpenSteamLoginPromptSheet(game.AppId), height: 120f));
-                    signPad.AddChild(signCol);
-                    signCard.AddChild(signPad);
-                    body.AddChild(signCard);
+                    var rowPad = Pad(30, 26);
+                    var r = new HBoxContainer();
+                    r.AddThemeConstantOverride("separation", 20);
+                    r.AddChild(MakeIconBadge(icon, wellBg, wellFg));
+
+                    var tc = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill, SizeFlagsVertical = SizeFlags.ShrinkCenter };
+                    tc.AddThemeConstantOverride("separation", 6);
+                    tc.AddChild(MakeLabel(item.Title, 35, InkPrimary, bold: true, wrap: true));
+                    string desc = item.Summary.ReplaceLineEndings(" ").Trim();
+                    if (desc.Length == 0) desc = AppStorage.FormatBytes((long)item.Bytes);
+                    if (desc.Length > 72) desc = desc[..70] + "...";
+                    tc.AddChild(MakeLabel(desc, 28, InkSecondary, wrap: true));
+                    r.AddChild(tc);
+
+                    if (here)
+                    {
+                        var installedTag = MakeLabel("已启用", 30, Emerald, bold: true);
+                        installedTag.VerticalAlignment = VerticalAlignment.Center;
+                        r.AddChild(installedTag);
+                    }
+                    else
+                    {
+                        var itemCopy = item;
+                        var dlBtn = MakePillButton(
+                            "安装",
+                            Emerald,
+                            EmeraldDarkInk,
+                            () => _launcher.HallInstallWorkshopItemAsync(game.AppId, itemCopy.Id).FireAndForget("Install workshop"));
+                        dlBtn.SizeFlagsVertical = SizeFlags.ShrinkCenter;
+                        r.AddChild(dlBtn);
+                    }
+
+                    rowPad.AddChild(r);
+                    listCol.AddChild(rowPad);
                 }
-                else if (_workshopStatusNote != null && _workshopItems.Count == 0)
+                if (_workshopItems.Count == 0)
                 {
-                    var loadingCard = MakeCardGroup(radius: 30);
                     var p = Pad(36, 40);
-                    p.AddChild(MakeLabel(_workshopStatusNote, 32, InkSecondary, wrap: true));
-                    loadingCard.AddChild(p);
-                    body.AddChild(loadingCard);
+                    p.AddChild(MakeLabel("输入关键词搜索创意工坊模组。", 31, InkSecondary, wrap: true));
+                    listCol.AddChild(p);
                 }
-                else
-                {
-                    var listCard = MakeCardGroup(radius: 30);
-                    var listCol = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
-                    listCol.AddThemeConstantOverride("separation", 0);
-                    for (int i = 0; i < _workshopItems.Count; i++)
-                    {
-                        if (i > 0) listCol.AddChild(MakeHairline());
-                        var item = _workshopItems[i];
-                        bool here = _workshopInstalledIds.Contains(item.Id);
-                        var (icon, wellBg, wellFg) = (i % 4) switch
-                        {
-                            0 => (SteaMuxIconKind.ChartBar, new Color("0f2236"), Cyan),
-                            1 => (SteaMuxIconKind.Compass, new Color("241b11"), Amber),
-                            2 => (SteaMuxIconKind.ClockHistory, new Color("1b1630"), new Color("a78bfa")),
-                            _ => (SteaMuxIconKind.ModPuzzle, new Color("0f2520"), Emerald),
-                        };
-
-                        var rowPad = Pad(30, 26);
-                        var r = new HBoxContainer();
-                        r.AddThemeConstantOverride("separation", 20);
-                        r.AddChild(MakeIconBadge(icon, wellBg, wellFg));
-
-                        var tc = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill, SizeFlagsVertical = SizeFlags.ShrinkCenter };
-                        tc.AddThemeConstantOverride("separation", 6);
-                        tc.AddChild(MakeLabel(item.Title, 35, InkPrimary, bold: true, wrap: true));
-                        string desc = item.Summary.ReplaceLineEndings(" ").Trim();
-                        if (desc.Length == 0) desc = AppStorage.FormatBytes((long)item.Bytes);
-                        if (desc.Length > 72) desc = desc[..70] + "...";
-                        tc.AddChild(MakeLabel(desc, 28, InkSecondary, wrap: true));
-                        r.AddChild(tc);
-
-                        if (here)
-                        {
-                            var installedTag = MakeLabel("已安装", 30, InkSecondary);
-                            installedTag.VerticalAlignment = VerticalAlignment.Center;
-                            r.AddChild(installedTag);
-                        }
-                        else
-                        {
-                            var dlBtn = MakePillButton(
-                                "查看",
-                                new Color("0e273c"),
-                                Cyan,
-                                () => OpenWorkshopItemDetailSheet(game.AppId, item),
-                                border: CyanPillBorder);
-                            dlBtn.SizeFlagsVertical = SizeFlags.ShrinkCenter;
-                            r.AddChild(dlBtn);
-                        }
-
-                        rowPad.AddChild(r);
-                        listCol.AddChild(rowPad);
-                    }
-                    if (_workshopItems.Count == 0)
-                    {
-                        var p = Pad(36, 40);
-                        p.AddChild(MakeLabel("点上方「搜索」拉取创意工坊热门模组列表。", 31, InkSecondary, wrap: true));
-                        listCol.AddChild(p);
-                    }
-                    listCard.AddChild(listCol);
-                    body.AddChild(listCard);
-                }
-
-                body.AddChild(MakeLabel("点开条目查看版本和依赖。下载后，回到「Mod 配置」选择是否启用。", 28, InkMuted, wrap: true));
+                listCard.AddChild(listCol);
+                body.AddChild(listCard);
             }
         }
         else
         {
-            // Screen 11: Nexus Mods Browser + Direct ZIP Import
-            var nexusCard = MakeCardGroup(radius: 30);
-            var nexusPad = Pad(36, 36);
-            var col = new VBoxContainer();
-            col.AddThemeConstantOverride("separation", 22);
-            col.AddChild(MakeLabel($"《{game.TitleZh}》Nexus Mods 专区", 38, InkPrimary, bold: true));
-            col.AddChild(MakeLabel("在系统浏览器打开 Nexus Mods 专区下载模组 ZIP 后，可直接通过下方按钮选择压缩包一键导入。", 31, InkSecondary, wrap: true));
-            col.AddChild(MakeFullPrimaryButton("打开 Nexus Mods 专区", Emerald, EmeraldDarkInk,
-                () => SteaMuxExternalLinks.OpenNexusMods(game.AppId), SteaMuxIconKind.ExternalLink, height: 124f));
-            col.AddChild(MakeFullPrimaryButton("选择已下载的 Mod ZIP 压缩包", BgElevated, InkPrimary,
-                () => _launcher.HallOpenFilePicker(game.AppId, SteaMuxPickMode.ModZip), SteaMuxIconKind.ZipArchive, height: 124f));
-            nexusPad.AddChild(col);
-            nexusCard.AddChild(nexusPad);
-            body.AddChild(nexusCard);
+            // Native In-App Nexus Mods Search + SSO Auth + One-Tap Install & Auto-Enable
+            var searchBox = new PanelContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
+            searchBox.AddThemeStyleboxOverride("panel", Box(BgCard, BorderSubtle, 2, 26, 26, 8));
+            var searchInner = new HBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
+            searchInner.AddThemeConstantOverride("separation", 14);
+            searchInner.AddChild(SteaMuxIconView.Create(SteaMuxIconKind.Search, InkMuted, 36));
+
+            var nxQueryEdit = new LineEdit
+            {
+                Text = _nexusQuery,
+                PlaceholderText = $"搜索《{game.TitleZh}》SMAPI 模组",
+                SizeFlagsHorizontal = SizeFlags.ExpandFill,
+                CustomMinimumSize = new Vector2(0, 92),
+            };
+            var emptyField = new StyleBoxEmpty();
+            nxQueryEdit.AddThemeStyleboxOverride("normal", emptyField);
+            nxQueryEdit.AddThemeStyleboxOverride("focus", emptyField);
+            nxQueryEdit.AddThemeStyleboxOverride("read_only", emptyField);
+            nxQueryEdit.TextChanged += t => _nexusQuery = t;
+            nxQueryEdit.TextSubmitted += t =>
+            {
+                _nexusQuery = t;
+                int tok = ++_nexusRequestToken;
+                _launcher.HallSearchNexusModsAsync(game.AppId, _nexusQuery, tok).FireAndForget("Nexus search");
+            };
+            searchInner.AddChild(nxQueryEdit);
+            searchBox.AddChild(searchInner);
+            body.AddChild(searchBox);
+
+            // Header row: 热门 SMAPI 模组  |  [● 已授权 · 用户名 / 绑定账号]
+            var nxHeader = new HBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
+            var nxTitle = MakeLabel(_nexusQuery.Trim().Length > 0 ? "搜索结果" : "热门模组", 31, InkSecondary, bold: true);
+            nxTitle.SizeFlagsHorizontal = SizeFlags.ExpandFill;
+            nxTitle.VerticalAlignment = VerticalAlignment.Center;
+            nxHeader.AddChild(nxTitle);
+
+            bool nxAuthed = _launcher.HallNexus.IsSignedIn;
+            string authPillLabel = nxAuthed
+                ? $"● 已授权 · {_launcher.HallNexus.UserName ?? "Nexus"}"
+                : "绑定 Nexus 账号";
+            nxHeader.AddChild(MakePillButton(
+                authPillLabel,
+                nxAuthed ? EmeraldCardBg : CyanChipBg,
+                nxAuthed ? Emerald : Cyan,
+                OpenNexusAuthSheet,
+                border: nxAuthed ? EmeraldCardBorder : CyanPillBorder));
+            body.AddChild(nxHeader);
+
+            if (_nexusStatusNote != null && _nexusItems.Count == 0)
+            {
+                var loadingCard = MakeCardGroup(radius: 30);
+                var p = Pad(36, 40);
+                p.AddChild(MakeLabel(_nexusStatusNote, 32, InkSecondary, wrap: true));
+                loadingCard.AddChild(p);
+                body.AddChild(loadingCard);
+            }
+            else
+            {
+                var listCard = MakeCardGroup(radius: 30);
+                var listCol = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
+                listCol.AddThemeConstantOverride("separation", 0);
+                for (int i = 0; i < _nexusItems.Count; i++)
+                {
+                    if (i > 0) listCol.AddChild(MakeHairline());
+                    var mod = _nexusItems[i];
+                    bool installedHere = _nexusInstalledIds.Contains(mod.ModId);
+                    var (icon, wellBg, wellFg) = (i % 4) switch
+                    {
+                        0 => (SteaMuxIconKind.Compass, new Color("241b11"), Amber),
+                        1 => (SteaMuxIconKind.ModPuzzle, new Color("0f2520"), Emerald),
+                        2 => (SteaMuxIconKind.ChartBar, new Color("0f2236"), Cyan),
+                        _ => (SteaMuxIconKind.Layers, new Color("1b1630"), new Color("a78bfa")),
+                    };
+
+                    var rowPad = Pad(30, 26);
+                    var r = new HBoxContainer();
+                    r.AddThemeConstantOverride("separation", 20);
+                    r.AddChild(MakeIconBadge(icon, wellBg, wellFg));
+
+                    var tc = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill, SizeFlagsVertical = SizeFlags.ShrinkCenter };
+                    tc.AddThemeConstantOverride("separation", 6);
+                    tc.AddChild(MakeLabel(mod.Name, 35, InkPrimary, bold: true, wrap: true));
+                    string cleanSum = mod.Summary.ReplaceLineEndings(" ").Trim();
+                    if (cleanSum.Length > 68) cleanSum = cleanSum[..66] + "...";
+                    string metaLine = cleanSum.Length > 0 ? $"v{mod.Version}  ·  {cleanSum}" : $"v{mod.Version}";
+                    tc.AddChild(MakeLabel(metaLine, 28, InkSecondary, wrap: true));
+                    r.AddChild(tc);
+
+                    if (installedHere)
+                    {
+                        var installedTag = MakeLabel("已启用", 30, Emerald, bold: true);
+                        installedTag.VerticalAlignment = VerticalAlignment.Center;
+                        r.AddChild(installedTag);
+                    }
+                    else
+                    {
+                        var modCopy = mod;
+                        var instBtn = MakePillButton(
+                            "安装",
+                            Emerald,
+                            EmeraldDarkInk,
+                            () => _launcher.HallInstallNexusModAsync(game.AppId, modCopy).FireAndForget("Install Nexus mod"));
+                        instBtn.SizeFlagsVertical = SizeFlags.ShrinkCenter;
+                        r.AddChild(instBtn);
+                    }
+
+                    rowPad.AddChild(r);
+                    listCol.AddChild(rowPad);
+                }
+                if (_nexusItems.Count == 0)
+                {
+                    var p = Pad(36, 40);
+                    p.AddChild(MakeLabel("输入英文或中文关键词搜索 Nexus 模组。", 31, InkSecondary, wrap: true));
+                    listCol.AddChild(p);
+                }
+                listCard.AddChild(listCol);
+                body.AddChild(listCard);
+            }
         }
 
         _pageBody.AddChild(WrapPadded(body, top: 4, bottom: (int)_safeBottomInset + 32));
     }
 
-    private void OpenWorkshopItemDetailSheet(uint appId, WorkshopItem item)
+    private void OpenNexusAuthSheet()
     {
-        ClearChildren(_sheetContent);
-        _sheetContent.AddChild(MakeSheetHeader(item.Title, $"大小 {AppStorage.FormatBytes((long)item.Bytes)}  ·  创意工坊 ID #{item.Id}"));
-        string summary = item.Summary.Trim();
-        if (summary.Length > 260) summary = summary[..258] + "...";
-        if (summary.Length > 0)
-            _sheetContent.AddChild(MakeLabel(summary, 30, InkSecondary, wrap: true));
-        if (item.Required.Count > 0)
-            _sheetContent.AddChild(MakeShieldNote($"包含 {item.Required.Count} 个前置依赖模组，下载时会自动一并补齐。"));
+        CloseSheet();
+        bool signedIn = _launcher.HallNexus.IsSignedIn;
+        _sheetContent.AddChild(MakeSheetHeader(
+            signedIn ? $"Nexus · {_launcher.HallNexus.UserName}" : "绑定 Nexus 账号",
+            signedIn ? "绑定后点按任意模组即可一键下载并自动启用。" : "授权后即可在应用内一键下载安装模组，无需跳转外部浏览器。"));
 
-        _sheetContent.AddChild(MakeSheetPrimaryButton("下载并安装 Mod", () =>
+        var statusLbl = MakeLabel("", 28, Cyan, wrap: true);
+        statusLbl.Visible = false;
+
+        if (signedIn)
         {
-            CloseSheet();
-            _launcher.HallInstallWorkshopItemAsync(appId, item.Id).FireAndForget("Install workshop");
+            _sheetContent.AddChild(MakeFullPrimaryButton("解除账号绑定", new Color("2c1518"), Danger,
+                () => _launcher.HallSignOutNexus(), height: 118f, radius: 26));
+            PresentSheet();
+            return;
+        }
+
+        _sheetContent.AddChild(MakeSheetPrimaryButton("一键网页授权", () =>
+        {
+            statusLbl.Visible = true;
+            statusLbl.AddThemeColorOverride("font_color", Cyan);
+            statusLbl.Text = "正在启动授权页面...";
+            _launcher.HallAuthorizeNexusSsoAsync(msg =>
+            {
+                if (GodotObject.IsInstanceValid(statusLbl))
+                {
+                    statusLbl.Visible = true;
+                    statusLbl.Text = msg;
+                    UpdateSheetKeyboardLayout(force: true);
+                }
+            }).FireAndForget("Nexus SSO");
         }));
-        _sheetContent.AddChild(MakeSheetCancelTextButton("取消", CloseSheet));
+
+        var keyEdit = new LineEdit
+        {
+            PlaceholderText = "或直接粘贴 Personal API Key",
+            Secret = true,
+            CustomMinimumSize = new Vector2(0, 108),
+        };
+        keyEdit.TextSubmitted += txt =>
+        {
+            if (txt.Trim().Length > 0)
+            {
+                _launcher.HallBindNexusApiKeyAsync(txt, err =>
+                {
+                    if (GodotObject.IsInstanceValid(statusLbl))
+                    {
+                        statusLbl.Visible = true;
+                        statusLbl.AddThemeColorOverride("font_color", Danger);
+                        statusLbl.Text = err;
+                        UpdateSheetKeyboardLayout(force: true);
+                    }
+                }).FireAndForget("Bind Nexus key");
+            }
+        };
+        _sheetContent.AddChild(keyEdit);
+        _sheetContent.AddChild(statusLbl);
+        _sheetContent.AddChild(MakeFullPrimaryButton("验证 API Key", BgElevated, InkPrimary, () =>
+        {
+            if (keyEdit.Text.Trim().Length == 0)
+            {
+                statusLbl.Visible = true;
+                statusLbl.AddThemeColorOverride("font_color", Danger);
+                statusLbl.Text = "请先粘贴有效的 API Key";
+                UpdateSheetKeyboardLayout(force: true);
+                return;
+            }
+            _launcher.HallBindNexusApiKeyAsync(keyEdit.Text, err =>
+            {
+                if (GodotObject.IsInstanceValid(statusLbl))
+                {
+                    statusLbl.Visible = true;
+                    statusLbl.AddThemeColorOverride("font_color", Danger);
+                    statusLbl.Text = err;
+                    UpdateSheetKeyboardLayout(force: true);
+                }
+            }).FireAndForget("Bind Nexus key");
+        }, height: 112f, radius: 26));
         PresentSheet();
     }
 
@@ -1922,7 +2151,7 @@ public sealed partial class SteaMuxHall : Control
         if (requestToken != 0 && requestToken != _workshopRequestToken)
             return;
         _workshopStatusNote = message;
-        if (_screen == HallScreen.BrowseMods && !_browseNexusTab) Rebuild();
+        if (_screen == HallScreen.BrowseMods) Rebuild();
     }
 
     public void SetWorkshopResults(uint appId, string accountKey, int requestToken, IReadOnlyList<WorkshopItem> items, HashSet<ulong> installedIds)
@@ -1934,7 +2163,7 @@ public sealed partial class SteaMuxHall : Control
         _workshopStatusNote = items.Count == 0 ? "未找到匹配的创意工坊模组。" : null;
         _workshopItems = items;
         _workshopInstalledIds = installedIds;
-        if (_screen == HallScreen.BrowseMods && !_browseNexusTab) Rebuild();
+        if (_screen == HallScreen.BrowseMods) Rebuild();
     }
 
     public void MarkWorkshopInstalledIds(uint appId, string accountKey, HashSet<ulong> installedIds)
@@ -1942,20 +2171,50 @@ public sealed partial class SteaMuxHall : Control
         if (appId != _selectedAppId || !string.Equals(accountKey, _launcher.HallAccountKey, StringComparison.Ordinal))
             return;
         _workshopInstalledIds = installedIds;
-        if (_screen == HallScreen.BrowseMods && !_browseNexusTab) Rebuild();
+        if (_screen == HallScreen.BrowseMods) Rebuild();
+    }
+
+    public void SetNexusLoading(uint appId, string accountKey, int requestToken, string message)
+    {
+        if (appId != _selectedAppId || !string.Equals(accountKey, _launcher.HallAccountKey, StringComparison.Ordinal))
+            return;
+        if (requestToken != 0 && requestToken != _nexusRequestToken)
+            return;
+        _nexusStatusNote = message;
+        if (_screen == HallScreen.BrowseMods) Rebuild();
+    }
+
+    public void SetNexusResults(uint appId, string accountKey, int requestToken, IReadOnlyList<SteaMuxNexusModEntry> items, HashSet<int> installedIds)
+    {
+        if (appId != _selectedAppId || !string.Equals(accountKey, _launcher.HallAccountKey, StringComparison.Ordinal))
+            return;
+        if (requestToken != 0 && requestToken != _nexusRequestToken)
+            return;
+        _nexusStatusNote = items.Count == 0 ? "未找到匹配的模组。" : null;
+        _nexusItems = items;
+        _nexusInstalledIds = installedIds;
+        if (_screen == HallScreen.BrowseMods) Rebuild();
+    }
+
+    public void MarkNexusInstalledIds(uint appId, string accountKey, HashSet<int> installedIds)
+    {
+        if (appId != _selectedAppId || !string.Equals(accountKey, _launcher.HallAccountKey, StringComparison.Ordinal))
+            return;
+        _nexusInstalledIds = installedIds;
+        if (_screen == HallScreen.BrowseMods) Rebuild();
     }
 
     // =========================================================================
-    // 16: 账号与设置 (06-img right 1:1 + ARMux 一键自更新行)
+    // 16: 账号与设置 (1:1 对齐极简三卡片样张 16-account-settings.png)
     // =========================================================================
     private void BuildAccountAndSettingsScreen()
     {
         var body = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
-        body.AddThemeConstantOverride("separation", 26);
+        body.AddThemeConstantOverride("separation", 28);
 
         body.AddChild(MakeLabel("账号与设置", 60, InkPrimary, bold: true));
 
-        // 1. Steam 账号 Card (Cyan UserCircle avatar well + green ● 已登录 + 切换账号 >)
+        // Card 1: Steam 账号
         bool signedIn = _launcher.HallIsSignedIn;
         var acctCard = MakeCardGroup(radius: 30);
         var acctWrap = new Control { CustomMinimumSize = new Vector2(0, 162), SizeFlagsHorizontal = SizeFlags.ExpandFill };
@@ -1982,7 +2241,9 @@ public sealed partial class SteaMuxHall : Control
         acctCol.AddChild(MakeLabel(subStatus, 29, signedIn ? Emerald : InkSecondary, bold: signedIn));
         acctRow.AddChild(acctCol);
 
-        acctRow.AddChild(MakeLabel(signedIn ? "切换账号" : "去登录", 31, InkSecondary));
+        var acctActionLbl = MakeLabel(signedIn ? "切换账号" : "登录", 31, InkSecondary);
+        acctActionLbl.VerticalAlignment = VerticalAlignment.Center;
+        acctRow.AddChild(acctActionLbl);
         acctRow.AddChild(SteaMuxIconView.Create(SteaMuxIconKind.ChevronRight, InkMuted, 34));
         acctPad.AddChild(acctRow);
         acctWrap.AddChild(acctPad);
@@ -1994,42 +2255,21 @@ public sealed partial class SteaMuxHall : Control
         acctCard.AddChild(acctWrap);
         body.AddChild(acctCard);
 
-        // 2. 游戏库 Group (排版模式 + 存储空间)
+        // Card 2: 存储空间 + 使用移动数据前询问
         var prefs = _launcher.HallPrefs;
         var storageSnap = _launcher.HallReadStorageSnapshot();
-        body.AddChild(MakeSectionHeader("游戏库"));
-        var libCard = MakeCardGroup(radius: 30);
-        var libRows = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
-        libRows.AddThemeConstantOverride("separation", 0);
-        libRows.AddChild(MakeMonolineActionRow(
-            SteaMuxIconKind.LayoutPoster,
-            "排版模式",
-            prefs.Layout == SteaMuxLibraryLayout.PosterWall ? "海报墙" : "横幅与图标",
-            rightPillText: null,
-            mutedNoChevron: false,
-            () =>
-            {
-                prefs.Layout = prefs.Layout == SteaMuxLibraryLayout.PosterWall
-                    ? SteaMuxLibraryLayout.BannerAndIcons
-                    : SteaMuxLibraryLayout.PosterWall;
-                prefs.Save(ProjectSettings.GlobalizePath("user://launcher"));
-                Rebuild();
-            }));
-        libRows.AddChild(MakeHairline());
-        libRows.AddChild(MakeMonolineActionRow(
+        var sysCard = MakeCardGroup(radius: 30);
+        var sysRows = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
+        sysRows.AddThemeConstantOverride("separation", 0);
+        sysRows.AddChild(MakeMonolineActionRow(
             SteaMuxIconKind.StorageDrive,
             "存储空间",
             $"已安装 {storageSnap.InstalledCount} 款",
             rightPillText: null,
             mutedNoChevron: false,
             OpenStorageInfoSheet));
-        libCard.AddChild(libRows);
-        body.AddChild(libCard);
-
-        // 3. 下载 Group (使用移动数据前询问)
-        body.AddChild(MakeSectionHeader("下载"));
-        var dlCard = MakeCardGroup(radius: 30);
-        dlCard.AddChild(MakeMonolineSwitchRow(
+        sysRows.AddChild(MakeHairline());
+        sysRows.AddChild(MakeMonolineSwitchRow(
             SteaMuxIconKind.Cellular,
             "使用移动数据前询问",
             prefs.AskBeforeCellular,
@@ -2039,52 +2279,36 @@ public sealed partial class SteaMuxHall : Control
                 prefs.Save(ProjectSettings.GlobalizePath("user://launcher"));
                 Rebuild();
             }));
-        body.AddChild(dlCard);
-        body.AddChild(MakeLabel("下载游戏和更新时生效。", 28, InkMuted));
+        sysCard.AddChild(sysRows);
+        body.AddChild(sysCard);
 
-        // 4. 关于 Group (ARMux-style SteaMux 版本更新 + 隐私说明 + 关于 SteaMux)
+        // Card 3: 版本更新 + 隐私说明
         var updater = _launcher.SelfUpdater;
-        body.AddChild(MakeSectionHeader("关于"));
-        var aboutCard = MakeCardGroup(radius: 30);
-        var aboutRows = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
-        aboutRows.AddThemeConstantOverride("separation", 0);
+        var metaCard = MakeCardGroup(radius: 30);
+        var metaRows = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
+        metaRows.AddThemeConstantOverride("separation", 0);
 
         string? updateBadge = updater.HasUpdate && !string.IsNullOrEmpty(updater.LatestVersion)
-            ? $"发现 v{updater.LatestVersion.TrimStart('v', 'V')}"
+            ? $"v{updater.LatestVersion.TrimStart('v', 'V')}"
             : null;
         string updateRight = updater.State == "checking" ? "检查中..." : $"v{updater.CurrentVersion}";
-        aboutRows.AddChild(MakeMonolineActionRow(
+        metaRows.AddChild(MakeMonolineActionRow(
             SteaMuxIconKind.UpdateSync,
-            "SteaMux 版本更新",
+            "版本更新",
             updateBadge == null ? updateRight : "",
             rightPillText: updateBadge,
             mutedNoChevron: false,
             OpenSelfUpdateSheet));
-        aboutRows.AddChild(MakeHairline());
-
-        aboutRows.AddChild(MakeMonolineActionRow(
+        metaRows.AddChild(MakeHairline());
+        metaRows.AddChild(MakeMonolineActionRow(
             SteaMuxIconKind.ShieldCheck,
             "隐私说明",
             "",
             rightPillText: null,
             mutedNoChevron: false,
-            () => OpenSimpleInfoSheet("隐私说明",
-                "1. SteaMux 不内置任何商业游戏受版权保护的资源文件；所有游戏数据均由你登录本人的 Steam 正版账号直连 Valve 官方内容服务器下载，或从本地正版目录导入。\n\n" +
-                "2. 登录密码仅通过加密通道直发 Steam 换取持久令牌，令牌存放于 iOS 系统钥匙串，不经过任何第三方中转。")));
-        aboutRows.AddChild(MakeHairline());
-
-        aboutRows.AddChild(MakeMonolineActionRow(
-            SteaMuxIconKind.Info,
-            "关于 SteaMux",
-            "",
-            rightPillText: null,
-            mutedNoChevron: false,
-            () => OpenSimpleInfoSheet($"关于 SteaMux v{updater.CurrentVersion}",
-                "专注开源引擎正版独立游戏的 iOS 掌上启动器与隔离 Mod 平台。\n\n" +
-                "• 杀戮尖塔 2：Godot 4.5.1 Mono 原生内嵌直玩 + ASTC 贴图转码 + 触控出牌\n" +
-                "• 星露谷物语 & 土豆兄弟：支持正版 Steam 多 DLC 自动检测合包下载、独立存档备份与文件导出（暂不支持在此 iPhone 直接运行）")));
-        aboutCard.AddChild(aboutRows);
-        body.AddChild(aboutCard);
+            OpenPrivacySheet));
+        metaCard.AddChild(metaRows);
+        body.AddChild(metaCard);
 
         _pageBody.AddChild(WrapPadded(body, top: (int)_safeTopInset + 18, bottom: 32));
     }
@@ -2368,7 +2592,7 @@ public sealed partial class SteaMuxHall : Control
         PresentSheet();
     }
 
-    /// <summary>ARMux-style Dual-Origin (CNB + GitHub) Ed25519 Verified Self-Update Sheet.</summary>
+    /// <summary>19: 极简版本更新居中卡片 (1:1 对齐 19-self-update-sheet.png：版本、主动作、发布页链接，仅失败时提示重试).</summary>
     public void OpenSelfUpdateSheet() => OpenSelfUpdateSheet(triggerFreshCheck: false);
 
     public void OpenSelfUpdateSheet(bool triggerFreshCheck)
@@ -2379,41 +2603,21 @@ public sealed partial class SteaMuxHall : Control
         if (triggerFreshCheck) u.StartCheck();
         else u.Poll();
 
-        string subtitle = u.HasUpdate && !string.IsNullOrEmpty(u.LatestVersion)
-            ? $"发现经过 Ed25519 签名校验的新版本 v{u.LatestVersion.TrimStart('v', 'V')}。"
-            : (u.State == "error"
-                ? $"当前版本 v{u.CurrentVersion}  ·  更新源连接失败，请检查网络后重试"
-                : (u.State is "idle" or "checking"
-                    ? $"当前版本 v{u.CurrentVersion}  ·  CNB 国内源与 GitHub 双源签名校验"
-                    : $"当前版本 v{u.CurrentVersion}  ·  已验证线路：{u.RouteLabel}"));
-        _sheetContent.AddChild(MakeSheetHeader("SteaMux 版本更新", subtitle));
+        _sheetContent.AddChild(MakeSheetHeader("版本更新", ""));
 
-        var infoCard = new PanelContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
-        infoCard.AddThemeStyleboxOverride("panel", Box(BgSheetCard, BorderSheet, 2, 28, 30, 24));
-        var col = new VBoxContainer();
-        col.AddThemeConstantOverride("separation", 10);
-        col.AddChild(MakeLabel(
-            u.HasUpdate ? $"v{u.CurrentVersion}  →  v{u.LatestVersion.TrimStart('v', 'V')}" : $"当前运行版本：v{u.CurrentVersion}",
-            34, u.HasUpdate ? Cyan : InkPrimary, bold: true));
-        string detail = !string.IsNullOrWhiteSpace(u.Message)
-            ? u.Message
-            : (u.State == "checking" ? "正在并行探测 CNB 国内极速源与 GitHub Releases 可用性..." : "通过 SideStore 原地覆盖安装更新，所有已下载游戏、DLC 与手机存档完整保留。");
-        col.AddChild(MakeLabel(detail, 28, u.State == "error" ? Amber : InkSecondary, wrap: true));
-        infoCard.AddChild(col);
-        _sheetContent.AddChild(infoCard);
+        string verLine = u.HasUpdate && !string.IsNullOrEmpty(u.LatestVersion)
+            ? $"发现新版本  v{u.LatestVersion.TrimStart('v', 'V')}（当前 v{u.CurrentVersion}）"
+            : $"当前版本  v{u.CurrentVersion}";
+        _sheetContent.AddChild(MakeLabel(verLine, 32, u.HasUpdate ? Cyan : InkSecondary, bold: u.HasUpdate, wrap: true));
 
-        string routeSummary = u.State switch
+        if (u.State == "error")
         {
-            "idle" => "线路状态：待检测（点下方检查时优先探测 CNB 国内源，失败自动回退 GitHub）",
-            "checking" => "线路状态：正在探测 CNB 国内极速源与 GitHub 官方源...",
-            "error" => "线路状态：暂未连通 CNB 或 GitHub 更新源  ·  请检查网络后点下方重试",
-            _ => $"线路状态：已验证 {u.RouteLabel}  ·  Ed25519 清单防篡改保护",
-        };
-        _sheetContent.AddChild(MakeShieldNote(routeSummary));
+            _sheetContent.AddChild(MakeLabel("更新检查失败，请检查网络后重试。", 28, Amber, wrap: true));
+        }
 
         if (u.HasUpdate)
         {
-            _sheetContent.AddChild(MakeSheetPrimaryButton("通过 SideStore 一键安装更新", () =>
+            _sheetContent.AddChild(MakeSheetPrimaryButton("立即更新", () =>
             {
                 if (!u.InstallViaSideStore())
                     SteaMuxExternalLinks.OpenReleases();
@@ -2423,8 +2627,8 @@ public sealed partial class SteaMuxHall : Control
         else
         {
             string checkBtnLabel = u.State == "checking"
-                ? "正在检查更新..."
-                : (u.State == "error" ? "重试连接检查更新" : "立即检查新版本");
+                ? "检查中..."
+                : (u.State == "error" ? "重试" : "检查更新");
             _sheetContent.AddChild(MakeSheetPrimaryButton(checkBtnLabel, () =>
             {
                 if (u.State != "checking")
@@ -2432,12 +2636,34 @@ public sealed partial class SteaMuxHall : Control
             }));
         }
 
-        _sheetContent.AddChild(MakeFullPrimaryButton("打开版本发布页", BgElevated, InkPrimary, () =>
+        var releaseHost = new Control { CustomMinimumSize = new Vector2(0, 96), SizeFlagsHorizontal = SizeFlags.ExpandFill };
+        var releaseCenter = new CenterContainer { MouseFilter = MouseFilterEnum.Ignore };
+        releaseCenter.SetAnchorsPreset(LayoutPreset.FullRect);
+        var releaseRow = new HBoxContainer { MouseFilter = MouseFilterEnum.Ignore };
+        releaseRow.AddThemeConstantOverride("separation", 10);
+        releaseRow.AddChild(MakeLabel("版本发布页", 31, InkSecondary, bold: true));
+        releaseRow.AddChild(SteaMuxIconView.Create(SteaMuxIconKind.ExternalLink, InkSecondary, 28));
+        releaseCenter.AddChild(releaseRow);
+        releaseHost.AddChild(releaseCenter);
+        releaseHost.AddChild(OverlayTap(() =>
         {
             CloseSheet();
             SteaMuxExternalLinks.OpenReleases();
-        }, SteaMuxIconKind.ExternalLink, height: 116f, radius: 26));
-        _sheetContent.AddChild(MakeSheetCancelTextButton("关闭", CloseSheet));
+        }));
+        _sheetContent.AddChild(releaseHost);
+
+        PresentSheet();
+    }
+
+    private void OpenPrivacySheet()
+    {
+        CloseSheet();
+        _sheetContent.AddChild(MakeSheetHeader("隐私说明", ""));
+        _sheetContent.AddChild(MakeLabel(
+            "Steam 账号与密码仅通过加密通道直发 Valve 官方节点验证，持久令牌保存在本机系统钥匙串，不向任何第三方上传。\n\n" +
+            "游戏存档默认按账号独立保存在本机，仅在你手动选择上传或下载时才会与 Steam 云同步。",
+            30, InkSecondary, wrap: true));
+        _sheetContent.AddChild(MakeSheetPrimaryButton("知道了", CloseSheet));
         PresentSheet();
     }
 
@@ -2599,94 +2825,94 @@ public sealed partial class SteaMuxHall : Control
         PresentSheet();
     }
 
-    /// <summary>17: 登录 Steam Interactive Password / QR / Guard Sheet.</summary>
+    /// <summary>04: 登录 Steam 极简居中卡片 (1:1 对齐 04-steam-login-sheet.png：仅保留账号、密码、登录；按需弹出令牌；节点预检与自动优选).</summary>
     public void OpenSteamLoginPromptSheet() => OpenSteamLoginPromptSheet(null);
 
     public void OpenSteamLoginPromptSheet(uint? contextAppId)
     {
         CloseSheet();
         _isAuthSheetOpen = true;
-        string sub = contextAppId is { } cid
-            ? $"登录以确认你拥有《{SteaMuxCatalog.Find(cid).TitleZh}》，不会自动传档或覆盖本机进度。"
-            : "登录以确认正版授权，不会自动传档或覆盖本机进度。";
-        _sheetContent.AddChild(MakeSheetHeader("登录 Steam", sub));
+        _sheetContent.AddChild(MakeSheetHeader("登录 Steam", ""));
 
-        var userEdit = new LineEdit { PlaceholderText = "Steam 账号名称", CustomMinimumSize = new Vector2(0, 106) };
-        var passEdit = new LineEdit { PlaceholderText = "Steam 密码（仅加密发往 Steam）", Secret = true, CustomMinimumSize = new Vector2(0, 106) };
+        var fieldNormal = Box(new Color("0a1019"), new Color("1f2e42"), 2, 24, 30, 22);
+        var fieldFocus = Box(new Color("0a1019"), Cyan, 2, 24, 30, 22);
+
+        var userEdit = new LineEdit
+        {
+            PlaceholderText = "Steam 账号",
+            CustomMinimumSize = new Vector2(0, 114),
+        };
+        userEdit.AddThemeStyleboxOverride("normal", fieldNormal);
+        userEdit.AddThemeStyleboxOverride("focus", fieldFocus);
+
+        var passEdit = new LineEdit
+        {
+            PlaceholderText = "密码",
+            Secret = true,
+            CustomMinimumSize = new Vector2(0, 114),
+        };
+        passEdit.AddThemeStyleboxOverride("normal", fieldNormal);
+        passEdit.AddThemeStyleboxOverride("focus", fieldFocus);
+
+        _authUserEdit = userEdit;
         _sheetContent.AddChild(userEdit);
         _sheetContent.AddChild(passEdit);
 
         _authGuardBox = new VBoxContainer { Visible = false, SizeFlagsHorizontal = SizeFlags.ExpandFill };
-        _authGuardBox.AddThemeConstantOverride("separation", 14);
-        _authGuardEdit = new LineEdit { PlaceholderText = "输入 5 位 Steam Guard 验证码", CustomMinimumSize = new Vector2(0, 106) };
-        _authGuardBox.AddChild(_authGuardEdit);
-        _authGuardBox.AddChild(MakeFullPrimaryButton("提交安全令验证码", Cyan, EmeraldDarkInk, () =>
+        _authGuardBox.AddThemeConstantOverride("separation", 16);
+        _authGuardEdit = new LineEdit
         {
-            if (_authGuardEdit != null && _authGuardEdit.Text.Trim().Length > 0)
-                _launcher.HallSubmitGuardCode(_authGuardEdit.Text);
-        }, height: 118f));
+            PlaceholderText = "Steam 令牌验证码",
+            CustomMinimumSize = new Vector2(0, 114),
+        };
+        _authGuardEdit.AddThemeStyleboxOverride("normal", fieldNormal);
+        _authGuardEdit.AddThemeStyleboxOverride("focus", fieldFocus);
+        _authGuardBox.AddChild(_authGuardEdit);
         _sheetContent.AddChild(_authGuardBox);
 
-        var qrCenter = new CenterContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
-        _authQrTexture = new TextureRect
-        {
-            Visible = false,
-            CustomMinimumSize = new Vector2(360, 360),
-            ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize,
-            StretchMode = TextureRect.StretchModeEnum.KeepAspectCentered,
-        };
-        qrCenter.AddChild(_authQrTexture);
-        _sheetContent.AddChild(qrCenter);
-
-        _authStatusLabel = MakeLabel("", 29, Cyan, wrap: true);
+        _authStatusLabel = MakeLabel("", 28, Cyan, wrap: true);
         _authStatusLabel.Visible = false;
         _sheetContent.AddChild(_authStatusLabel);
 
-        var actions = new HBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
-        actions.AddThemeConstantOverride("separation", 18);
-        var qrBtn = MakeFullPrimaryButton("扫码登录", CyanChipBg, Cyan,
-            () => _launcher.HallSignInQrAsync().FireAndForget("QR login"), height: 122f, radius: 28);
-        qrBtn.SizeFlagsHorizontal = SizeFlags.ExpandFill;
-        var pwBtn = MakeFullPrimaryButton("账号登录", Emerald, EmeraldDarkInk, () =>
+        void SubmitAction()
         {
+            if (_authGuardBox != null && _authGuardBox.Visible && _authGuardEdit != null && _authGuardEdit.Text.Trim().Length > 0)
+            {
+                DisplayServer.VirtualKeyboardHide();
+                _launcher.HallSubmitGuardCode(_authGuardEdit.Text);
+                return;
+            }
             string u = userEdit.Text.Trim(), p = passEdit.Text;
             if (u.Length == 0 || p.Length == 0)
             {
-                UpdateAuthSheetStatus("请输入 Steam 账号名称和密码", spinning: false, isError: true);
+                UpdateAuthSheetStatus("请输入 Steam 账号和密码", spinning: false, isError: true);
                 return;
             }
+            DisplayServer.VirtualKeyboardHide();
             passEdit.Text = "";
             _launcher.HallSignInPasswordAsync(u, p).FireAndForget("Password login");
-        }, height: 122f, radius: 28);
-        pwBtn.SizeFlagsHorizontal = SizeFlags.ExpandFill;
-        actions.AddChild(qrBtn);
-        actions.AddChild(pwBtn);
-        _sheetContent.AddChild(actions);
+        }
 
-        _sheetContent.AddChild(MakeSheetCancelTextButton("取消", () =>
-        {
-            _launcher.HallCancelAuthIfPending();
-            CloseSheet();
-        }));
+        userEdit.TextSubmitted += _ => passEdit.GrabFocus();
+        passEdit.TextSubmitted += _ => SubmitAction();
+        if (_authGuardEdit != null)
+            _authGuardEdit.TextSubmitted += _ => SubmitAction();
+
+        var loginBtn = MakeFullPrimaryButton("登录", Emerald, EmeraldDarkInk, SubmitAction, height: 122f, radius: 26);
+        _sheetContent.AddChild(loginBtn);
+
         PresentSheet();
+        _launcher.HallPrecheckSteamRoutesAsync().FireAndForget("Steam route precheck");
     }
 
     public void UpdateAuthSheetStatus(string text, bool spinning, bool isError = false)
     {
         if (_authStatusLabel == null || !GodotObject.IsInstanceValid(_authStatusLabel)) return;
         _authStatusLabel.Text = text;
-        _authStatusLabel.AddThemeColorOverride("font_color", isError ? Danger : (spinning ? Cyan : InkSecondary));
+        _authStatusLabel.AddThemeColorOverride("font_color", isError ? Danger : (spinning ? Cyan : Amber));
         _authStatusLabel.Visible = text.Length > 0;
-    }
-
-    public void UpdateAuthSheetQr(Texture2D qr, string hint)
-    {
-        if (_authQrTexture != null && GodotObject.IsInstanceValid(_authQrTexture))
-        {
-            _authQrTexture.Texture = qr;
-            _authQrTexture.Visible = true;
-        }
-        UpdateAuthSheetStatus(hint, spinning: false);
+        if (_sheetLayer.Visible)
+            UpdateSheetKeyboardLayout(force: true);
     }
 
     public void ShowAuthGuardInput(string hint)
@@ -2694,6 +2920,7 @@ public sealed partial class SteaMuxHall : Control
         if (_authGuardBox != null && GodotObject.IsInstanceValid(_authGuardBox))
             _authGuardBox.Visible = true;
         UpdateAuthSheetStatus(hint, spinning: false);
+        _authGuardEdit?.GrabFocus();
     }
 
     /// <summary>18: 当前账号未拥有这款游戏 Bottom Sheet (with mini game context card).</summary>
@@ -2823,15 +3050,6 @@ public sealed partial class SteaMuxHall : Control
         PresentSheet();
     }
 
-    private void OpenSimpleInfoSheet(string title, string bodyText)
-    {
-        ClearChildren(_sheetContent);
-        _sheetContent.AddChild(MakeSheetHeader(title, ""));
-        _sheetContent.AddChild(MakeLabel(bodyText, 30, InkSecondary, wrap: true));
-        _sheetContent.AddChild(MakeSheetPrimaryButton("知道了", CloseSheet));
-        PresentSheet();
-    }
-
     // =========================================================================
     // Automated Simulator Visual Tour (STEAMUX_TOUR_DIR) — Isolated Temp Sandbox
     // =========================================================================
@@ -2888,9 +3106,28 @@ public sealed partial class SteaMuxHall : Control
             Rebuild();
             await CaptureAsync("03-game-detail.png");
 
-            // 04: Steam Login Sheet (with real 82% ColorRect backdrop dimming!)
+            // 04: Steam Login Centered Floating Card (1:1 with 04-steam-login-sheet.png!)
             OpenSteamLoginPromptSheet(2868840);
             await CaptureAsync("04-steam-login-sheet.png");
+
+            // 04b: Chinese Pinyin Keyboard + Candidate Strip Active Proof (card dynamically centers in upper safe zone!)
+            if (_authUserEdit != null)
+            {
+                _authUserEdit.Text = "stardew_cn";
+                _authUserEdit.GrabFocus();
+            }
+            OS.SetEnvironment("STEAMUX_TEST_KEYBOARD_FRACTION", "0.42");
+            UpdateSheetKeyboardLayout(force: true);
+            await CaptureAsync("04b-steam-login-chinese-keyboard.png");
+            OS.SetEnvironment("STEAMUX_TEST_KEYBOARD_FRACTION", "");
+            UpdateSheetKeyboardLayout(force: true);
+
+            // 04c: Steam Network Pre-check Unreachable Warning Proof
+            Environment.SetEnvironmentVariable("STEAMUX_TEST_FORCE_ROUTE_STATE", "unreachable");
+            OpenSteamLoginPromptSheet(2868840);
+            await _launcher.HallPrecheckSteamRoutesAsync();
+            await CaptureAsync("04c-steam-login-route-warning.png");
+            Environment.SetEnvironmentVariable("STEAMUX_TEST_FORCE_ROUTE_STATE", null);
             CloseSheet();
 
             // 05: In-Place Download Progress Card (68%)
@@ -2990,9 +3227,9 @@ public sealed partial class SteaMuxHall : Control
             Rebuild();
             await CaptureAsync("09-mod-config.png");
 
-            // 10 & 11: Browse Mods — Steam Workshop & Nexus Mods
+            // 10 & 11: Browse Mods — Steam Workshop (Spire 2) & In-App Nexus Mods (Stardew Valley)
             uint nowSec = (uint)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-            _browseNexusTab = false;
+            _selectedAppId = 2868840;
             _workshopItems =
             [
                 new WorkshopItem(3001, "伤害统计", 0, "查看每回合造成的伤害与出牌效率", nowSec, 3UL << 20, 1, [], [], null),
@@ -3005,10 +3242,26 @@ public sealed partial class SteaMuxHall : Control
             Rebuild();
             await CaptureAsync("10-browse-mods.png");
 
-            _browseNexusTab = true;
+            // 11b: Stardew Valley Uninstalled Game Detail Proof (NO 一键更新 row, pinned < 游戏库, non-blocking pill toast!)
+            _selectedAppId = 413150;
+            _screen = HallScreen.GameDetail;
+            Rebuild();
+            ShowBannerToast("已准备好星露谷 SMAPI 模组环境", isError: false);
+            await CaptureAsync("11b-stardew-detail-uninstalled.png");
+            _toastWrap.Visible = false;
+
+            // 11: Stardew Valley In-App Nexus Mods Search + Authorized Badge + One-Tap Installed State!
+            _nexusItems =
+            [
+                new SteaMuxNexusModEntry(4, "CJB Cheats Menu", "农场全功能快捷菜单与时间控制", "1.37.2", 8920000, 185000),
+                new SteaMuxNexusModEntry(239, "NPC Map Locations", "在地图上实时显示全部村民位置", "3.3.1", 7410000, 168000),
+                new SteaMuxNexusModEntry(541, "Lookup Anything", "一键查看作物、村民喜好与掉落详情", "1.45.0", 6580000, 152000),
+                new SteaMuxNexusModEntry(1401, "Tractor Mod", "驾驶拖拉机批量耕地、播种、浇水与收获", "4.20.1", 4920000, 121000),
+            ];
+            _nexusInstalledIds = [4];
+            _screen = HallScreen.BrowseMods;
             Rebuild();
             await CaptureAsync("11-browse-mods-nexus.png");
-            _browseNexusTab = false;
 
             // 12: One-Tap Scoped Update Sheet (over INSTALLED STS2 GameDetail, with honest '预计 96 MB'!)
             _selectedAppId = 2868840;
@@ -3205,9 +3458,58 @@ public sealed partial class SteaMuxHall : Control
     // Shared 1:1 UI Primitives
     // =========================================================================
 
-    private Control BuildFadedSubpageHeader(uint appId, string backTitle, string pageTitle, Action onBack)
+    private void RebuildFloatingBackButton()
     {
-        float height = _safeTopInset + 206f;
+        if (!CanNavigateBack) return;
+        var game = SteaMuxCatalog.Find(_selectedAppId);
+        string backTitle = _screen switch
+        {
+            HallScreen.GameDetail => "游戏库",
+            HallScreen.BrowseMods => "Mod 配置",
+            _ => game.TitleZh,
+        };
+
+        // Hit target >= 44pt (>= 128px high, >= 220px wide on 1080w canvas), pinned above ScrollContainer!
+        var hitHost = new Control
+        {
+            Position = new Vector2(SidePad - 12f, _safeTopInset + 2f),
+            CustomMinimumSize = new Vector2(248, 128),
+            Size = new Vector2(248, 128),
+        };
+        var visualCenter = new MarginContainer
+        {
+            AnchorRight = 1,
+            AnchorBottom = 1,
+            MouseFilter = MouseFilterEnum.Ignore,
+        };
+        visualCenter.AddThemeConstantOverride("margin_left", 12);
+        visualCenter.AddThemeConstantOverride("margin_top", 18);
+        visualCenter.AddThemeConstantOverride("margin_bottom", 18);
+
+        var backPill = new PanelContainer
+        {
+            SizeFlagsHorizontal = SizeFlags.ShrinkBegin,
+            SizeFlagsVertical = SizeFlags.ShrinkCenter,
+            MouseFilter = MouseFilterEnum.Ignore,
+        };
+        backPill.AddThemeStyleboxOverride("panel", Box(
+            new Color(10f / 255f, 15f / 255f, 24f / 255f, 0.78f),
+            new Color("263548"),
+            2, 99, 24, 14));
+        var backRow = new HBoxContainer { MouseFilter = MouseFilterEnum.Ignore };
+        backRow.AddThemeConstantOverride("separation", 8);
+        backRow.AddChild(SteaMuxIconView.Create(SteaMuxIconKind.Back, InkPrimary, 30));
+        backRow.AddChild(MakeLabel(backTitle, 31, InkPrimary, bold: true));
+        backPill.AddChild(backRow);
+        visualCenter.AddChild(backPill);
+        hitHost.AddChild(visualCenter);
+        hitHost.AddChild(OverlayTap(NavigateBack));
+        _floatingBackLayer.AddChild(hitHost);
+    }
+
+    private Control BuildFadedSubpageHeader(uint appId, string pageTitle)
+    {
+        float height = _safeTopInset + 228f;
         var headerHost = new Control
         {
             CustomMinimumSize = new Vector2(0, height),
@@ -3239,22 +3541,10 @@ public sealed partial class SteaMuxHall : Control
         var pad = new MarginContainer { AnchorRight = 1, AnchorBottom = 1 };
         pad.AddThemeConstantOverride("margin_left", SidePad);
         pad.AddThemeConstantOverride("margin_right", SidePad);
-        pad.AddThemeConstantOverride("margin_top", (int)_safeTopInset + 14);
+        pad.AddThemeConstantOverride("margin_top", (int)_safeTopInset + 132);
         pad.AddThemeConstantOverride("margin_bottom", 8);
 
         var col = new VBoxContainer { SizeFlagsVertical = SizeFlags.ExpandFill };
-        col.AddThemeConstantOverride("separation", 24);
-
-        var backWrap = new PanelContainer { SizeFlagsHorizontal = SizeFlags.ShrinkBegin };
-        backWrap.AddThemeStyleboxOverride("panel", new StyleBoxEmpty());
-        var backRow = new HBoxContainer { MouseFilter = MouseFilterEnum.Ignore };
-        backRow.AddThemeConstantOverride("separation", 10);
-        backRow.AddChild(SteaMuxIconView.Create(SteaMuxIconKind.Back, IconMonoline, 32));
-        backRow.AddChild(MakeLabel(backTitle, 34, InkPrimary, bold: true));
-        backWrap.AddChild(backRow);
-        backWrap.AddChild(OverlayTap(onBack));
-        col.AddChild(backWrap);
-
         col.AddChild(MakeLabel(pageTitle, 60, InkPrimary, bold: true));
         pad.AddChild(col);
         headerHost.AddChild(pad);
@@ -3264,7 +3554,7 @@ public sealed partial class SteaMuxHall : Control
     private Control MakeSheetHeader(string title, string subtitle)
     {
         var col = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
-        col.AddThemeConstantOverride("separation", 12);
+        col.AddThemeConstantOverride("separation", 10);
 
         var topRow = new HBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
         topRow.AddThemeConstantOverride("separation", 16);
@@ -3273,15 +3563,35 @@ public sealed partial class SteaMuxHall : Control
         titleLbl.VerticalAlignment = VerticalAlignment.Center;
         topRow.AddChild(titleLbl);
 
-        var closeCircle = new PanelContainer
+        // Distinguish 68px visual circle from >= 44pt (128x128) touch target!
+        var closeHitHost = new Control
         {
-            CustomMinimumSize = new Vector2(64, 64),
+            CustomMinimumSize = new Vector2(128, 112),
             SizeFlagsVertical = SizeFlags.ShrinkCenter,
         };
-        closeCircle.AddThemeStyleboxOverride("panel", Box(new Color("162130"), new Color("253549"), 2, 32, 16, 16));
-        closeCircle.AddChild(SteaMuxIconView.Create(SteaMuxIconKind.Close, InkSecondary, 30));
-        closeCircle.AddChild(OverlayTap(CloseSheet));
-        topRow.AddChild(closeCircle);
+        var closeAlign = new MarginContainer
+        {
+            AnchorRight = 1,
+            AnchorBottom = 1,
+            MouseFilter = MouseFilterEnum.Ignore,
+        };
+        closeAlign.AddThemeConstantOverride("margin_left", 56);
+        closeAlign.AddThemeConstantOverride("margin_top", 20);
+        closeAlign.AddThemeConstantOverride("margin_bottom", 20);
+
+        var closeCircle = new PanelContainer
+        {
+            CustomMinimumSize = new Vector2(72, 72),
+            SizeFlagsHorizontal = SizeFlags.ShrinkEnd,
+            SizeFlagsVertical = SizeFlags.ShrinkCenter,
+            MouseFilter = MouseFilterEnum.Ignore,
+        };
+        closeCircle.AddThemeStyleboxOverride("panel", Box(new Color("172333"), new Color("25364c"), 2, 36, 19, 19));
+        closeCircle.AddChild(SteaMuxIconView.Create(SteaMuxIconKind.Close, InkPrimary, 30));
+        closeAlign.AddChild(closeCircle);
+        closeHitHost.AddChild(closeAlign);
+        closeHitHost.AddChild(OverlayTap(CloseSheet));
+        topRow.AddChild(closeHitHost);
         col.AddChild(topRow);
 
         if (subtitle.Length > 0)
@@ -3594,28 +3904,24 @@ public sealed partial class SteaMuxHall : Control
         return p;
     }
 
-    private static Control MakeSegmentTab(string text, bool active, Action onTap)
-    {
-        var p = new PanelContainer { CustomMinimumSize = new Vector2(0, 86), SizeFlagsHorizontal = SizeFlags.ExpandFill };
-        p.AddThemeStyleboxOverride("panel", Box(
-            active ? CyanSegmentBg : Colors.Transparent,
-            active ? CyanPillBorder : Colors.Transparent,
-            active ? 2 : 0,
-            18, 20, 14));
-        var lbl = MakeLabel(text, 33, active ? Cyan : InkSecondary, bold: true);
-        lbl.HorizontalAlignment = HorizontalAlignment.Center;
-        lbl.VerticalAlignment = VerticalAlignment.Center;
-        p.AddChild(lbl);
-        p.AddChild(OverlayTap(onTap));
-        return p;
-    }
-
     private static Control MakeIconTap(SteaMuxIconKind kind, Color tint, float boxSize, Action onTap)
     {
-        var c = new CenterContainer { CustomMinimumSize = new Vector2(boxSize, boxSize) };
-        c.AddChild(SteaMuxIconView.Create(kind, tint, boxSize * 0.65f));
-        c.AddChild(OverlayTap(onTap));
-        return c;
+        float hitSize = MathF.Max(124f, boxSize);
+        var host = new Control
+        {
+            CustomMinimumSize = new Vector2(hitSize, hitSize),
+            SizeFlagsVertical = SizeFlags.ShrinkCenter,
+        };
+        var center = new CenterContainer
+        {
+            AnchorRight = 1,
+            AnchorBottom = 1,
+            MouseFilter = MouseFilterEnum.Ignore,
+        };
+        center.AddChild(SteaMuxIconView.Create(kind, tint, boxSize * 0.65f));
+        host.AddChild(center);
+        host.AddChild(OverlayTap(onTap));
+        return host;
     }
 
     private static Button OverlayTap(Action onTap)
