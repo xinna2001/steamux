@@ -477,12 +477,12 @@ public final class MainActivity extends Activity {
         header.addView(new View(this), new LinearLayout.LayoutParams(0, dp(1), 1f));
         header.addView(buildLayoutToggle(layoutMode));
         body.addView(header);
-        spacer(body, 10);
+        spacer(body, 11);
 
         // Featured Hero Banner Card
         SteaMuxCatalogAndStore.GameSpec heroGame = store.getHeroFeaturedGame();
         body.addView(buildHeroCard(heroGame, layoutMode == SteaMuxCatalogAndStore.LAYOUT_BANNER_ICONS));
-        spacer(body, 10);
+        spacer(body, 11);
 
         // Filter Pills: 已安装 X | 全部 5 (dark-cyan #0E2439 fill + #38BDF8 border when selected)
         LinearLayout chips = new LinearLayout(this);
@@ -502,7 +502,7 @@ public final class MainActivity extends Activity {
         clp.leftMargin = dp(10);
         chips.addView(chipAll, clp);
         body.addView(chips);
-        spacer(body, 10);
+        spacer(body, 11);
 
         List<SteaMuxCatalogAndStore.GameSpec> games = store.getGamesFiltered(filterInstalled);
         if (games.isEmpty()) {
@@ -533,7 +533,7 @@ public final class MainActivity extends Activity {
                 rlp.leftMargin = dp(12);
                 row.addView(right, rlp);
                 body.addView(row);
-                spacer(body, 10);
+                spacer(body, 11);
             }
         } else {
             for (int i = 0; i < games.size(); i += 3) {
@@ -598,7 +598,7 @@ public final class MainActivity extends Activity {
 
     private View buildHeroCard(SteaMuxCatalogAndStore.GameSpec game, boolean tall) {
         boolean installed = store.isInstalled(game.appId);
-        int heroH = tall ? 192 : 122;
+        int heroH = tall ? 192 : 132;
 
         FrameLayout frame = new FrameLayout(this);
         frame.setHapticFeedbackEnabled(false);
@@ -693,7 +693,7 @@ public final class MainActivity extends Activity {
         ImageView img = new ImageView(this);
         img.setScaleType(ImageView.ScaleType.CENTER_CROP);
         SteaMuxArtworkLoader.bind(this, game.appId, false, img);
-        art.addView(img, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(192)));
+        art.addView(img, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(189)));
         card.addView(art);
 
         LinearLayout meta = new LinearLayout(this);

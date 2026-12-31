@@ -101,11 +101,13 @@ def tap_by_label(substrings: list[str], *, prefer_bottom: bool = False) -> tuple
         if matches:
             break
     if not matches:
+        print(f"[android-ui-tour] tap_by_label MISS: {substrings}", flush=True)
         return None
     if prefer_bottom:
         matches.sort(key=lambda item: item["center"][1], reverse=True)  # type: ignore[index]
     chosen = matches[0]
     cx, cy = chosen["center"]  # type: ignore[misc]
+    print(f"[android-ui-tour] tap {substrings[0]} -> ({cx}, {cy})", flush=True)
     adb_shell(f"input tap {cx} {cy}", check=False)
     time.sleep(1.0)
     return (cx, cy)
