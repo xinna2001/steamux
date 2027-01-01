@@ -3073,9 +3073,9 @@ public final class MainActivity extends Activity {
                 // Preserve existing items, page & totalCount when offline or unauthenticated instead of truncating to 3/3!
                 if (page.errorMessage != null || (page.items.isEmpty() && page.requiresSignIn)) {
                     workshopLoadMoreFailed = true;
-                    workshopLoadMoreErrorReason = page.requiresSignIn
-                            ? "需先登录 Steam"
-                            : (!SteaMuxAndroidSteamAuth.hasActiveNetwork(this) ? "当前未连接网络" : "连接创意工坊超时");
+                    workshopLoadMoreErrorReason = !SteaMuxAndroidSteamAuth.hasActiveNetwork(this)
+                            ? "当前未连接网络"
+                            : (page.requiresSignIn ? "需先登录 Steam" : "连接创意工坊超时");
                     toast(page.errorMessage != null ? page.errorMessage : "请先登录 Steam 或检查网络后重试");
                     if (currentScreen == Screen.BROWSE_MODS && !browseNexusTab && activeBrowseLoadMoreBtn != null) {
                         activeBrowseLoadMoreBtn.setTextColor(C_AMBER);

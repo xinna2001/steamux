@@ -401,8 +401,12 @@ public final class SteaMuxNexusClient {
             HttpResponse mockResp = override.executeGet(validateUrl, key);
             int code = mockResp != null ? mockResp.code : 500;
             if (code == 401 || code == 403) {
-                if (previousKey != null && previousKey.trim().equals(key)) {
-                    signOut();
+                synchronized (SESSION_LOCK) {
+                    String currentKey = getEffectiveApiKey();
+                    if (previousKey != null && previousKey.trim().equals(key)
+                            && currentKey != null && currentKey.trim().equals(key)) {
+                        signOut();
+                    }
                 }
                 throw new java.io.IOException("API Key 无效或已失效，请重新复制");
             }
@@ -427,9 +431,13 @@ public final class SteaMuxNexusClient {
             conn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.2");
             int code = conn.getResponseCode();
             if (code == 401 || code == 403) {
-                // If the currently stored API key itself was rejected as 401/403 revoked, clear stale local binding!
-                if (previousKey != null && previousKey.trim().equals(key)) {
-                    signOut();
+                // Only clear local binding if the rejected API key is STILL the active stored key!
+                synchronized (SESSION_LOCK) {
+                    String currentKey = getEffectiveApiKey();
+                    if (previousKey != null && previousKey.trim().equals(key)
+                            && currentKey != null && currentKey.trim().equals(key)) {
+                        signOut();
+                    }
                 }
                 throw new java.io.IOException("API Key 无效或已失效，请重新复制");
             }

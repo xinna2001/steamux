@@ -2670,7 +2670,8 @@ public partial class Launcher
         catch (Exception error)
         {
             onStatus?.Invoke(error.Message);
-            Callable.From(() => _hall?.ShowBannerToast(error.Message, isError: true)).CallDeferred();
+            if (onStatus == null || _hall?.IsSheetVisible != true)
+                Callable.From(() => _hall?.ShowBannerToast(error.Message, isError: true)).CallDeferred();
         }
         finally
         {
@@ -2699,7 +2700,8 @@ public partial class Launcher
         catch (Exception error)
         {
             onError?.Invoke(error.Message);
-            _hall?.ShowBannerToast(error.Message, isError: true);
+            if (onError == null || _hall?.IsSheetVisible != true)
+                _hall?.ShowBannerToast(error.Message, isError: true);
         }
         finally
         {
@@ -2711,7 +2713,8 @@ public partial class Launcher
     {
         if (!_hallNexus.SignOut())
         {
-            RefreshHall("无法清除系统钥匙串中的 Nexus 授权，请解锁设备后重试", isError: true);
+            if (_hall?.IsSheetVisible != true)
+                RefreshHall("无法清除系统钥匙串中的 Nexus 授权，请解锁设备后重试", isError: true);
             return false;
         }
         _hall?.CloseSheet();

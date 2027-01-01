@@ -520,7 +520,8 @@ public sealed class SteaMuxNexusClient
             }
             throw new InvalidOperationException("Nexus API Key 无效或已失效，请重新授权");
         }
-        resp.EnsureSuccessStatusCode();
+        if (!resp.IsSuccessStatusCode)
+            throw new InvalidOperationException("暂时连不上 Nexus，请稍后重试");
 
         string json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         using var doc = JsonDocument.Parse(json);
@@ -816,7 +817,8 @@ public sealed class SteaMuxNexusClient
         using var http = CreateHttp(TimeSpan.FromSeconds(12), _cachedApiKey);
         using var content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json");
         using var resp = await http.PostAsync(GraphQlUrl, content, ct).ConfigureAwait(false);
-        resp.EnsureSuccessStatusCode();
+        if (!resp.IsSuccessStatusCode)
+            throw new InvalidOperationException("暂时连不上 Nexus，请稍后重试");
 
         string raw = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         using var doc = JsonDocument.Parse(raw);
@@ -968,7 +970,8 @@ public sealed class SteaMuxNexusClient
         string tmpZip = Path.Combine(Path.GetTempPath(), $"steamux-nexus-{Guid.NewGuid():N}.zip");
         using var http = CreateHttp(TimeSpan.FromMinutes(5));
         using var resp = await http.GetAsync(cdnUrl, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
-        resp.EnsureSuccessStatusCode();
+        if (!resp.IsSuccessStatusCode)
+            throw new InvalidOperationException("暂时连不上 Nexus，请稍后重试");
         long? total = resp.Content.Headers.ContentLength;
         await using var src = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
         await using (var dst = new FileStream(tmpZip, FileMode.Create, FileAccess.Write, FileShare.None, 65536, useAsync: true))

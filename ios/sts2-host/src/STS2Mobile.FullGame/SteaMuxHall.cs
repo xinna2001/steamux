@@ -732,6 +732,8 @@ public sealed partial class SteaMuxHall : Control
         _busyOverlay.Visible = true;
     }
 
+    public bool IsSheetVisible => _sheetLayer != null && GodotObject.IsInstanceValid(_sheetLayer) && _sheetLayer.Visible;
+
     private void PresentSheet()
     {
         AllowScrollPassThrough(_sheetContent);

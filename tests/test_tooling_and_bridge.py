@@ -1857,6 +1857,181 @@ public class AndroidFullRegressionRunner {
                 || !survNx.getAccountStatus().isPremium) {
             throw new AssertionError("RC3 Nexus keepSignedIn=false with deleteFail falsely switched to B while A survived!");
         }
+
+        // RC4-A: Two-thread stale Steam token renewal race:
+        // Hang A's renewAccessToken in flight -> signOutSteam() OR switch to B -> release A's 200 / 401 / 503 response ->
+        // MUST NEVER resurrect A after sign-out, NEVER overwrite B back to A, NEVER wipe B on A's 401, and NEVER set expired flag!
+        for (String targetState : new String[]{"signed_out", "switched_persistent_B", "switched_session_B"}) {
+            for (int httpCode : new int[]{200, 401, 503}) {
+                SteaMuxKeystoreVault.resetTestVault();
+                SteaMuxCatalogAndStore.clearSessionStateForTests();
+                Context raceCtx = new Context(new File(base, "rc4_renew_race_" + targetState + "_" + httpCode));
+                final SteaMuxCatalogAndStore raceStore = new SteaMuxCatalogAndStore(raceCtx);
+                String expiredA = makeFakeJwt("76561198011111111", nowSec - 600);
+                String refreshA = makeFakeJwt("76561198011111111", nowSec + 86400 * 30);
+                String mintedLateA = makeFakeJwt("76561198011111111", nowSec + 7200);
+                String freshB = makeFakeJwt("76561198022222222", nowSec + 7200);
+                String refreshB = makeFakeJwt("76561198022222222", nowSec + 86400 * 30);
+                raceStore.saveAuthenticatedSteamSession("76561198011111111", "AcctA", expiredA, refreshA, true);
+
+                final java.util.concurrent.CountDownLatch enteredHttp = new java.util.concurrent.CountDownLatch(1);
+                final java.util.concurrent.CountDownLatch releaseHttp = new java.util.concurrent.CountDownLatch(1);
+                SteaMuxAndroidSteamAuth.setTransportOverrideForTests((method, url, form) -> {
+                    enteredHttp.countDown();
+                    releaseHttp.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                    if (httpCode == 200) {
+                        return new SteaMuxAndroidSteamAuth.HttpResponse(200, 1, "{\\"response\\":{\\"access_token\\":\\"" + mintedLateA + "\\"}}");
+                    } else if (httpCode == 401) {
+                        return new SteaMuxAndroidSteamAuth.HttpResponse(401, 5, "{\\"response\\":{}}");
+                    } else {
+                        return new SteaMuxAndroidSteamAuth.HttpResponse(503, -1, "Service Unavailable");
+                    }
+                });
+
+                final String[] workerReturn = new String[]{"UNSET"};
+                Thread renewThread = new Thread(() -> workerReturn[0] = raceStore.ensureFreshSteamAccessToken());
+                renewThread.start();
+                if (!enteredHttp.await(5, java.util.concurrent.TimeUnit.SECONDS)) {
+                    throw new AssertionError("Renewal thread did not enter HTTP transport!");
+                }
+
+                if ("signed_out".equals(targetState)) {
+                    if (!raceStore.signOutSteam() || raceStore.isSteamSignedIn()) {
+                        throw new AssertionError("signOutSteam failed while renewal was in flight!");
+                    }
+                } else if ("switched_persistent_B".equals(targetState)) {
+                    raceStore.saveAuthenticatedSteamSession("76561198022222222", "AcctB", freshB, refreshB, true);
+                } else {
+                    raceStore.saveAuthenticatedSteamSession("76561198022222222", "AcctB", freshB, refreshB, false);
+                }
+
+                releaseHttp.countDown();
+                renewThread.join(5000L);
+                SteaMuxAndroidSteamAuth.setTransportOverrideForTests(null);
+
+                if (workerReturn[0] != null || raceStore.consumeSteamTokenExpiredFlag()) {
+                    throw new AssertionError("Stale renewal returned non-null or set expired notice in " + targetState + " / " + httpCode + ": ret=" + workerReturn[0]);
+                }
+                if ("signed_out".equals(targetState)) {
+                    if (raceStore.isSteamSignedIn() || raceStore.getSteamId64() != null) {
+                        throw new AssertionError("Stale " + httpCode + " resurrected signed-out A: " + raceStore.getSteamAccountLabel());
+                    }
+                } else {
+                    if (!"76561198022222222".equals(raceStore.getSteamId64())
+                            || !"AcctB".equals(raceStore.getSteamAccountLabel())
+                            || !refreshB.equals(raceStore.getSteamRefreshTokenForWorkshop())) {
+                        throw new AssertionError("Stale " + httpCode + " corrupted switched account B in " + targetState + ": sid=" + raceStore.getSteamId64() + " label=" + raceStore.getSteamAccountLabel());
+                    }
+                }
+            }
+        }
+
+        // RC4-B: STS2 Workshop ZIP validation (reject README-only, corrupt mod_manifest.json, plain .dat) +
+        // 1-to-1 workshopFileId supersede when manifest ID changes on valid upgrade!
+        Context wsContentCtx = new Context(new File(base, "rc4_ws_content"));
+        SteaMuxCatalogAndStore wsContentStore = new SteaMuxCatalogAndStore(wsContentCtx);
+        Map<String, byte[]> goodStsV1 = new LinkedHashMap<>();
+        goodStsV1.put("mod_manifest.json", "{\\"id\\":\\"QA.root\\",\\"name\\":\\"Root v1\\",\\"version\\":\\"1.0.0\\"}".getBytes(StandardCharsets.UTF_8));
+        goodStsV1.put("payload.txt", "v1".getBytes(StandardCharsets.UTF_8));
+        wsContentStore.importWorkshopZipFile(SteaMuxCatalogAndStore.APP_STS2, makeZip(new File(base, "sts_v1.zip"), goodStsV1), "1000", "Root");
+        File oldRootCfg = new File(wsContentStore.gameRoot(SteaMuxCatalogAndStore.APP_STS2), "mods/QA.root/config.json");
+        java.nio.file.Files.write(oldRootCfg.toPath(), "keep-cfg".getBytes(StandardCharsets.UTF_8));
+        wsContentStore.setSingleModEnabled(SteaMuxCatalogAndStore.APP_STS2, "QA.root", false);
+
+        Map<String, Map<String, byte[]>> badStsArchives = new LinkedHashMap<>();
+        Map<String, byte[]> readmeOnly = new LinkedHashMap<>();
+        readmeOnly.put("README.md", "# Not a mod".getBytes(StandardCharsets.UTF_8));
+        badStsArchives.put("readme", readmeOnly);
+        Map<String, byte[]> badManifest = new LinkedHashMap<>();
+        badManifest.put("mod_manifest.json", "{corrupt-json".getBytes(StandardCharsets.UTF_8));
+        badStsArchives.put("bad_manifest", badManifest);
+        Map<String, byte[]> plainDat = new LinkedHashMap<>();
+        plainDat.put("random.dat", "arbitrary bytes".getBytes(StandardCharsets.UTF_8));
+        badStsArchives.put("plain_dat", plainDat);
+
+        for (Map.Entry<String, Map<String, byte[]>> badCase : badStsArchives.entrySet()) {
+            boolean rejected = false;
+            try {
+                wsContentStore.importWorkshopZipFile(
+                        SteaMuxCatalogAndStore.APP_STS2,
+                        makeZip(new File(base, "bad_" + badCase.getKey() + ".zip"), badCase.getValue()),
+                        "1000",
+                        "Bad");
+            } catch (IOException expected) {
+                rejected = true;
+            }
+            List<SteaMuxCatalogAndStore.ModItem> afterBad = wsContentStore.listInstalledMods(SteaMuxCatalogAndStore.APP_STS2);
+            if (!rejected || afterBad.size() != 1 || !"QA.root".equals(afterBad.get(0).id)
+                    || new File(wsContentStore.gameRoot(SteaMuxCatalogAndStore.APP_STS2), "mods/ws_1000").exists()) {
+                throw new AssertionError("RC4 accepted invalid STS2 archive or created duplicate ws_1000 for case=" + badCase.getKey() + " mods=" + afterBad.size());
+            }
+        }
+
+        // Valid upgrade of workshop item 1000 whose manifest ID renames QA.root -> QA.renamed MUST atomically supersede QA.root,
+        // preserve config.json + disabled toggle, and leave strictly 1 mod for workshopFileId=1000!
+        Map<String, byte[]> renamedStsV2 = new LinkedHashMap<>();
+        renamedStsV2.put("mod_manifest.json", "{\\"id\\":\\"QA.renamed\\",\\"name\\":\\"Root v2\\",\\"version\\":\\"2.0.0\\"}".getBytes(StandardCharsets.UTF_8));
+        renamedStsV2.put("payload.txt", "v2".getBytes(StandardCharsets.UTF_8));
+        wsContentStore.importWorkshopZipFile(SteaMuxCatalogAndStore.APP_STS2, makeZip(new File(base, "sts_v2_renamed.zip"), renamedStsV2), "1000", "Root v2");
+        List<SteaMuxCatalogAndStore.ModItem> afterRename = wsContentStore.listInstalledMods(SteaMuxCatalogAndStore.APP_STS2);
+        File newRenamedCfg = new File(wsContentStore.gameRoot(SteaMuxCatalogAndStore.APP_STS2), "mods/QA.renamed/config.json");
+        if (afterRename.size() != 1
+                || !"QA.renamed".equals(afterRename.get(0).id)
+                || afterRename.get(0).enabled
+                || new File(wsContentStore.gameRoot(SteaMuxCatalogAndStore.APP_STS2), "mods/QA.root").exists()
+                || !newRenamedCfg.isFile()
+                || !"keep-cfg".equals(new String(java.nio.file.Files.readAllBytes(newRenamedCfg.toPath()), StandardCharsets.UTF_8))) {
+            throw new AssertionError("RC4 Workshop manifest rename did not maintain 1-to-1 mapping + config + disabled toggle!");
+        }
+
+        // RC4-C: STS2 multi-item Workshop update declaring has_dll=true where EITHER prerequisite OR root omits its declared <id>.dll
+        // MUST reject the entire batch and retain BOTH v1 DLLs + player config.json!
+        for (String missingWhich : new String[]{"missing-base", "missing-root"}) {
+            Context pairCtx = new Context(new File(base, "rc4_pair_" + missingWhich));
+            SteaMuxCatalogAndStore pairStore = new SteaMuxCatalogAndStore(pairCtx);
+            Map<String, byte[]> baseV1 = new LinkedHashMap<>();
+            baseV1.put("mod_manifest.json", "{\\"id\\":\\"Base\\",\\"name\\":\\"Base\\",\\"version\\":\\"1\\",\\"has_dll\\":true,\\"has_pck\\":false}".getBytes(StandardCharsets.UTF_8));
+            baseV1.put("Base.dll", "text-test-1".getBytes(StandardCharsets.UTF_8));
+            Map<String, byte[]> rootV1 = new LinkedHashMap<>();
+            rootV1.put("mod_manifest.json", "{\\"id\\":\\"Root\\",\\"name\\":\\"Root\\",\\"version\\":\\"1\\",\\"has_dll\\":true,\\"has_pck\\":false}".getBytes(StandardCharsets.UTF_8));
+            rootV1.put("Root.dll", "text-test-1".getBytes(StandardCharsets.UTF_8));
+            pairStore.importWorkshopZipBatch(SteaMuxCatalogAndStore.APP_STS2, Arrays.asList(
+                    new SteaMuxCatalogAndStore.WorkshopBatchItem(makeZip(new File(pairCtx.getFilesDir(), "b1.zip"), baseV1), "2000", "Base", Collections.<String>emptyList()),
+                    new SteaMuxCatalogAndStore.WorkshopBatchItem(makeZip(new File(pairCtx.getFilesDir(), "r1.zip"), rootV1), "1000", "Root", Collections.singletonList("2000"))));
+            File rootCfgFile = new File(pairStore.gameRoot(SteaMuxCatalogAndStore.APP_STS2), "mods/Root/config.json");
+            java.nio.file.Files.write(rootCfgFile.toPath(), "player".getBytes(StandardCharsets.UTF_8));
+
+            Map<String, byte[]> baseV2 = new LinkedHashMap<>();
+            baseV2.put("mod_manifest.json", "{\\"id\\":\\"Base\\",\\"name\\":\\"Base\\",\\"version\\":\\"2\\",\\"has_dll\\":true,\\"has_pck\\":false}".getBytes(StandardCharsets.UTF_8));
+            if (!"missing-base".equals(missingWhich)) {
+                baseV2.put("Base.dll", "text-test-2".getBytes(StandardCharsets.UTF_8));
+            }
+            Map<String, byte[]> rootV2 = new LinkedHashMap<>();
+            rootV2.put("mod_manifest.json", "{\\"id\\":\\"Root\\",\\"name\\":\\"Root\\",\\"version\\":\\"2\\",\\"has_dll\\":true,\\"has_pck\\":false}".getBytes(StandardCharsets.UTF_8));
+            if (!"missing-root".equals(missingWhich)) {
+                rootV2.put("Root.dll", "text-test-2".getBytes(StandardCharsets.UTF_8));
+            }
+            boolean incRejected = false;
+            try {
+                pairStore.importWorkshopZipBatch(SteaMuxCatalogAndStore.APP_STS2, Arrays.asList(
+                        new SteaMuxCatalogAndStore.WorkshopBatchItem(makeZip(new File(pairCtx.getFilesDir(), "b2.zip"), baseV2), "2000", "Base", Collections.<String>emptyList()),
+                        new SteaMuxCatalogAndStore.WorkshopBatchItem(makeZip(new File(pairCtx.getFilesDir(), "r2.zip"), rootV2), "1000", "Root", Collections.singletonList("2000"))));
+            } catch (IOException expected) {
+                incRejected = true;
+            }
+            File baseDll = new File(pairStore.gameRoot(SteaMuxCatalogAndStore.APP_STS2), "mods/Base/Base.dll");
+            File rootDll = new File(pairStore.gameRoot(SteaMuxCatalogAndStore.APP_STS2), "mods/Root/Root.dll");
+            SteaMuxCatalogAndStore reopenedPair = new SteaMuxCatalogAndStore(pairCtx);
+            Map<String, Integer> reopenedStates = reopenedPair.getAllWorkshopModStates(SteaMuxCatalogAndStore.APP_STS2);
+            if (!incRejected
+                    || !baseDll.isFile() || !"text-test-1".equals(new String(java.nio.file.Files.readAllBytes(baseDll.toPath()), StandardCharsets.UTF_8))
+                    || !rootDll.isFile() || !"text-test-1".equals(new String(java.nio.file.Files.readAllBytes(rootDll.toPath()), StandardCharsets.UTF_8))
+                    || !rootCfgFile.isFile() || !"player".equals(new String(java.nio.file.Files.readAllBytes(rootCfgFile.toPath()), StandardCharsets.UTF_8))
+                    || !Integer.valueOf(1).equals(reopenedStates.get("1000"))
+                    || !Integer.valueOf(1).equals(reopenedStates.get("2000"))) {
+                throw new AssertionError("RC4 incomplete has_dll Workshop update did not retain v1/v1 for " + missingWhich);
+            }
+        }
         System.out.println("v102_auth_persistence_renewal_and_mod_ux=PASS");
     }
 
