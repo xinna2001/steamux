@@ -223,8 +223,11 @@ public sealed class SteaMuxSelfUpdater
 
     public void StartCheck()
     {
+        if (State == "checking") return;
         try
         {
+            _lastRawJson = "";
+            HasUpdate = false;
             State = "checking";
             RouteLabel = "正在探测双源...";
             AppAbout.StartUpdateCheck();
@@ -232,7 +235,7 @@ public sealed class SteaMuxSelfUpdater
         }
         catch
         {
-            State = "idle";
+            State = "error";
         }
     }
 
@@ -274,7 +277,7 @@ public sealed class SteaMuxSelfUpdater
                 !string.Equals(Message, nextMsg, StringComparison.Ordinal);
 
             State = nextState;
-            HasUpdate = nextHasUpdate;
+            HasUpdate = nextState == "ready" && nextHasUpdate;
             if (!string.IsNullOrEmpty(nextCur)) CurrentVersion = nextCur;
             LatestVersion = nextLatest;
             ReleaseTag = nextTag;

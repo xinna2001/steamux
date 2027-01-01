@@ -12,9 +12,12 @@
 // Use the same main-executable exports as GpuWatch.cs. Standalone previews can omit gpu_watch.mm.
 static bool STS2GpuFaulted() {
 	using Probe = int (*)(void);
-	static const auto errors = reinterpret_cast<Probe>(dlsym(RTLD_MAIN_ONLY, "sts2_gpu_errors"));
 	static const auto stopped = reinterpret_cast<Probe>(dlsym(RTLD_MAIN_ONLY, "sts2_gpu_picture_stopped"));
-	return (errors && errors() > 0) || (stopped && stopped() != 0);
+	if (stopped) return stopped() != 0;
+	// Older hosts only count errors. This includes expected background rejections,
+	// so never let that count supersede a working presentation monitor.
+	static const auto errors = reinterpret_cast<Probe>(dlsym(RTLD_MAIN_ONLY, "sts2_gpu_errors"));
+	return errors && errors() > 0;
 }
 
 static UIColor *STS2Color(unsigned rgb) {

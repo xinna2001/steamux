@@ -5893,27 +5893,101 @@ public final class SteaMuxCatalogAndStore {
         }
     }
 
+    public static final class SaveDeleteTarget {
+        public final boolean verified;
+        public final String accountKey;
+        public final String displayLabel;
+        public final String blockReason;
+
+        public SaveDeleteTarget(boolean verified, String accountKey, String displayLabel, String blockReason) {
+            this.verified = verified;
+            this.accountKey = accountKey;
+            this.displayLabel = displayLabel;
+            this.blockReason = blockReason;
+        }
+    }
+
+    public SaveDeleteTarget resolveVerifiedSaveDeleteTarget() {
+        synchronized (STEAM_SESSION_LOCK) {
+            int st = getSteamAuthState();
+            if (st == STEAM_AUTH_TEMPORARILY_LOCKED) {
+                return new SaveDeleteTarget(false, null, "凭据库受锁保护",
+                        "系统凭据库当前受锁保护，无法确认账号身份，已禁止删除存档以防误删。");
+            }
+            if (st == STEAM_AUTH_SAVED_PERSISTENT || st == STEAM_AUTH_SESSION_ONLY) {
+                String sid = getSteamId64();
+                if (sid == null || sid.length() < 15) {
+                    return new SaveDeleteTarget(false, null, "账号待核实",
+                            "当前无法确认已登录账号的 SteamID，已禁止删除存档以保护数据。");
+                }
+                for (int i = 0; i < sid.length(); i++) {
+                    if (!Character.isDigit(sid.charAt(i))) {
+                        return new SaveDeleteTarget(false, null, "账号待核实",
+                                "当前 SteamID 格式异常，已禁止删除存档以保护数据。");
+                    }
+                }
+                String acctKey = sanitizeFolderId(sid);
+                return new SaveDeleteTarget(true, acctKey, getSteamAccountLabel() + " (" + acctKey + ")", null);
+            }
+            SteaMuxKeystoreVault.ReadResult v2Res = vault.readSecretWithStatus(STEAM_SESSION_V2_KEY);
+            SteaMuxKeystoreVault.ReadResult sidRes = vault.readSecretWithStatus("steam_id64");
+            if (v2Res.status != SteaMuxKeystoreVault.ReadStatus.NOT_FOUND
+                    || sidRes.status != SteaMuxKeystoreVault.ReadStatus.NOT_FOUND) {
+                return new SaveDeleteTarget(false, null, "凭据待核实",
+                        "检测到未解锁或残缺的登录凭据，已禁止回退删除访客存档。");
+            }
+            return new SaveDeleteTarget(true, "local", "未登录访客槽位", null);
+        }
+    }
+
+    public void verifySaveDeleteTargetMatches(String expectedAccountKey) throws java.io.IOException {
+        if (expectedAccountKey == null || expectedAccountKey.trim().isEmpty()) {
+            throw new java.io.IOException("未提供经过确认的账号标识，已中止删除存档。");
+        }
+        SaveDeleteTarget live = resolveVerifiedSaveDeleteTarget();
+        if (!live.verified || !expectedAccountKey.equals(live.accountKey)) {
+            throw new java.io.IOException(live.blockReason != null
+                    ? live.blockReason
+                    : "当前账号状态已变更，已中止删除存档以保护其他账号数据。");
+        }
+    }
+
+    public long measureSavesBytesForAccount(int appId, String accountKey) {
+        if (accountKey == null || accountKey.trim().isEmpty()) {
+            return 0L;
+        }
+        String key = "local".equals(accountKey) ? "local" : sanitizeFolderId(accountKey);
+        if ("local".equals(key)) {
+            return dirBytesRecursive(new File(gameRoot(appId), "saves"))
+                    + dirBytesRecursive(new File(gameRoot(appId), "backups"));
+        }
+        return dirBytesRecursive(scopeDirForAccount(appId, key));
+    }
+
     /**
-     * Deletes local saves & backup snapshots for the current account of appId ONLY when explicitly requested.
+     * Deletes local saves & backup snapshots ONLY for the explicitly confirmed expectedAccountKey,
+     * failing closed if the active account switched or if credentials are temporarily locked.
      */
-    public long clearCurrentAccountSaves(int appId) {
-        final String lockedAcct = currentAccountKey();
-        synchronized (saveLockFor(appId, lockedAcct)) {
-            File std = savesDirForAccount(appId, lockedAcct, false);
-            File mod = savesDirForAccount(appId, lockedAcct, true);
-            File bak = backupsDirForAccount(appId, lockedAcct);
+    public long clearAccountSavesVerified(int appId, String expectedAccountKey) throws java.io.IOException {
+        verifySaveDeleteTargetMatches(expectedAccountKey);
+        final String pinnedAcct = "local".equals(expectedAccountKey) ? "local" : sanitizeFolderId(expectedAccountKey);
+        synchronized (saveLockFor(appId, pinnedAcct)) {
+            verifySaveDeleteTargetMatches(pinnedAcct);
+            File std = savesDirForAccount(appId, pinnedAcct, false);
+            File mod = savesDirForAccount(appId, pinnedAcct, true);
+            File bak = backupsDirForAccount(appId, pinnedAcct);
             long freed = dirBytesRecursive(std) + dirBytesRecursive(mod) + dirBytesRecursive(bak);
             deleteRecursive(std);
             deleteRecursive(mod);
             deleteRecursive(bak);
-            if ("local".equals(lockedAcct)) {
+            if ("local".equals(pinnedAcct)) {
                 File legSaves = new File(gameRoot(appId), "saves");
                 File legBaks = new File(gameRoot(appId), "backups");
                 freed += dirBytesRecursive(legSaves) + dirBytesRecursive(legBaks);
                 deleteRecursive(legSaves);
                 deleteRecursive(legBaks);
             }
-            bumpSaveGeneration(appId, lockedAcct);
+            bumpSaveGeneration(appId, pinnedAcct);
             return freed;
         }
     }

@@ -155,7 +155,13 @@ public partial class Launcher : Control
         {
             _modRefusal = prepared.Message;
             GD.Print("Mods refused: ", prepared.Message);
-            ShowMods();
+            if (_hall == null) ShowMods();
+            else
+            {
+                _settled = _hallStartupSettled = true;
+                _hall.SetBusyOverlay(null);
+                _hall.OpenSpireModProblem(prepared.Message);
+            }
             return false;
         }
         if (prepared.Status == PreparationStatus.Prepared)
@@ -339,8 +345,10 @@ public partial class Launcher : Control
     /// The pack is new, or the warmup did not finish: mounts what preparation made, warms up the shaders, and asks for the one reopen. The warmup runs before the
     /// reopen because the phone's GPU may stop drawing during it until the app starts again; after the reopen it would need a second one.
     /// </summary>
-    private async Task<bool> FinishSetupAsync(bool continueDownload = false)
+    private async Task<bool> FinishSetupAsync(bool continueDownload = false, string? modWarning = null)
     {
+        string Report(string message) => string.IsNullOrEmpty(modWarning)
+            ? message : $"{modWarning}\n\n{message}";
         if (!GameMount.MountPrepared())
         {
             _noGameReason = Damaged;
@@ -358,12 +366,13 @@ public partial class Launcher : Control
             catch (Exception error)
             {
                 GD.PushError("Shader warmup stopped early: " + error.GetType().Name + ": " + error.Message);
-                ShowReopen("部分着色器特效未能提前完成预热。\n请关闭并重新打开 SteaMux 进入游戏（首次出现部分特效时可能短暂加载）。",
+                ShowReopen(Report("部分画面特效还未准备好。请关闭并重新打开 SteaMux，首次显示这些特效时可能需要等待。"),
                     openGameNext: true, skipWarmup: true);
                 return true;
             }
+            finally { _hall?.SetPreparingEffects(false); }
         }
-        ShowReopen(Reopen, openGameNext: true, setupComplete: true);
+        ShowReopen(Report(Reopen), openGameNext: true, setupComplete: string.IsNullOrEmpty(modWarning));
         return true;
     }
 
@@ -696,13 +705,14 @@ public partial class Launcher : Control
     private Task WarmShadersAsync(CancellationToken attempt, bool continueDownload)
     {
         bool inline = continueDownload && _hallDownloadingAppId == 2868840 && _hall?.CanShowInlineSetup == true;
+        if (inline) _hall!.SetPreparingEffects(true);
         return _warmup.RunAsync((done, total) =>
         {
             if (done % 10 == 0 || done == total)
                 GD.Print($"Warmup: {done} of {total} at {DateTime.Now:HH:mm:ss}. Footprint {MemoryFootprint.Read().Current / (1024 * 1024)} MB, thermal state {DevicePower.ThermalState()}.");
             double ratio = done / (double)Math.Max(total, 1);
             double fraction = continueDownload ? EffectsStart + (1 - EffectsStart) * ratio : ratio;
-            string status = $"第 {done} / {total} 批 · 减少首次战斗时的卡顿";
+            string status = $"第 {done} / {total} 批 · 准备期间暂时无法操作";
             if (inline)
             {
                 UpdateInlineProgress(fraction, "正在准备画面特效", status);

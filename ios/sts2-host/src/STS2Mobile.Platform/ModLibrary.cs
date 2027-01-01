@@ -51,6 +51,17 @@ public static class ModLibrary
     public static IReadOnlyList<ModManifestInfo> Manifests(string inputsDirectory) =>
         ReadAll(inputsDirectory).Select(item => item.Manifest).OfType<ModManifestInfo>().ToArray();
 
+    // A Workshop record alone does not prove every mod in the upload is still on disk.
+    // Disabled but intact prerequisites stay installed. Never override the user's switch.
+    public static HashSet<ulong> CompleteWorkshopItems(string inputsDirectory, ModSelectionSettings selection)
+    {
+        if (selection.Workshop.Count == 0) return [];
+        var valid = ReadAll(inputsDirectory).Where(m => m.Manifest != null).Select(m => m.Id).ToHashSet(StringComparer.Ordinal);
+        return selection.Workshop.GroupBy(pair => pair.Value.Item)
+            .Where(group => group.All(pair => valid.Contains(pair.Key)))
+            .Select(group => group.Key).ToHashSet();
+    }
+
     private static (string Id, ModManifestInfo? Manifest, bool HasCode, string? Problem)[] ReadAll(string inputsDirectory) =>
         !Directory.Exists(inputsDirectory) ? []
             : Directory.EnumerateDirectories(inputsDirectory).Order(StringComparer.Ordinal).Select(Path.GetFileName).OfType<string>().Where(ModFiles.IsValidId)

@@ -16,6 +16,21 @@ public sealed class ModLibraryTests : IDisposable
     }
 
     [Fact]
+    public void OneMissingFileMakesTheWholePrerequisiteEligibleForRepair()
+    {
+        Add("A");
+        var folder = Add("B");
+        Add("C");
+        var saved = ModSelectionSettings.Empty.Added(["A", "B"], new ModWorkshopRecord(8, 1, 2))
+            .Added("C", new ModWorkshopRecord(9, 1, 3)).WithEnabled("C", false);
+        Assert.Equal([8UL, 9UL], ModLibrary.CompleteWorkshopItems(_root, saved).Order());
+        File.Delete(Path.Combine(folder, "B.dll"));
+        Assert.Equal([9UL], ModLibrary.CompleteWorkshopItems(_root, saved));
+        Assert.False(saved.IsEnabled("C"));
+        Assert.Empty(ModLibrary.CompleteWorkshopItems(Path.Combine(_root, "missing"), saved));
+    }
+
+    [Fact]
     public void OnlyACodeModThatIsOnCountsAsCodeInTheLaunch()
     {
         Add("Code");

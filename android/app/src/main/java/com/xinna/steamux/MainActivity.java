@@ -3467,9 +3467,12 @@ public final class MainActivity extends Activity {
     }
 
     private void showUninstallGameSheet(final SteaMuxCatalogAndStore.GameSpec game) {
+        final SteaMuxCatalogAndStore.SaveDeleteTarget pinnedTarget = store.resolveVerifiedSaveDeleteTarget();
         final long gameBytes = store.measureGameFilesBytes(game.appId);
         final long modBytes = store.measureModsBytes(game.appId);
-        final long saveBytes = store.measureSavesBytes(game.appId);
+        final long saveBytes = pinnedTarget.verified
+                ? store.measureSavesBytesForAccount(game.appId, pinnedTarget.accountKey)
+                : 0L;
         final int modCount = store.listInstalledMods(game.appId).size();
         final boolean[] alsoMods = new boolean[]{modCount > 0};
         final boolean[] alsoSaves = new boolean[]{false};
@@ -3479,7 +3482,7 @@ public final class MainActivity extends Activity {
         Dialog d = createBottomSheet(c);
         c.addView(buildSheetHeaderWithClose("卸载《" + game.titleZh + "》", d));
         spacer(c, 8);
-        c.addView(label("释放这台手机上的游戏文件空间，默认完整保留你的本机存档与备份快照。", 13f, C_SUB, false));
+        c.addView(label("游戏本体占用 " + SteaMuxCatalogAndStore.formatBytes(gameBytes) + " · 默认完整保留本机存档与备份快照。", 13f, C_SUB, false));
         spacer(c, 12);
 
         final TextView confirmBtn = new TextView(this);
@@ -3494,7 +3497,10 @@ public final class MainActivity extends Activity {
         final Runnable refreshUninstallBtn = () -> {
             long total = gameBytes + (alsoMods[0] ? modBytes : 0L) + (alsoSaves[0] ? saveBytes : 0L);
             String sz = total > 0 ? (" · 释放 " + SteaMuxCatalogAndStore.formatBytes(total)) : "";
-            confirmBtn.setText((alsoSaves[0] ? "卸载并删除存档" : "确认卸载（保留存档）") + sz);
+            String scope = alsoSaves[0]
+                    ? "卸载并删除存档"
+                    : (alsoMods[0] && modCount > 0 ? "卸载本体与 Mod（保留存档）" : "仅卸载本体（保留 Mod 与存档）");
+            confirmBtn.setText(scope + sz);
         };
 
         LinearLayout optCard = cardGroup();
@@ -3502,7 +3508,7 @@ public final class MainActivity extends Activity {
         if (modCount > 0) {
             optCard.addView(makeGreenCheckboxRow(
                     "同时清空全部 Mod（" + modCount + " 个）",
-                    "一并清理模组目录，下次可重新安装",
+                    "关闭此项可仅卸载游戏本体，保留已安装的模组文件",
                     modBytes > 0 ? SteaMuxCatalogAndStore.formatBytes(modBytes) : "",
                     true,
                     on -> {
@@ -3511,33 +3517,47 @@ public final class MainActivity extends Activity {
                     }));
             optCard.addView(hairline());
         }
-        optCard.addView(makeGreenCheckboxRow(
-                "同时删除当前账号的本机存档",
-                "默认不勾选！勾选后原版存档、Mod 存档与备份将一并清除",
-                saveBytes > 0 ? SteaMuxCatalogAndStore.formatBytes(saveBytes) : "谨慎勾选",
-                false,
-                on -> {
-                    alsoSaves[0] = on;
-                    refreshUninstallBtn.run();
-                }));
+        if (pinnedTarget.verified && pinnedTarget.accountKey != null) {
+            optCard.addView(makeGreenCheckboxRow(
+                    "同时删除当前账号的本机存档与快照",
+                    "目标账号：" + pinnedTarget.displayLabel + "（默认不勾选）",
+                    saveBytes > 0 ? SteaMuxCatalogAndStore.formatBytes(saveBytes) : "谨慎勾选",
+                    false,
+                    on -> {
+                        alsoSaves[0] = on;
+                        refreshUninstallBtn.run();
+                    }));
+        } else {
+            TextView lockWarn = label(
+                    pinnedTarget.blockReason != null
+                            ? pinnedTarget.blockReason
+                            : "当前账号身份待核实，已禁用连带删除存档（游戏本体仍可正常卸载，存档将保留）。",
+                    12.5f, C_AMBER, false);
+            lockWarn.setPadding(dp(14), dp(12), dp(14), dp(12));
+            optCard.addView(lockWarn);
+        }
         c.addView(optCard);
         spacer(c, 12);
-        c.addView(makeShieldSafetyNote("卸载游戏本体不会退出 Steam 账号；若直接从桌面卸载 SteaMux App，系统会清除应用内的全部游戏与本机存档。"));
+        c.addView(makeShieldSafetyNote("应用内卸载不会退出 Steam 账号；若从桌面直接卸载 SteaMux App，系统会清除应用内的全部游戏与本机存档。"));
         spacer(c, 16);
 
         refreshUninstallBtn.run();
+        final String confirmedAccountKey = pinnedTarget.verified ? pinnedTarget.accountKey : null;
         confirmBtn.setOnClickListener(v -> {
             final boolean clearModsNow = alsoMods[0];
             final boolean clearSavesNow = alsoSaves[0];
             d.dismiss();
             bgPool.execute(() -> {
                 try {
+                    if (clearSavesNow) {
+                        store.verifySaveDeleteTargetMatches(confirmedAccountKey);
+                    }
                     long freed = store.uninstallGameFilesKeepSaves(game.appId);
                     if (clearModsNow) {
                         freed += store.clearAllMods(game.appId);
                     }
                     if (clearSavesNow) {
-                        freed += store.clearCurrentAccountSaves(game.appId);
+                        freed += store.clearAccountSavesVerified(game.appId, confirmedAccountKey);
                     }
                     final long finalFreed = freed;
                     uiHandler.post(() -> {
@@ -3546,7 +3566,7 @@ public final class MainActivity extends Activity {
                         rebuild();
                         toast("已卸载《" + game.titleZh + "》，释放 "
                                 + SteaMuxCatalogAndStore.formatBytes(finalFreed)
-                                + (clearSavesNow ? "（含本机存档已清理）" : "（本机存档已完整保留）"));
+                                + (clearSavesNow ? "（指定账号本机存档已清理）" : "（本机存档已完整保留）"));
                     });
                 } catch (Exception e) {
                     uiHandler.post(() -> toast("卸载清理未完成：" + e.getMessage()));

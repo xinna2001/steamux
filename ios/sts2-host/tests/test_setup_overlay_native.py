@@ -22,7 +22,9 @@ static void recordExit(int code) { assert(code == 0); exits++; }
 
 static int gpuErrors = 0, stopped = 0;
 extern "C" int sts2_gpu_errors(void) { return gpuErrors; }
+#ifndef LEGACY_GPU_PROBE
 extern "C" int sts2_gpu_picture_stopped(void) { return stopped; }
+#endif
 
 @interface TestOverlay : STS2SetupOverlay
 @property(nonatomic) UIEdgeInsets insets;
@@ -60,10 +62,20 @@ int main(int argc, char **argv) {
             assert([overlay hitTest:CGPointMake(40, 50) withEvent:nil] == overlay);
             NSTimer *timer = overlay.gpuPoll;
             assert(timer.valid);
-            if ([test isEqualToString:@"inlineError"]) {
+            if ([test isEqualToString:@"inlineBackground"]) {
                 gpuErrors++;
                 [timer fire];
-                gpuErrors = 0;
+                assert(overlay.card.hidden && timer.valid && !overlay.gpuFault);
+                sts2_overlay_show("steamux:inline", "正在准备游戏特效", "第 16 / 158 组", 0.83f, nullptr);
+                assert(overlay.card.hidden && timer.valid && !overlay.gpuFault);
+                assert([overlay.accessibilityValue isEqualToString:@"83.0%"]);
+                sts2_overlay_show("steamux:inline", "准备完成", "重新打开后生效", 1, "关闭应用");
+                assert(!overlay.button.hidden && overlay.button.enabled);
+            } else if ([test isEqualToString:@"inlineStoppedTimer"] || [test isEqualToString:@"inlineLegacy"]) {
+                if ([test isEqualToString:@"inlineLegacy"]) gpuErrors++;
+                else stopped = 1;
+                [timer fire];
+                gpuErrors = stopped = 0;
                 assert(!overlay.card.hidden && [overlay.status.text containsString:@"15 / 158"]);
                 sts2_overlay_show("steamux:inline", "继续优化游戏特效", "正在准备", 0.9f, nullptr);
             } else if ([test isEqualToString:@"inlineStopped"]) {
@@ -135,17 +147,26 @@ class SetupOverlayTests(unittest.TestCase):
         source = Path(tmp.name) / "driver.mm"
         source.write_text(DRIVER)
         sdk = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()
-        subprocess.run(["xcrun", "clang++", "-target", "arm64-apple-ios17.0-macabi", "-fobjc-arc", "-std=c++17",
+        compile_args = ["xcrun", "clang++", "-target", "arm64-apple-ios17.0-macabi", "-fobjc-arc", "-std=c++17",
                         "-isysroot", sdk, "-iframework", sdk + "/System/iOSSupport/System/Library/Frameworks",
                         "-I", str(NATIVE), str(source), "-framework", "UIKit", "-framework", "Foundation",
-                        "-framework", "QuartzCore", "-framework", "CoreGraphics", "-o", str(cls.driver)], check=True)
+                        "-framework", "QuartzCore", "-framework", "CoreGraphics"]
+        cls.legacy_driver = Path(tmp.name) / "legacy-driver"
+        subprocess.run([*compile_args, "-o", str(cls.driver)], check=True)
+        subprocess.run([*compile_args, "-DLEGACY_GPU_PROBE", "-o", str(cls.legacy_driver)], check=True)
 
-    def run_case(self, case):
-        result = subprocess.run([str(self.driver), case], check=True, text=True, stdout=subprocess.PIPE, timeout=15)
+    def run_case(self, case, driver=None):
+        result = subprocess.run([str(driver or self.driver), case], check=True, text=True, stdout=subprocess.PIPE, timeout=15)
         self.assertIn("PASS", result.stdout)
 
-    def test_inline_shield_switches_on_fault_and_stays_visible(self):
-        self.run_case("inlineError")
+    def test_background_errors_alone_do_not_interrupt_inline_progress(self):
+        self.run_case("inlineBackground")
+
+    def test_legacy_error_counter_without_stop_probe(self):
+        self.run_case("inlineLegacy", self.legacy_driver)
+
+    def test_inline_shield_switches_on_confirmed_stop_and_stays_visible(self):
+        self.run_case("inlineStoppedTimer")
 
     def test_inline_stopped_at_next_sample(self):
         self.run_case("inlineStopped")

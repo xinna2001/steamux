@@ -28,7 +28,12 @@ public sealed record SaveBackupEntry(
     int Profiles,
     int FinishedRuns,
     long TotalBytes,
-    bool HasModded);
+    bool HasModded)
+{
+    // The legacy details view reports the standard set separately. The hall shows both sets together.
+    public int CombinedSaveFiles { get; init; } = Files;
+    public long CombinedSaveBytes { get; init; } = TotalBytes;
+}
 
 /// <summary>Outcome of restoring a local backup.</summary>
 public sealed record RestoreResult(string RestoredId, string? SafetyBackupId, int FilesRestored);
@@ -154,6 +159,44 @@ public sealed class SaveBackupStore
         dirInfo.Delete(recursive: true);
     }
 
+    /// <summary>
+    /// Deletes all local backup snapshots belonging to <paramref name="account"/> without touching
+    /// any other account's snapshots.
+    /// </summary>
+    public long DeleteAllForAccount(string account)
+    {
+        ValidateAccount(account);
+        var backupsRoot = new DirectoryInfo(BackupsRoot);
+        if (!backupsRoot.Exists || IsLink(backupsRoot)) return 0;
+        long freed = 0;
+        foreach (DirectoryInfo dir in backupsRoot.EnumerateDirectories().ToList())
+        {
+            if (IsLink(dir)) continue;
+            string? accountSubdir = TryGetRealDirectory(dir.FullName, SavesFolder, account);
+            if (accountSubdir != null)
+            {
+                freed += EnumerateRegularFiles(accountSubdir).Sum(f => f.Length);
+                DeleteDirectoryOrLink(accountSubdir);
+                string? steamDir = TryGetRealDirectory(dir.FullName, SavesFolder);
+                if (steamDir != null && !Directory.EnumerateFileSystemEntries(steamDir).Any())
+                    DeleteDirectoryOrLink(steamDir);
+                if (dir.Exists && !Directory.EnumerateFileSystemEntries(dir.FullName).Any())
+                    DeleteDirectoryOrLink(dir.FullName);
+                continue;
+            }
+
+            string? cloudManifest = TryGetRealFile(dir.FullName, "manifest.json");
+            string? legacyManifest = TryGetRealFile(dir.FullName, "import-manifest.json");
+            if ((cloudManifest != null && ManifestMatchesAccount(cloudManifest, account)) ||
+                (legacyManifest != null && ManifestMatchesAccount(legacyManifest, account) && TryGetRealDirectory(dir.FullName, SavesFolder) == null))
+            {
+                freed += EnumerateRegularFiles(dir.FullName).Sum(f => f.Length);
+                DeleteDirectoryOrLink(dir.FullName);
+            }
+        }
+        return freed;
+    }
+
     public static string DescribeKind(SaveBackupKind kind) => kind switch
     {
         SaveBackupKind.Manual => "Manual backup",
@@ -218,6 +261,8 @@ public sealed class SaveBackupStore
         var names = new List<string>();
         long bytes = 0;
         bool hasModded = false;
+        int moddedFiles = 0;
+        long moddedBytes = 0;
         foreach (FileInfo file in EnumerateRegularFiles(accountDir))
         {
             string rel = Path.GetRelativePath(accountDir, file.FullName).Replace(Path.DirectorySeparatorChar, '/');
@@ -225,6 +270,12 @@ public sealed class SaveBackupStore
             if (rel.StartsWith(ModdedDirectory + "/", StringComparison.OrdinalIgnoreCase))
             {
                 hasModded = true;
+                string inner = rel[(ModdedDirectory.Length + 1)..];
+                if (SaveImportStore.IsProfileFile(inner) && SaveImportStore.IsImportable(inner))
+                {
+                    moddedFiles++;
+                    moddedBytes += file.Length;
+                }
                 continue;
             }
             if (!SaveImportStore.IsImportable(rel)) continue;
@@ -233,7 +284,11 @@ public sealed class SaveBackupStore
         }
         if (names.Count == 0 && !hasModded) return null;
         var (profiles, runs) = SaveImportStore.Describe(names);
-        return new SaveBackupEntry(id, createdUtc, kind, names.Count, profiles, runs, bytes, hasModded);
+        return new SaveBackupEntry(id, createdUtc, kind, names.Count, profiles, runs, bytes, hasModded)
+        {
+            CombinedSaveFiles = names.Count + moddedFiles,
+            CombinedSaveBytes = bytes + moddedBytes,
+        };
     }
 
     private static SaveBackupEntry? SummarizeFiles(string id, DateTime createdUtc, SaveBackupKind kind, string rootDir, bool hasModded)

@@ -94,6 +94,7 @@ public sealed partial class SteaMuxHall : Control
 
     private bool _isAuthSheetOpen;
     private bool _isSelfUpdateSheetOpen;
+    private string? _tourVersionLabel;
 
     // Saved Library scroll & Spatial Shared-Element Card <-> Fullscreen Hero Morph
     private int _savedLibraryScrollVertical;
@@ -176,6 +177,8 @@ public sealed partial class SteaMuxHall : Control
     private ProgressBar _busyProgress = null!;
     private bool _busyCancelling;
     private Control? _inlineDownloadStack;
+    private bool _preparingEffects;
+    private Control? _detailActions;
     private Control _cancelBusyBtn = null!;
 
     public SteaMuxHall()
@@ -1013,6 +1016,18 @@ public sealed partial class SteaMuxHall : Control
         _inlineDownloadStack is { } card && GodotObject.IsInstanceValid(card) && card.IsVisibleInTree() &&
         _scroll.GetGlobalRect().Encloses(card.GetGlobalRect()) && card.Size.Y > 0;
 
+    internal void SetPreparingEffects(bool preparing)
+    {
+        _preparingEffects = preparing;
+        _floatingBackLayer.Visible = !preparing;
+        // The native warmup layer blocks these controls until a clean restart.
+        if (_detailActions is { } actions && GodotObject.IsInstanceValid(actions))
+        {
+            actions.Modulate = preparing ? new Color(1, 1, 1, .33f) : Colors.White;
+            actions.ProcessMode = preparing ? ProcessModeEnum.Disabled : ProcessModeEnum.Inherit;
+        }
+    }
+
     public void UpdateDownloadUiOnly(double fraction, string title, string detail)
     {
         double clamped = Math.Clamp(fraction, 0.0, 1.0);
@@ -1036,6 +1051,7 @@ public sealed partial class SteaMuxHall : Control
         int preservedScroll = sameScreen ? _scroll.ScrollVertical : 0;
         _lastRebuiltScreen = _screen;
 
+        _detailActions = null;
         _inlineDownloadStack = null;
         _inlineDownloadBar = null;
         _inlineDownloadTitleLabel = null;
@@ -1964,7 +1980,7 @@ public sealed partial class SteaMuxHall : Control
         var (enabledMods, totalMods, _) = _launcher.HallReadUnifiedMods(game.AppId);
         bool modsMaster = _launcher.HallModsMasterEnabled(game.AppId);
         string modRight = modsMaster && enabledMods > 0
-            ? $"已启用 {enabledMods} 个"
+            ? $"已选择 {enabledMods} 个"
             : (totalMods > 0 ? $"共 {totalMods} 个" : "浏览 Mod");
 
         var threeRowsCard = MakeCardGroup(radius: 32);
@@ -2001,25 +2017,19 @@ public sealed partial class SteaMuxHall : Control
         if (installed)
         {
             rowsStack.AddChild(MakeHairline());
-            int? checkedUpd = _launcher.HallLastCheckedUpdateCount(game.AppId);
-            string updRight = checkedUpd switch
-            {
-                > 0 => "",
-                0 => "已是最新版",
-                _ => "检查更新",
-            };
-            string? updPill = checkedUpd is > 0 and int cnt ? $"发现 {cnt} 项更新" : null;
             rowsStack.AddChild(MakeMonolineActionRow(
                 SteaMuxIconKind.UpdateSync,
                 "一键更新",
-                updRight,
-                rightPillText: updPill,
+                _launcher.GameCheckLabel(game.AppId),
+                rightPillText: null,
                 mutedNoChevron: false,
                 () => _launcher.HallOpenOneTapUpdateSheetAsync(game.AppId).FireAndForget("Check updates")));
         }
 
         threeRowsCard.AddChild(rowsStack);
         lowerCol.AddChild(threeRowsCard);
+        _detailActions = threeRowsCard;
+        if (_preparingEffects) SetPreparingEffects(true);
 
         _pageBody.AddChild(WrapPadded(lowerCol, top: 4, bottom: (int)_safeBottomInset + 28));
     }
@@ -2206,17 +2216,17 @@ public sealed partial class SteaMuxHall : Control
         importCard.AddChild(importRows);
         body.AddChild(importCard);
 
-        // Group 4: 空间与卸载管理（支持一键卸载游戏本体 / 清空全部 Mod，默认完整保留本机存档）
+        // Group 4: 空间与卸载管理（默认保留本机存档）
         var (_, totalModsCount, _) = _launcher.HallReadUnifiedMods(game.AppId);
-        bool installedOrPartial = _launcher.HallIsAppInstalled(game.AppId) || _launcher.HallHasAppPendingDownload(game.AppId);
-        body.AddChild(MakeSectionHeaderWithRight("空间与卸载管理", "默认保留本机存档"));
+        bool installedOrPartial = _launcher.HallIsAppInstalled(game.AppId) || _launcher.HallHasIncompleteDownload(game.AppId);
+        body.AddChild(MakeSectionHeader("空间与卸载管理（默认保留本机存档）"));
         var cleanCard = MakeCardGroup(radius: 30);
         var cleanRows = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
         cleanRows.AddThemeConstantOverride("separation", 0);
         cleanRows.AddChild(MakeMonolineActionRow(
-            SteaMuxIconKind.ModPuzzle,
+            SteaMuxIconKind.Puzzle,
             "一键清空全部 Mod",
-            totalModsCount > 0 ? $"共 {totalModsCount} 个" : "暂无已装 Mod",
+            totalModsCount > 0 ? $"已安装 {totalModsCount} 个 · 保留本体与存档" : "暂无已安装 Mod",
             rightPillText: null,
             mutedNoChevron: totalModsCount == 0,
             () =>
@@ -2232,7 +2242,7 @@ public sealed partial class SteaMuxHall : Control
         cleanRows.AddChild(MakeMonolineActionRow(
             SteaMuxIconKind.Trash,
             "卸载游戏本体",
-            installedOrPartial ? "释放空间 · 保留存档" : "尚未安装",
+            installedOrPartial ? "可选只删本体或连带清 Mod · 默认保留存档" : "尚未安装",
             rightPillText: null,
             mutedNoChevron: !installedOrPartial,
             () =>
@@ -2246,7 +2256,7 @@ public sealed partial class SteaMuxHall : Control
             }));
         cleanCard.AddChild(cleanRows);
         body.AddChild(cleanCard);
-        body.AddChild(MakeLabel("提示：若从手机桌面直接删除 SteaMux 应用，系统会一并清除应用内的游戏、Mod 与本机存档（卸载应用前请先导出存档或上传 Steam 云）。", 27, InkMuted, wrap: true));
+        body.AddChild(MakeLabel("提示：若从手机桌面直接「删除 App」，系统会一并清除应用内的游戏、Mod 与本机存档（删除应用前请先导出存档或手动同步 Steam 云）。", 27, InkMuted, wrap: true));
 
         _pageBody.AddChild(WrapPadded(body, top: 4, bottom: (int)_safeBottomInset + 32));
     }
@@ -2299,7 +2309,7 @@ public sealed partial class SteaMuxHall : Control
         // 2. Single Unified Mod Store Card (Workshop for Spire 2 / Brotato; In-App Nexus Mods for Stardew Valley)
         string storeTitle = game.SupportsWorkshop ? "浏览创意工坊" : "浏览 Nexus 模组";
         string storeSubtitle = game.SupportsWorkshop
-            ? "搜索热门模组，点按即可一键下载启用"
+            ? "自动检查并下载工坊声明的缺失前置"
             : "在线搜索星露谷 SMAPI 模组，点按即可一键安装启用";
         var storeCard = MakeCardGroup(radius: 30);
         storeCard.AddChild(MakeMonolineSubtitleRow(
@@ -2312,7 +2322,7 @@ public sealed partial class SteaMuxHall : Control
 
         // 3. My Mods Header: 我的 Mod  X / Y 已启用   + 本地导入 (>= 44pt touch target)
         var myHeader = new HBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
-        var myTitle = MakeLabel($"我的 Mod   {enabledCount} / {totalCount} 已启用", 32, InkSecondary, bold: true);
+        var myTitle = MakeLabel($"我的 Mod   已选择 {enabledCount} / {totalCount}", 32, InkSecondary, bold: true);
         myTitle.SizeFlagsHorizontal = SizeFlags.ExpandFill;
         myTitle.VerticalAlignment = VerticalAlignment.Center;
         myHeader.AddChild(myTitle);
@@ -2422,6 +2432,34 @@ public sealed partial class SteaMuxHall : Control
             .FireAndForget("Nexus next page");
     }
 
+    public void OpenSpireModProblem(string? reason)
+    {
+        CloseSheet();
+        _selectedAppId = 2868840;
+        _screen = HallScreen.ModConfig;
+        _scroll.ScrollVertical = 0;
+        Rebuild();
+        _sheetContent.AddChild(MakeSheetHeader("模组准备失败", "请检查下方模组的状态，补齐前置或关闭有问题的模组后再启动。"));
+        if (!string.IsNullOrWhiteSpace(reason))
+            _sheetContent.AddChild(MakeLabel(reason, 29, Amber, wrap: true));
+        _sheetContent.AddChild(MakeSheetPrimaryButton("查看模组", CloseSheet));
+        PresentSheet();
+    }
+
+    private void ConfirmRemoveMod(uint appId, SteaMuxUnifiedModItem item)
+    {
+        CloseSheet();
+        _sheetContent.AddChild(MakeSheetHeader("移除此模组？", item.Name));
+        _sheetContent.AddChild(MakeLabel("这会移除本机的模组文件。只想暂停使用，可以直接关闭开关。", 30, InkSecondary, wrap: true));
+        _sheetContent.AddChild(MakeFullPrimaryButton("确认移除", new Color("341920"), Danger, () =>
+        {
+            CloseSheet();
+            _launcher.HallDeleteModAsync(appId, item.Id).FireAndForget("Delete mod");
+        }, height: 124f, radius: 26));
+        _sheetContent.AddChild(MakeSheetCancelTextButton("取消", CloseSheet));
+        PresentSheet();
+    }
+
     private Control BuildInstalledModRow(uint appId, SteaMuxUnifiedModItem item, int index)
     {
         var (icon, wellBg, wellFg) = (index % 3) switch
@@ -2438,16 +2476,23 @@ public sealed partial class SteaMuxHall : Control
 
         var textCol = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill, SizeFlagsVertical = SizeFlags.ShrinkCenter };
         textCol.AddThemeConstantOverride("separation", 6);
-        textCol.AddChild(MakeLabel(item.Name, 35, InkPrimary, bold: true));
-        bool userSelected = _launcher.HallIsSingleModUserSelected(appId, item.Id);
-        string sub = item.IssueWarning ?? (!userSelected
-            ? $"已手动关闭  ·  {item.SourceLabel}  ·  {item.VersionLabel}"
-            : $"{item.SourceLabel}  ·  {item.VersionLabel}");
-        textCol.AddChild(MakeLabel(sub, 28, item.IssueWarning != null ? Amber : InkSecondary, wrap: true));
+        textCol.AddChild(MakeLabel(item.Name, 35, InkPrimary, bold: true, wrap: true));
+        if (item.LoadStatus is { } state)
+        {
+            textCol.AddChild(MakeLabel($"{item.SourceLabel}  ·  {item.VersionLabel}", 26, InkSecondary, wrap: true));
+            textCol.AddChild(MakeLabel(state.Text, 29, state.Warning ? Amber : item.On ? Cyan : InkSecondary, wrap: true));
+        }
+        else
+        {
+            bool selected = _launcher.HallIsSingleModUserSelected(appId, item.Id);
+            string sub = item.IssueWarning ?? (!selected
+                ? $"已手动关闭  ·  {item.SourceLabel}  ·  {item.VersionLabel}"
+                : $"{item.SourceLabel}  ·  {item.VersionLabel}");
+            textCol.AddChild(MakeLabel(sub, 28, item.IssueWarning != null ? Amber : InkSecondary, wrap: true));
+        }
         row.AddChild(textCol);
 
-        row.AddChild(MakeIconTap(SteaMuxIconKind.Trash, InkMuted, 54,
-            () => _launcher.HallDeleteModAsync(appId, item.Id).FireAndForget("Delete mod")));
+        row.AddChild(MakeIconTap(SteaMuxIconKind.Trash, InkMuted, 54, () => ConfirmRemoveMod(appId, item)));
         row.AddChild(MakeTogglePill(item.On,
             () => _launcher.HallToggleSingleModAsync(appId, item.Id).FireAndForget("Toggle mod")));
 
@@ -3013,7 +3058,7 @@ public sealed partial class SteaMuxHall : Control
         var rightCenter = new CenterContainer { MouseFilter = MouseFilterEnum.Ignore, SizeFlagsVertical = SizeFlags.ExpandFill };
         if (here)
         {
-            rightCenter.AddChild(MakeLabel("已启用", 29, Emerald, bold: true));
+            rightCenter.AddChild(MakeLabel("已安装", 29, Emerald, bold: true));
         }
         else
         {
@@ -3134,7 +3179,7 @@ public sealed partial class SteaMuxHall : Control
         PresentSheet();
     }
 
-    public void UpdateWorkshopModDetailSheetIfOpen(uint appId, ulong itemId, WorkshopItem richItem, IReadOnlyList<WorkshopItem> chain)
+    public void UpdateWorkshopModDetailSheetIfOpen(uint appId, ulong itemId, WorkshopItem richItem, IReadOnlyList<WorkshopItem>? chain)
     {
         if (!_sheetLayer.Visible || _openWorkshopDetailItemId != itemId)
             return;
@@ -3182,14 +3227,34 @@ public sealed partial class SteaMuxHall : Control
         var requiredMods = chain != null
             ? chain.Where(x => x.Id != item.Id).ToList()
             : [];
-        if (loadingDetails && item.Required.Count > 0)
+        if (loadingDetails)
         {
-            _sheetContent.AddChild(MakeLabel($"正在核验 {item.Required.Count} 个前置依赖模组...", 27, Cyan, wrap: true));
+            _sheetContent.AddChild(MakeLabel("正在核对前置模组…", 29, Cyan, wrap: true));
         }
-        else if (requiredMods.Count > 0)
+        else if (chain == null || chain.Count == 0 || !chain.Any(x => x.Id == item.Id) || item.Problem != null)
         {
-            string reqNames = string.Join("、", requiredMods.Select(r => _workshopInstalledIds.Contains(r.Id) ? $"{r.Title}（已安装）" : r.Title));
-            _sheetContent.AddChild(MakeShieldNote($"前置依赖：{reqNames}（点击安装时将自动一并下载配置）"));
+            string prompt = _launcher.HallIsSignedIn
+                ? "暂时无法核对前置，安装前会重新检查。"
+                : "登录 Steam 后可查看前置模组。";
+            _sheetContent.AddChild(MakeLabel(prompt, 29, Amber, wrap: true));
+        }
+        else if (requiredMods.Count == 0)
+        {
+            _sheetContent.AddChild(MakeLabel("工坊未声明必需的前置模组", 29, InkSecondary, wrap: true));
+        }
+        else
+        {
+            int missing = requiredMods.Count(r => !_workshopInstalledIds.Contains(r.Id));
+            string summary = missing == 0 ? $"前置模组已安装 · 共 {requiredMods.Count} 个"
+                : $"需要 {requiredMods.Count} 个前置模组 · 将补装 {missing} 个";
+            _sheetContent.AddChild(MakeLabel(summary, 30, InkPrimary, bold: true, wrap: true));
+            foreach (var required in requiredMods)
+            {
+                bool present = _workshopInstalledIds.Contains(required.Id);
+                string note = present ? "已安装" : required.Problem != null ? "暂不可用" : "待安装";
+                _sheetContent.AddChild(MakeLabel($"{note}  ·  {required.Title}", 28,
+                    present ? InkSecondary : required.Problem != null ? Amber : Cyan, wrap: true));
+            }
         }
 
         string fullText = (!string.IsNullOrWhiteSpace(item.FullDescription) ? item.FullDescription : item.Summary).Trim();
@@ -3212,7 +3277,7 @@ public sealed partial class SteaMuxHall : Control
             ? "重新校验并更新此模组"
             : (requiredMods.Count(r => !_workshopInstalledIds.Contains(r.Id)) is > 0 and int missingReq
                 ? $"一键安装（含 {missingReq} 个前置模组）"
-                : "一键安装并启用");
+                : "安装模组");
         _sheetContent.AddChild(MakeSheetPrimaryButton(ctaLabel, () =>
         {
             CloseSheet();
@@ -3643,20 +3708,12 @@ public sealed partial class SteaMuxHall : Control
         var metaRows = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
         metaRows.AddThemeConstantOverride("separation", 0);
 
-        string? updateBadge = updater.HasUpdate && !string.IsNullOrEmpty(updater.LatestVersion)
-            ? $"发现 v{updater.LatestVersion.TrimStart('v', 'V')}"
-            : null;
-        string updateRight = updater.State switch
-        {
-            "checking" => "正在检查...",
-            "ready" when !updater.HasUpdate => $"已是最新版 · v{updater.CurrentVersion}",
-            _ => $"v{updater.CurrentVersion}",
-        };
+        string updateRight = _tourVersionLabel ?? UpdateAction(updater.State, updater.HasUpdate);
         metaRows.AddChild(MakeMonolineActionRow(
             SteaMuxIconKind.UpdateSync,
             "版本更新",
-            updateBadge == null ? updateRight : "",
-            rightPillText: updateBadge,
+            updateRight,
+            rightPillText: null,
             mutedNoChevron: false,
             OpenSelfUpdateSheet));
         metaRows.AddChild(MakeHairline());
@@ -3682,19 +3739,24 @@ public sealed partial class SteaMuxHall : Control
     {
         CloseSheet();
         bool up = preview.UploadingToCloud;
-        string title = up ? "要替换云端进度吗？" : "要替换手机进度吗？";
-        string subtitle = up
-            ? "本次将用手机上的存档替换 Steam 云端的存档。"
-            : "下载后，手机将换上 Steam 云端的最新进度。";
+        var comparison = preview.Comparison;
+        string modeLabel = preview.SourceSet == SaveSetKind.Modded ? "Mod 存档" : "原版存档";
+        string otherLabel = preview.SourceSet == SaveSetKind.Modded ? "原版存档" : "Mod 存档";
+        bool noUpload = up && comparison.NothingToSend;
+        bool removeOnly = up && !noUpload && comparison.ToSend.Count == 0;
+        string title = noUpload ? "无需上传" : up ? "更新云端存档？" : "下载到手机？";
+        string subtitle = noUpload
+            ? "本机没有需要上传的改动，云端文件会保留。"
+            : up ? $"用手机上的{modeLabel}更新 Steam 云端进度。"
+                 : $"将云端进度写入手机的{modeLabel}，本机{otherLabel}不变。";
         _sheetContent.AddChild(MakeSheetHeader(title, subtitle));
 
-        string modeLabel = preview.SourceSet == SaveSetKind.Modded ? "Mod 存档" : "原版存档";
-        string localTime = (preview.LocalSummary.LastChanged ?? preview.Comparison.LocalNewest) is { } lt
+        string localTime = (comparison.LocalNewest ?? preview.LocalSummary.LastChanged) is { } lt
             ? lt.ToLocalTime().ToString("MM-dd HH:mm", CultureInfo.InvariantCulture)
-            : "本机当前存档";
+            : comparison.LocalFiles == 0 ? "暂无存档" : "修改时间未知";
         string cloudTime = preview.Comparison.CloudNewest is { } ct
             ? ct.ToLocalTime().ToString("MM-dd HH:mm", CultureInfo.InvariantCulture)
-            : "云端同步记录";
+            : comparison.CloudFiles == 0 ? "暂无存档" : "修改时间未知";
 
         string localMeta = preview.LocalSummary.Profiles > 0
             ? $"{modeLabel} · {localTime} · {preview.LocalSummary.Profiles} 个档位"
@@ -3712,26 +3774,51 @@ public sealed partial class SteaMuxHall : Control
         {
             rows.AddChild(MakeCloudCompareRow(SteaMuxIconKind.Phone, "来自手机", localMeta, $"{preview.Comparison.LocalFiles} 个文件"));
             rows.AddChild(MakeSheetHairline());
-            rows.AddChild(MakeCloudCompareRow(SteaMuxIconKind.Cloud, "将被替换 · 云端", cloudMeta, $"{preview.Comparison.CloudFiles} 个文件"));
+            rows.AddChild(MakeCloudCompareRow(SteaMuxIconKind.Cloud, "当前云端", cloudMeta, $"{preview.Comparison.CloudFiles} 个文件"));
         }
         else
         {
             rows.AddChild(MakeCloudCompareRow(SteaMuxIconKind.Cloud, "来自 Steam 云", cloudMeta, $"{preview.Comparison.CloudFiles} 个文件"));
             rows.AddChild(MakeSheetHairline());
-            rows.AddChild(MakeCloudCompareRow(SteaMuxIconKind.Phone, "将被替换 · 手机", localMeta, $"{preview.Comparison.LocalFiles} 个文件"));
+            rows.AddChild(MakeCloudCompareRow(SteaMuxIconKind.Phone, "当前手机", localMeta, $"{preview.Comparison.LocalFiles} 个文件"));
         }
         stackCard.AddChild(rows);
         _sheetContent.AddChild(stackCard);
 
-        int countShown = up ? preview.Comparison.LocalFiles : preview.Comparison.CloudFiles;
-        string otherLabel = preview.SourceSet == SaveSetKind.Modded ? "原版存档" : "Mod 存档";
-        _sheetContent.AddChild(MakeLabel($"仅传输 {modeLabel}（共 {countShown} 个文件），{otherLabel}不变。", 28, InkSecondary, wrap: true));
+        if (noUpload)
+        {
+            _sheetContent.AddChild(MakeSheetPrimaryButton("关闭", CloseSheet));
+            PresentSheet();
+            return;
+        }
+
+        // Compare individual files. The newest timestamp for the set can hide a newer file on the other side.
+        var warnings = new List<string>();
+        if (up)
+        {
+            if (comparison.NewerInCloud > 0)
+                warnings.Add($"云端有 {comparison.NewerInCloud} 个文件比手机更新，或修改时间相同但内容不同。上传将覆盖这些文件。");
+            if (comparison.ToRemove.Count > 0)
+                warnings.Add($"将移除 {comparison.ToRemove.Count} 个只保存在云端的文件。");
+            if (!removeOnly)
+                _sheetContent.AddChild(MakeLabel($"将上传 {comparison.ToSend.Count} 个新增或变更的文件。", 28, InkSecondary, wrap: true));
+        }
+        else
+        {
+            if (comparison.NewerHere > 0)
+                warnings.Add($"手机上有 {comparison.NewerHere} 个文件比云端更新。下载将覆盖这些文件。");
+            if (comparison.OnlyHere > 0)
+                warnings.Add($"本机{modeLabel}中有 {comparison.OnlyHere} 个文件仅保存在手机上，替换后将被移除。");
+        }
+        if (warnings.Count > 0)
+            _sheetContent.AddChild(MakeLabel(string.Join("\n", warnings), 30, Amber, bold: true, wrap: true));
 
         _sheetContent.AddChild(MakeShieldNote(up
-            ? "先把云端原档备份到手机。备份成功后才上传。"
-            : "先备份手机存档，备份成功后才替换。云端不变。"));
+            ? "覆盖或移除云端文件前，会先在手机上备份这些文件。"
+            : "替换前会先备份手机上的存档。云端进度不变。"));
 
-        _sheetContent.AddChild(MakeSheetPrimaryButton(up ? "备份并上传" : "备份并下载",
+        string action = removeOnly ? "备份并移除云端文件" : up ? "备份并上传" : "备份并下载";
+        _sheetContent.AddChild(MakeSheetPrimaryButton(action,
             () => _launcher.HallExecuteCloudTransferAsync(preview).FireAndForget("Execute cloud transfer")));
         _sheetContent.AddChild(MakeSheetCancelTextButton("取消", CloseSheet));
         PresentSheet();
@@ -3747,7 +3834,7 @@ public sealed partial class SteaMuxHall : Control
         var col = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
         col.AddThemeConstantOverride("separation", 4);
         col.AddChild(MakeLabel(title, 34, InkPrimary, bold: true));
-        col.AddChild(MakeLabel(timeText, 28, InkSecondary));
+        col.AddChild(MakeLabel(timeText, 28, InkSecondary, wrap: true));
         row.AddChild(col);
 
         var right = MakeLabel(rightSummary, 30, InkSecondary);
@@ -3758,30 +3845,21 @@ public sealed partial class SteaMuxHall : Control
     }
 
     /// <summary>12: 一键更新 Bottom Sheet (04-img right 1:1: single grouped card + left emerald checkboxes + 更新 X 项).</summary>
-    public void OpenUpdateSheet(SteaMuxUpdatePlan plan)
+    public void OpenUpdateSheet(SteaMuxUpdatePlan plan, bool comparable = true)
     {
         CloseSheet();
         var game = SteaMuxCatalog.Find(plan.AppId);
-        _sheetContent.AddChild(MakeSheetHeader("一键更新", "只更新勾选的项目，不影响其他游戏。"));
+        string scope = plan.AppId == 2868840 ? "当前分支的游戏本体和可用的工坊模组" :
+            game.SupportsWorkshop ? "游戏本体、已购 DLC 和可用的工坊模组" : "游戏本体和已购 DLC";
+        _sheetContent.AddChild(MakeSheetHeader("一键更新", $"检查{scope}。\n本地导入和 Nexus 模组需单独管理。"));
+        if (!comparable)
+            _sheetContent.AddChild(MakeLabel("无法核对本体版本，请确认安装来源及版本分支。", 30, Amber, wrap: true));
 
         if (!plan.GameHasUpdate && plan.ModUpdates.Count == 0)
         {
-            ClearChildren(_sheetContent);
-            _sheetContent.AddChild(MakeSheetHeader("已是最新版本", $"《{game.TitleZh}》当前无需更新。"));
-            var upToDateCard = new PanelContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
-            upToDateCard.AddThemeStyleboxOverride("panel", Box(EmeraldCardBg, EmeraldCardBorder, 2, 26, 28, 22));
-            var upCol = new VBoxContainer();
-            upCol.AddThemeConstantOverride("separation", 8);
-            upCol.AddChild(MakeLabel($"当前版本：{plan.CurrentGameVersion}（已是最新）", 34, Emerald, bold: true, wrap: true));
-            upCol.AddChild(MakeLabel("游戏本体、所购 DLC 与已安装创意工坊模组均已是最新版本。", 28, InkSecondary, wrap: true));
-            upToDateCard.AddChild(upCol);
-            _sheetContent.AddChild(upToDateCard);
-            _sheetContent.AddChild(MakeFullPrimaryButton("已是最新版本", EmeraldCardBg, Emerald, CloseSheet, SteaMuxIconKind.Check, height: 124f, radius: 28));
-            _sheetContent.AddChild(MakeSheetCancelTextButton("重新检查更新", () =>
-            {
-                CloseSheet();
-                _launcher.HallOpenOneTapUpdateSheetAsync(plan.AppId).FireAndForget("Recheck game updates");
-            }));
+            if (comparable)
+                _sheetContent.AddChild(MakeShieldNote($"《{game.TitleZh}》本次可核对的项目已是最新版。"));
+            _sheetContent.AddChild(MakeSheetPrimaryButton("知道了", CloseSheet));
             PresentSheet();
             return;
         }
@@ -3797,10 +3875,12 @@ public sealed partial class SteaMuxHall : Control
             int count = (updateGame ? 1 : 0) + selectedMods.Count;
             long bytes = (updateGame ? plan.EstimatedGameBytes : 0) +
                          plan.ModUpdates.Where(m => selectedMods.Contains(m.Item.Id)).Sum(m => (long)m.Item.Bytes);
+            bool known = (!updateGame || plan.EstimatedGameBytes > 0) &&
+                plan.ModUpdates.All(m => !selectedMods.Contains(m.Item.Id) || m.Item.Bytes > 0);
             bool hasEstimated = updateGame && plan.IsEstimatedSize && plan.EstimatedGameBytes > 0;
             if (count == 0)
                 ctaLabel.Text = "请至少勾选 1 项";
-            else if (bytes > 0)
+            else if (known && bytes > 0)
                 ctaLabel.Text = $"更新 {count} 项  ·  {(hasEstimated ? "预计 " : "")}{AppStorage.FormatBytes(bytes)}";
             else
                 ctaLabel.Text = $"更新 {count} 项";
@@ -3820,7 +3900,7 @@ public sealed partial class SteaMuxHall : Control
             string gameTitle = plan.PendingDlcChanges > 0 ? $"游戏本体与 {plan.PendingDlcChanges} 个 DLC" : "游戏本体";
             string sizeStr = plan.EstimatedGameBytes > 0
                 ? $"{(plan.IsEstimatedSize ? "预计 " : "")}{AppStorage.FormatBytes(plan.EstimatedGameBytes)}"
-                : "";
+                : "大小待核实";
             rows.AddChild(MakeLeftCheckboxRow(
                 gameTitle,
                 $"{plan.CurrentGameVersion}  →  {plan.TargetGameVersion}",
@@ -3855,7 +3935,7 @@ public sealed partial class SteaMuxHall : Control
 
         groupCard.AddChild(rows);
         _sheetContent.AddChild(groupCard);
-        _sheetContent.AddChild(MakeShieldNote("更新前强制自动备份存档和 Mod 配置；空间充足时先在暂存区下载新版，中断仍可继续游玩旧版。"));
+        _sheetContent.AddChild(MakeShieldNote("更新前自动备份存档和模组配置。空间充足时会保留旧版，直到新文件准备好。"));
 
         primaryBtn = MakeSheetPrimaryButtonWithRef("更新", out ctaLabel, () =>
         {
@@ -3896,8 +3976,8 @@ public sealed partial class SteaMuxHall : Control
 
         var textCol = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill, SizeFlagsVertical = SizeFlags.ShrinkCenter };
         textCol.AddThemeConstantOverride("separation", 4);
-        textCol.AddChild(MakeLabel(title, 34, InkPrimary, bold: true));
-        textCol.AddChild(MakeLabel(sub, 27, InkSecondary));
+        textCol.AddChild(MakeSingleLineRowLabel(title, 34, InkPrimary, bold: true));
+        textCol.AddChild(MakeSingleLineRowLabel(sub, 27, InkSecondary));
         row.AddChild(textCol);
 
         if (rightSize.Length > 0)
@@ -3966,7 +4046,15 @@ public sealed partial class SteaMuxHall : Control
         PresentSheet();
     }
 
-    /// <summary>19: 极简版本更新居中卡片（四态明确反馈：检查更新 → 正在检查... → 已是最新版本 / 更新到最新版）。</summary>
+    /// <summary>19: 极简版本更新居中卡片 (1:1 对齐 19-self-update-sheet.png：版本、主动作、发布页链接，仅失败时提示重试).</summary>
+    private static string UpdateAction(string state, bool available) => state switch
+    {
+        "checking" => "正在检查…",
+        "ready" => available ? "更新到最新版" : "已是最新版",
+        "error" => "检查失败，重试",
+        _ => "检查更新",
+    };
+
     public void OpenSelfUpdateSheet() => OpenSelfUpdateSheet(triggerFreshCheck: false);
 
     public void OpenSelfUpdateSheet(bool triggerFreshCheck)
@@ -3977,57 +4065,35 @@ public sealed partial class SteaMuxHall : Control
         if (triggerFreshCheck) u.StartCheck();
         else u.Poll();
 
-        _sheetContent.AddChild(MakeSheetHeader("版本更新", ""));
+        RenderVersionResult(u.State, u.HasUpdate, u.CurrentVersion, u.LatestVersion, () =>
+        {
+            if (!u.InstallViaSideStore()) SteaMuxExternalLinks.OpenReleases();
+            CloseSheet();
+        });
+    }
 
-        string cleanLatest = u.LatestVersion.TrimStart('v', 'V');
-        var (verLine, verColor, verBold) = u.State switch
+    private void RenderVersionResult(string state, bool hasUpdate, string current, string latest, Action install)
+    {
+        bool available = state == "ready" && hasUpdate;
+        string action = UpdateAction(state, available);
+        string version = available ? $"当前 v{current}  →  v{latest.TrimStart('v', 'V')}" : $"当前版本  v{current}";
+        _sheetContent.AddChild(MakeSheetHeader("版本更新", version));
+        if (available)
+            _sheetContent.AddChild(MakeSheetPrimaryButton(action, install));
+        else if (state is "ready" or "checking")
         {
-            _ when u.HasUpdate && cleanLatest.Length > 0 => ($"发现新版本  v{cleanLatest}（当前 v{u.CurrentVersion}）", Cyan, true),
-            "checking" => ($"正在检查更新（当前 v{u.CurrentVersion}）", Cyan, false),
-            "ready" => ($"当前已是最新版本  v{u.CurrentVersion}", Emerald, true),
-            _ => ($"当前版本  v{u.CurrentVersion}", InkSecondary, false),
-        };
-        _sheetContent.AddChild(MakeLabel(verLine, 32, verColor, bold: verBold, wrap: true));
-
-        if (u.State == "error")
-        {
-            _sheetContent.AddChild(MakeLabel("更新检查失败，请检查网络后重试。", 28, Amber, wrap: true));
-        }
-
-        if (u.HasUpdate)
-        {
-            string updateCta = cleanLatest.Length > 0 ? $"更新到最新版 v{cleanLatest}" : "立即更新";
-            _sheetContent.AddChild(MakeSheetPrimaryButton(updateCta, () =>
-            {
-                if (!u.InstallViaSideStore())
-                    SteaMuxExternalLinks.OpenReleases();
-                CloseSheet();
-            }));
-        }
-        else if (u.State == "checking")
-        {
-            _sheetContent.AddChild(MakeFullPrimaryButton("正在检查...", BgElevated, InkSecondary, () => { }, height: 128f, radius: 28));
-        }
-        else if (u.State == "ready")
-        {
-            var latestBtn = MakeFullPrimaryButton(
-                "已是最新版本",
-                EmeraldCardBg,
-                Emerald,
-                CloseSheet,
-                SteaMuxIconKind.Check,
-                height: 124f,
-                radius: 28);
-            _sheetContent.AddChild(latestBtn);
-            _sheetContent.AddChild(MakeSheetCancelTextButton("重新检查更新", () => OpenSelfUpdateSheet(triggerFreshCheck: true)));
+            _sheetContent.AddChild(MakeLabel(action, 40, state == "ready" ? Emerald : InkPrimary, bold: true));
+            if (state == "ready")
+                _sheetContent.AddChild(MakeSheetCancelTextButton("重新检查", () => OpenSelfUpdateSheet(true)));
         }
         else
         {
-            string checkBtnLabel = u.State == "error" ? "重新检查" : "检查更新";
-            _sheetContent.AddChild(MakeSheetPrimaryButton(checkBtnLabel, () => OpenSelfUpdateSheet(triggerFreshCheck: true)));
+            if (state == "error")
+                _sheetContent.AddChild(MakeLabel("暂时无法确认最新版本，请稍后重试。", 30, Amber, wrap: true));
+            _sheetContent.AddChild(MakeSheetPrimaryButton(action, () => OpenSelfUpdateSheet(true)));
         }
 
-        var releaseHost = new Control { CustomMinimumSize = new Vector2(0, 90), SizeFlagsHorizontal = SizeFlags.ExpandFill };
+        var releaseHost = new Control { CustomMinimumSize = new Vector2(0, 96), SizeFlagsHorizontal = SizeFlags.ExpandFill };
         var releaseCenter = new CenterContainer { MouseFilter = MouseFilterEnum.Ignore };
         releaseCenter.SetAnchorsPreset(LayoutPreset.FullRect);
         var releaseRow = new HBoxContainer { MouseFilter = MouseFilterEnum.Ignore };
@@ -4071,43 +4137,46 @@ public sealed partial class SteaMuxHall : Control
             $"本地存档与快照占用：{snap.UsedSavesText}\n" +
             $"手机剩余可用空间：{snap.FreeText}\n\n" +
             icloudLine;
-        _sheetContent.AddChild(MakeSheetHeader("手机存储空间", snap.HasError ? "部分目录统计受限，请稍后重试。" : "各项存储相互物理隔离，可在下方一键管理卸载。"));
+        _sheetContent.AddChild(MakeSheetHeader("手机存储空间", snap.HasError ? "部分目录统计受限，请稍后重试。" : "游戏文件和存档分开存放。"));
         _sheetContent.AddChild(MakeLabel(body, 30, InkSecondary, wrap: true));
 
-        var installedGames = SteaMuxCatalog.Games
-            .Where(g => _launcher.HallIsAppInstalled(g.AppId) || _launcher.HallReadUnifiedMods(g.AppId).TotalCount > 0)
+        var cleanableGames = SteaMuxCatalog.Games
+            .Where(g => _launcher.HallIsAppInstalled(g.AppId) ||
+                        _launcher.HallHasIncompleteDownload(g.AppId) ||
+                        _launcher.HallReadUnifiedMods(g.AppId).TotalCount > 0)
             .ToList();
-        if (installedGames.Count > 0)
+        if (cleanableGames.Count > 0)
         {
-            var manageCard = new PanelContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
-            manageCard.AddThemeStyleboxOverride("panel", Box(BgSheetCard, BorderSheet, 2, 24, 0, 0));
-            var manageRows = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
-            manageRows.AddThemeConstantOverride("separation", 0);
-            for (int i = 0; i < installedGames.Count; i++)
+            var cleanCard = new PanelContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
+            cleanCard.AddThemeStyleboxOverride("panel", Box(BgSheetCard, BorderSheet, 2, 26, 0, 0));
+            var cleanList = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
+            cleanList.AddThemeConstantOverride("separation", 0);
+            for (int i = 0; i < cleanableGames.Count; i++)
             {
-                if (i > 0) manageRows.AddChild(MakeSheetHairline());
-                var g = installedGames[i];
-                uint gid = g.AppId;
-                var (_, modCnt, _) = _launcher.HallReadUnifiedMods(gid);
-                string tag = _launcher.HallIsAppInstalled(gid)
-                    ? (modCnt > 0 ? $"本体 + {modCnt} 个 Mod" : "已安装本体")
-                    : $"仅 {modCnt} 个 Mod";
-                manageRows.AddChild(MakeMonolineActionRow(
+                var g = cleanableGames[i];
+                var (gb, mb, _) = _launcher.HallMeasureSingleAppBytes(g.AppId);
+                int mc = _launcher.HallReadUnifiedMods(g.AppId).TotalCount;
+                bool hasGame = _launcher.HallIsAppInstalled(g.AppId) || _launcher.HallHasIncompleteDownload(g.AppId);
+                string rightTxt = hasGame
+                    ? $"清理本体 / Mod（{AppStorage.FormatBytes(gb + mb)}）"
+                    : $"清空 {mc} 个 Mod（{AppStorage.FormatBytes(mb)}）";
+                var gCopy = g;
+                cleanList.AddChild(MakeMonolineActionRow(
                     SteaMuxIconKind.Trash,
-                    $"清理《{g.TitleZh}》",
-                    tag,
+                    $"《{g.TitleZh}》空间清理",
+                    rightTxt,
                     rightPillText: null,
                     mutedNoChevron: false,
                     () =>
                     {
-                        if (_launcher.HallIsAppInstalled(gid) || _launcher.HallHasAppPendingDownload(gid))
-                            OpenUninstallGameSheet(gid);
-                        else
-                            OpenClearAllModsSheet(gid);
+                        if (hasGame) OpenUninstallGameSheet(gCopy.AppId);
+                        else OpenClearAllModsSheet(gCopy.AppId);
                     }));
+                if (i + 1 < cleanableGames.Count)
+                    cleanList.AddChild(MakeSheetHairline());
             }
-            manageCard.AddChild(manageRows);
-            _sheetContent.AddChild(manageCard);
+            cleanCard.AddChild(cleanList);
+            _sheetContent.AddChild(cleanCard);
         }
 
         _sheetContent.AddChild(MakeSheetPrimaryButton("知道了", CloseSheet));
@@ -4120,12 +4189,12 @@ public sealed partial class SteaMuxHall : Control
         var game = SteaMuxCatalog.Find(appId);
         var (_, totalMods, _) = _launcher.HallReadUnifiedMods(appId);
         var (_, modBytes, _) = _launcher.HallMeasureSingleAppBytes(appId);
-        string sizeLabel = modBytes > 0 ? $"（约 {AppStorage.FormatBytes(modBytes)}）" : "";
+        string sizeLabel = modBytes > 0 ? $"（预计释放 {AppStorage.FormatBytes(modBytes)}）" : "";
 
         _sheetContent.AddChild(MakeSheetHeader(
             $"清空《{game.TitleZh}》全部 Mod？",
-            $"将移除已安装的 {totalMods} 个模组文件{sizeLabel}并切回纯净原版模式。"));
-        _sheetContent.AddChild(MakeShieldNote("游戏本体、原版存档与 Mod 历史存档均完整保留，不会被删除。"));
+            $"将移除全部 {totalMods} 个已安装模组并关闭 Mod 总开关。"));
+        _sheetContent.AddChild(MakeShieldNote("游戏本体文件、原版存档、Mod 存档与历史备份快照均完整保留，不会被删除。"));
         _sheetContent.AddChild(MakeFullPrimaryButton(
             $"确认清空全部 Mod{sizeLabel}",
             new Color("2c1518"),
@@ -4142,7 +4211,8 @@ public sealed partial class SteaMuxHall : Control
     {
         CloseSheet();
         var game = SteaMuxCatalog.Find(appId);
-        var (gameBytes, modBytes, saveBytes) = _launcher.HallMeasureSingleAppBytes(appId);
+        var pinnedTarget = _launcher.HallResolveSaveDeleteTarget(appId);
+        var (gameBytes, modBytes, saveBytes) = _launcher.HallMeasureSingleAppBytes(appId, pinnedTarget.AccountKey);
         var (_, totalMods, _) = _launcher.HallReadUnifiedMods(appId);
 
         bool alsoMods = totalMods > 0;
@@ -4150,7 +4220,7 @@ public sealed partial class SteaMuxHall : Control
 
         _sheetContent.AddChild(MakeSheetHeader(
             $"卸载《{game.TitleZh}》",
-            "释放这台手机上的游戏存储空间，默认完整保留你的本地存档与备份记录。"));
+            $"游戏本体占用 {AppStorage.FormatBytes(gameBytes)} · 默认完整保留本机存档与备份快照。"));
 
         var optCard = new PanelContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
         optCard.AddThemeStyleboxOverride("panel", Box(BgSheetCard, BorderSheet, 2, 26, 0, 0));
@@ -4163,16 +4233,17 @@ public sealed partial class SteaMuxHall : Control
             if (ctaLabel == null || !GodotObject.IsInstanceValid(ctaLabel)) return;
             long bytes = gameBytes + (alsoMods ? modBytes : 0) + (alsoSaves ? saveBytes : 0);
             string sz = bytes > 0 ? $"  ·  释放 {AppStorage.FormatBytes(bytes)}" : "";
-            ctaLabel.Text = alsoSaves ? $"卸载并删除存档{sz}" : $"确认卸载（保留存档）{sz}";
+            string scope = alsoSaves ? "卸载并删除存档" : (alsoMods && totalMods > 0 ? "卸载本体与 Mod（保留存档）" : "仅卸载本体（保留 Mod 与存档）");
+            ctaLabel.Text = scope + sz;
         }
 
         if (totalMods > 0)
         {
             optRows.AddChild(MakeLeftCheckboxRow(
                 $"同时清空全部 Mod（{totalMods} 个）",
-                "一并移除已下载的模组目录，下次可重新一键安装",
+                "关闭此项可仅卸载游戏本体，保留已安装的模组文件",
                 modBytes > 0 ? AppStorage.FormatBytes(modBytes) : "",
-                initial: true,
+                true,
                 on =>
                 {
                     alsoMods = on;
@@ -4181,21 +4252,40 @@ public sealed partial class SteaMuxHall : Control
             optRows.AddChild(MakeSheetHairline());
         }
 
-        optRows.AddChild(MakeLeftCheckboxRow(
-            "同时删除当前账号的本机存档",
-            "默认不勾选！勾选后本机原版存档、Mod 存档与快照将一并清除",
-            saveBytes > 0 ? AppStorage.FormatBytes(saveBytes) : "谨慎勾选",
-            initial: false,
-            on =>
-            {
-                alsoSaves = on;
-                RefreshUninstallCta();
-            }));
+        if (pinnedTarget.Verified && !string.IsNullOrEmpty(pinnedTarget.AccountKey))
+        {
+            optRows.AddChild(MakeLeftCheckboxRow(
+                "同时删除当前账号的本机存档与快照",
+                $"目标账号：{pinnedTarget.DisplayLabel}（默认不勾选）",
+                saveBytes > 0 ? AppStorage.FormatBytes(saveBytes) : "谨慎勾选",
+                false,
+                on =>
+                {
+                    alsoSaves = on;
+                    RefreshUninstallCta();
+                }));
+        }
+        else
+        {
+            var lockedPad = new MarginContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
+            lockedPad.AddThemeConstantOverride("margin_left", 28);
+            lockedPad.AddThemeConstantOverride("margin_right", 28);
+            lockedPad.AddThemeConstantOverride("margin_top", 20);
+            lockedPad.AddThemeConstantOverride("margin_bottom", 20);
+            lockedPad.AddChild(MakeLabel(
+                pinnedTarget.BlockReason ?? "当前账号身份待核实，已禁用连带删除存档（游戏本体仍可正常卸载，存档将保留）。",
+                27,
+                Amber,
+                wrap: true));
+            optRows.AddChild(lockedPad);
+        }
+
         optCard.AddChild(optRows);
         _sheetContent.AddChild(optCard);
 
-        _sheetContent.AddChild(MakeShieldNote("卸载游戏本体不会退出 Steam 账号；若直接从手机系统桌面卸载 SteaMux App，系统会清空沙盒内所有游戏与本机存档。"));
+        _sheetContent.AddChild(MakeShieldNote("应用内卸载不会退出 Steam 账号；若从手机系统桌面直接「删除 App」，系统会移除应用内全部游戏与本机存档。"));
 
+        string? lockedAccountKey = pinnedTarget.Verified ? pinnedTarget.AccountKey : null;
         var btnPanel = new PanelContainer
         {
             CustomMinimumSize = new Vector2(0, 126),
@@ -4203,7 +4293,7 @@ public sealed partial class SteaMuxHall : Control
         };
         btnPanel.AddThemeStyleboxOverride("panel", Box(new Color("2c1518"), new Color("5c2329"), 2, 28, 32, 20));
         var btnCenter = new CenterContainer { MouseFilter = MouseFilterEnum.Ignore };
-        ctaLabel = MakeLabel("确认卸载（保留存档）", 38, Danger, bold: true);
+        ctaLabel = MakeLabel("确认卸载（保留存档）", 36, Danger, bold: true);
         btnCenter.AddChild(ctaLabel);
         var btnHost = new Control { CustomMinimumSize = new Vector2(0, 126), SizeFlagsHorizontal = SizeFlags.ExpandFill };
         btnPanel.SetAnchorsPreset(LayoutPreset.FullRect);
@@ -4211,7 +4301,7 @@ public sealed partial class SteaMuxHall : Control
         btnHost.AddChild(btnPanel);
         btnHost.AddChild(btnCenter);
         btnHost.AddChild(OverlayTap(() =>
-            _launcher.HallUninstallGameAsync(appId, alsoMods, alsoSaves).FireAndForget("Uninstall game")));
+            _launcher.HallUninstallGameAsync(appId, alsoMods, alsoSaves, lockedAccountKey).FireAndForget("Uninstall game")));
         RefreshUninstallCta();
         _sheetContent.AddChild(btnHost);
 
@@ -4219,11 +4309,25 @@ public sealed partial class SteaMuxHall : Control
         PresentSheet();
     }
 
+    private static string BackupSummary(SteaMuxBackupSlot slot)
+    {
+        int files = slot.NativeEntry?.CombinedSaveFiles ?? slot.Files;
+        long bytes = slot.NativeEntry?.CombinedSaveBytes ?? slot.TotalBytes;
+        return $"{files} 个文件 · {AppStorage.FormatBytes(bytes)}";
+    }
+
+    private static string BackupLabel(SteaMuxBackupSlot slot) => slot.NativeEntry?.Kind switch
+    {
+        SaveBackupKind.BeforeCloudSend => "上传前的云端备份",
+        SaveBackupKind.BeforeModdedSync => "Mod 同步前备份",
+        _ => slot.IsManual ? "手动备份" : "自动备份",
+    };
+
     /// <summary>13: 备份与恢复 Bottom Sheet.</summary>
     public void OpenBackupsSheet(uint appId, IReadOnlyList<SteaMuxBackupSlot> backups)
     {
         ClearChildren(_sheetContent);
-        _sheetContent.AddChild(MakeSheetHeader("备份与恢复", "最多保留最近 10 份本地快照，恢复前自动留存当前进度。"));
+        _sheetContent.AddChild(MakeSheetHeader("备份与恢复", "显示最近 10 份备份。恢复前会先备份手机上的现有进度。"));
 
         if (backups.Count == 0)
         {
@@ -4246,9 +4350,8 @@ public sealed partial class SteaMuxHall : Control
                 r.AddThemeConstantOverride("separation", 16);
                 var tc = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
                 tc.AddThemeConstantOverride("separation", 4);
-                string kindZh = b.IsManual ? "手动备份" : "替换前自动备份";
-                tc.AddChild(MakeLabel($"{kindZh} · {b.CreatedUtc.ToLocalTime():MM-dd HH:mm}", 32, InkPrimary, bold: true));
-                tc.AddChild(MakeLabel($"{b.Files} 个文件 · {AppStorage.FormatBytes(b.TotalBytes)}", 27, InkSecondary));
+                tc.AddChild(MakeLabel($"{BackupLabel(b)} · {b.CreatedUtc.ToLocalTime():MM-dd HH:mm}", 32, InkPrimary, bold: true, wrap: true));
+                tc.AddChild(MakeLabel(BackupSummary(b), 27, InkSecondary, wrap: true));
                 r.AddChild(tc);
                 var slotCopy = b;
                 r.AddChild(MakePillButton("恢复", new Color("0e273c"), Cyan,
@@ -4271,28 +4374,30 @@ public sealed partial class SteaMuxHall : Control
     {
         ClearChildren(_sheetContent);
         var game = SteaMuxCatalog.Find(appId);
-        string kindZh = slot.IsManual ? "手动备份" : "替换前自动备份";
+        string kindZh = BackupLabel(slot);
         string acctLabel = _launcher.HallAccountName ?? (_launcher.HallIsSignedIn ? _launcher.HallAccountKey : "本机默认槽位");
-        string scopeLabel = slot.NativeEntry != null
-            ? (slot.NativeEntry.Kind == SaveBackupKind.BeforeModdedSync
-                ? "仅恢复 Mod 存档（原版存档保持不变）"
-                : (slot.NativeEntry.HasModded ? "原版存档 + Mod 存档" : "原版存档"))
-            : "原版存档 + Mod 存档";
+        string scopeLabel = slot.NativeEntry switch
+        {
+            { Kind: SaveBackupKind.BeforeModdedSync } => "仅替换 Mod 存档，原版存档不变",
+            { Kind: SaveBackupKind.BeforeCloudSend } => "写入原版存档。已有 Mod 存档时，也会更新其对应档位",
+            { HasModded: false } => "恢复原版存档。备份不含 Mod 存档，当前 Mod 存档将被移除",
+            _ => "用备份替换原版和 Mod 存档，备份以外的进度将被移除",
+        };
 
-        _sheetContent.AddChild(MakeSheetHeader("确认恢复这份备份？", "恢复前会先为手机当前进度生成一份保护备份。"));
+        _sheetContent.AddChild(MakeSheetHeader("确认恢复这份备份？", "仅更改这台手机上的存档，Steam 云端不变。"));
 
         var detailBox = new PanelContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
         detailBox.AddThemeStyleboxOverride("panel", Box(BgSheetCard, BorderSheet, 2, 26, 28, 22));
         var col = new VBoxContainer();
         col.AddThemeConstantOverride("separation", 8);
         col.AddChild(MakeLabel($"《{game.TitleZh}》  ·  {kindZh}", 34, InkPrimary, bold: true, wrap: true));
-        col.AddChild(MakeLabel($"时间：{slot.CreatedUtc.ToLocalTime():yyyy-MM-dd HH:mm}  ·  {slot.Files} 个文件（{AppStorage.FormatBytes(slot.TotalBytes)}）", 28, InkSecondary, wrap: true));
+        col.AddChild(MakeLabel($"时间：{slot.CreatedUtc.ToLocalTime():yyyy-MM-dd HH:mm}  ·  {BackupSummary(slot)}", 28, InkSecondary, wrap: true));
         col.AddChild(MakeLabel($"账号：{acctLabel}", 28, InkSecondary, wrap: true));
-        col.AddChild(MakeLabel($"范围：{scopeLabel}", 28, Emerald, bold: true, wrap: true));
+        col.AddChild(MakeLabel(scopeLabel, 30, Amber, bold: true, wrap: true));
         detailBox.AddChild(col);
         _sheetContent.AddChild(detailBox);
 
-        _sheetContent.AddChild(MakeShieldNote("当前现用存档会先备份至最新历史槽位，原快照在满 10 份时亦受保护。"));
+        _sheetContent.AddChild(MakeShieldNote("恢复前会自动备份当前进度，可在「备份与恢复」中找回。"));
         _sheetContent.AddChild(MakeSheetPrimaryButton("备份当前进度并恢复",
             () => _launcher.HallRestoreBackupAsync(appId, slot).FireAndForget("Restore backup")));
         _sheetContent.AddChild(MakeSheetCancelTextButton("返回备份列表", () => OpenBackupsSheet(appId, allBackups)));
@@ -4307,7 +4412,7 @@ public sealed partial class SteaMuxHall : Control
         string formatHint = appId switch
         {
             413150 => "选择从电脑 Steam 目录打包的《星露谷物语》ZIP 压缩包（含 Stardew Valley.dll 与 Content 资源目录）。",
-            1942280 => "选择从电脑 Steam 目录打包的《土豆兄弟》ZIP 压缩包（含 Brotato.pck，若包含 DLC 扩展包将自动一并合入）。",
+            1942280 => "请选择电脑上《土豆兄弟》的游戏目录 ZIP 压缩包。\n需包含 Brotato.pck。包内的 DLC 会一起导入。",
             _ => "选择从电脑 Steam 目录打包的正版《杀戮尖塔 2》完整游戏目录 ZIP 压缩包，校验通过后自动完成移动端转码。",
         };
         _sheetContent.AddChild(MakeSheetHeader("导入游戏文件", formatHint));
@@ -4322,7 +4427,7 @@ public sealed partial class SteaMuxHall : Control
     {
         ClearChildren(_sheetContent);
         var game = SteaMuxCatalog.Find(inspection.AppId);
-        _sheetContent.AddChild(MakeSheetHeader("导入这份存档？", $"《{game.TitleZh}》 · 未包含在压缩包内的档位与模组配置将完整保留。"));
+        _sheetContent.AddChild(MakeSheetHeader("导入这份存档？", $"《{game.TitleZh}》 · 请核对将被替换的存档类型。"));
 
         var infoBox = new PanelContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
         infoBox.AddThemeStyleboxOverride("panel", Box(BgSheetCard, BorderSheet, 2, 26, 28, 22));
@@ -4347,7 +4452,9 @@ public sealed partial class SteaMuxHall : Control
         infoBox.AddChild(col);
         _sheetContent.AddChild(infoBox);
 
-        _sheetContent.AddChild(MakeShieldNote("先自动备份当前手机进度，备份成功后再原子替换所选范围。"));
+        if (inspection.HasStandard || inspection.HasModded)
+            _sheetContent.AddChild(MakeLabel("按存档类型整体替换。该类型下未打包的本机档位也会被移除。", 28, Amber, wrap: true));
+        _sheetContent.AddChild(MakeShieldNote("如有本机存档，将先自动备份再导入。"));
         _sheetContent.AddChild(MakeSheetPrimaryButton("备份并导入",
             () => _launcher.HallConfirmSaveZipImportAsync(inspection).FireAndForget("Confirm save zip")));
         _sheetContent.AddChild(MakeSheetCancelTextButton("取消", () =>
@@ -4799,11 +4906,21 @@ public sealed partial class SteaMuxHall : Control
                 _authUserEdit.Text = "stardew_cn";
                 _authUserEdit.GrabFocus();
             }
-            OS.SetEnvironment("STEAMUX_TEST_KEYBOARD_FRACTION", "0.42");
-            UpdateSheetKeyboardLayout(force: true);
-            await CaptureAsync("04b-steam-login-chinese-keyboard.png");
-            OS.SetEnvironment("STEAMUX_TEST_KEYBOARD_FRACTION", "");
-            UpdateSheetKeyboardLayout(force: true);
+            const string keyboardKey = "STEAMUX_TEST_KEYBOARD_FRACTION";
+            string? previousKeyboard = System.Environment.GetEnvironmentVariable(keyboardKey);
+            try
+            {
+                System.Environment.SetEnvironmentVariable(keyboardKey, "0.42");
+                UpdateSheetKeyboardLayout(force: true);
+                await CaptureAsync("04b-steam-login-chinese-keyboard.png");
+                if (Math.Abs(AppAbout.KeyboardBottomFraction() - 0.42) > 0.001)
+                    throw new InvalidOperationException("The keyboard preview did not engage.");
+            }
+            finally
+            {
+                System.Environment.SetEnvironmentVariable(keyboardKey, previousKeyboard);
+                UpdateSheetKeyboardLayout(force: true);
+            }
 
             // 04c: Steam Network Pre-check Unreachable Warning Proof
             System.Environment.SetEnvironmentVariable("STEAMUX_TEST_FORCE_ROUTE_STATE", "unreachable");
@@ -4821,9 +4938,15 @@ public sealed partial class SteaMuxHall : Control
             await CaptureAsync("05-inline-download-progress.png");
             _tourPreparingEffects = true;
             Rebuild();
-            UpdateDownloadUiOnly(0.918, "正在准备画面特效", "第 14 / 158 批 · 减少首次战斗时的卡顿");
+            SetPreparingEffects(true);
+            UpdateDownloadUiOnly(0.918, "正在准备画面特效", "第 14 / 158 批 · 准备期间暂时无法操作");
             await CaptureAsync("05b-inline-effects.png");
             GD.Print($"SteaMux tour: visible inline setup = {CanShowInlineSetup}");
+            if (_floatingBackLayer.Visible || _detailActions?.ProcessMode != ProcessModeEnum.Disabled)
+                throw new InvalidOperationException("Controls incorrectly enabled while preparing effects");
+            SetPreparingEffects(false);
+            if (!_floatingBackLayer.Visible || _detailActions?.ProcessMode != ProcessModeEnum.Inherit)
+                throw new InvalidOperationException("Controls still blocked after preparing effects");
             _tourPreparingEffects = false;
             _tourPreviewDownloading = false;
             Rebuild();
@@ -4925,6 +5048,20 @@ public sealed partial class SteaMuxHall : Control
             _screen = HallScreen.ModConfig;
             Rebuild();
             await CaptureAsync("09-mod-config.png");
+            // Demonstrate actual last-launch states in the isolated tour profile only.
+            new ModStartRecord(now, true, [
+                new ModStartResult("damage_meter", "伤害统计", ModStartState.Loaded),
+                new ModStartResult("card_preview_plus", "卡牌预览增强", ModStartState.Failed, "游戏版本不兼容"),
+            ]).Write(_launcher.ActiveLauncherFolder);
+            Rebuild();
+            await CaptureAsync("09b-mod-results.png");
+            var exampleMods = _launcher.HallReadUnifiedMods(2868840).Items;
+            if (!exampleMods.Any(m => m.LoadStatus?.Text == "上次启动已加载") ||
+                !exampleMods.Any(m => m.LoadStatus is { Warning: true } outcome && outcome.Text.Contains("上次加载失败")))
+                throw new InvalidOperationException("The mods page dropped the launch record.");
+            ConfirmRemoveMod(2868840, exampleMods[0]);
+            await CaptureAsync("09c-confirm-removal.png");
+            CloseSheet();
 
             // 10 & 11: Browse Mods — Steam Workshop (Spire 2) & In-App Nexus Mods (Stardew Valley)
             uint nowSec = (uint)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -4947,6 +5084,15 @@ public sealed partial class SteaMuxHall : Control
             _screen = HallScreen.BrowseMods;
             Rebuild();
             await CaptureAsync("10-browse-mods.png");
+            var mainItem = _workshopItems[2];
+            OpenWorkshopModDetailSheet(2868840, mainItem, [mainItem]);
+            await CaptureAsync("10b-no-prerequisites.png");
+            var needsMods = mainItem with { Required = [3001, 3002] };
+            OpenWorkshopModDetailSheet(2868840, needsMods, [_workshopItems[0], _workshopItems[1], needsMods]);
+            await CaptureAsync("10c-prerequisites.png");
+            OpenWorkshopModDetailSheet(2868840, mainItem, chain: null);
+            await CaptureAsync("10d-unavailable.png");
+            CloseSheet();
 
             // 11b: Stardew Valley Uninstalled Game Detail Proof (NO 一键更新 row, pinned < 游戏库, non-blocking pill toast!)
             _selectedAppId = 413150;
@@ -4972,7 +5118,7 @@ public sealed partial class SteaMuxHall : Control
             Rebuild();
             await CaptureAsync("11-browse-mods-nexus.png");
 
-            // 12: One-Tap Scoped Update Sheet (over INSTALLED STS2 GameDetail, with honest '预计 96 MB'!)
+            // 12: The download size is unknown until Steam supplies the transfer plan.
             _selectedAppId = 2868840;
             _screen = HallScreen.GameDetail;
             Rebuild();
@@ -4986,7 +5132,7 @@ public sealed partial class SteaMuxHall : Control
                 GameHasUpdate: true,
                 CurrentGameVersion: "v0.115.0",
                 TargetGameVersion: "v0.116.0",
-                EstimatedGameBytes: 96L << 20,
+                EstimatedGameBytes: 0,
                 TargetGameBuild: new BranchBuild("public", 18000000, 1),
                 PendingDlcChanges: 0,
                 ModUpdates: mockUpdates,
@@ -5057,6 +5203,24 @@ public sealed partial class SteaMuxHall : Control
             OpenSelfUpdateSheet(triggerFreshCheck: false);
             await CaptureAsync("19-self-update-sheet.png");
             CloseSheet();
+            // Exercise only the renderer. These examples never mutate verified updater state or install anything.
+            _tourVersionLabel = UpdateAction("ready", false);
+            Rebuild();
+            RenderVersionResult("ready", false, "1.0.2", "1.0.2", CloseSheet);
+            await CaptureAsync("19b-current.png");
+            CloseSheet();
+            _tourVersionLabel = UpdateAction("ready", true);
+            Rebuild();
+            RenderVersionResult("ready", true, "1.0.2", "1.0.3", CloseSheet);
+            await CaptureAsync("19c-available.png");
+            CloseSheet();
+            _tourVersionLabel = UpdateAction("error", false);
+            Rebuild();
+            RenderVersionResult("error", false, "1.0.2", "", CloseSheet);
+            await CaptureAsync("19d-retry.png");
+            CloseSheet();
+            _tourVersionLabel = null;
+            Rebuild();
 
             // 20: Landscape In-Game Direct-Touch & Safe-Area Reference Spec (1600x740 Annotated PNG)
             await CaptureLandscapeTouchReferenceAsync(System.IO.Path.Combine(tourDir, "20-in-game-touch-reference.png"));
@@ -5072,6 +5236,7 @@ public sealed partial class SteaMuxHall : Control
         }
         finally
         {
+            _tourVersionLabel = null;
             try { _launcher?.DisableTourSandbox(); } catch { }
             try { if (System.IO.Directory.Exists(sandboxRoot)) System.IO.Directory.Delete(sandboxRoot, recursive: true); } catch { }
         }

@@ -172,6 +172,24 @@ public sealed class SaveBackupStoreTests : IDisposable
         Assert.Equal("20261129T160000Z-before-restore", restored.SafetyBackupId);
     }
 
+    [Theory]
+    [InlineData(true, 2, 24)]
+    [InlineData(false, 1, 11)]
+    public void CombinedSummaryCountsModdedProfilesWithoutSidecarsOrDeviceFiles(bool includeStandard, int files, long bytes)
+    {
+        if (!includeStandard)
+            File.Delete(Path.Combine(_sandbox, $"steam/{Account}/profile1/saves/progress.save"));
+        Put($"steam/{Account}/modded/mod_cfg.json", "local mod config");
+        Put($"steam/{Account}/modded/profile1/saves/progress.save.backup", "previous");
+        var created = _backups.CreateManualBackup(Account, new DateTime(2026, 11, 29, 15, 0, 0, DateTimeKind.Utc));
+        Assert.NotNull(created);
+        Assert.Equal(files, created.CombinedSaveFiles);
+        Assert.Equal(bytes, created.CombinedSaveBytes);
+        Assert.Equal(includeStandard ? 1 : 0, created.Files);
+        Assert.Equal(created, Assert.Single(_backups.List(Account)));
+        Assert.Equal("local mod config", Read($"save-backups/{created.Id}/steam/{Account}/modded/mod_cfg.json"));
+    }
+
     [Fact]
     public void ManualBackupReturnsNullWhenOnlyDeviceSettingsExist()
     {
@@ -194,6 +212,8 @@ public sealed class SaveBackupStoreTests : IDisposable
         Assert.Equal(backupId, own[0].Id);
         Assert.Equal(SaveBackupKind.BeforeModdedSync, own[0].Kind);
         Assert.True(own[0].HasModded);
+        Assert.Equal(1, own[0].CombinedSaveFiles);
+        Assert.Equal(11, own[0].CombinedSaveBytes);
 
         Assert.Empty(_backups.List(OtherAccount));
         Assert.Throws<FileNotFoundException>(() => _backups.Restore(OtherAccount, backupId, new DateTime(2026, 11, 3, 3, 0, 0, DateTimeKind.Utc)));
@@ -289,6 +309,7 @@ public sealed class SaveBackupStoreTests : IDisposable
             Assert.Single(listed);
             Assert.Equal(manual.Id, listed[0].Id);
             Assert.Equal(1, listed[0].Files);
+            Assert.Equal(2, listed[0].CombinedSaveFiles);
 
             var restored = _backups.Restore(Account, manual.Id, new DateTime(2026, 11, 29, 16, 0, 0, DateTimeKind.Utc));
             Assert.Equal(1, restored.FilesRestored);
@@ -316,6 +337,29 @@ public sealed class SaveBackupStoreTests : IDisposable
         Assert.Equal("nested pre-cloud progress", Read($"steam/{Account}/profile1/saves/progress.save"));
         Assert.Equal("current settings", Read($"steam/{Account}/settings.save"));
         Assert.False(Directory.Exists(Path.Combine(_sandbox, $"steam/{Account}/steam")));
+    }
+
+    [Fact]
+    public void DeleteAllForAccountRemovesEverySnapshotKindWithoutTouchingOtherAccounts()
+    {
+        var manualA = _backups.CreateManualBackup(Account, new DateTime(2026, 11, 29, 15, 0, 0, DateTimeKind.Utc));
+        Assert.NotNull(manualA);
+        Put($"save-backups/20261129T151000Z-steam-cloud/manifest.json", $"{{\"account\":\"{Account}\"}}");
+        Put($"save-backups/20261129T151000Z-steam-cloud/files/profile1/saves/progress.save", "cloud copy A");
+        Put($"save-backups/20261129T152000Z-manual/steam/{OtherAccount}/profile1/saves/progress.save", "manual B");
+        Put($"save-backups/20261129T152000Z-manual/steam/{Account}/profile1/saves/progress.save", "shared dir A");
+        Put($"save-backups/20261129T153000Z-steam-cloud/manifest.json", $"{{\"account\":\"{OtherAccount}\"}}");
+        Put($"save-backups/20261129T153000Z-steam-cloud/files/profile1/saves/progress.save", "cloud copy B");
+
+        Assert.Equal(3, _backups.List(Account).Count);
+        Assert.Equal(2, _backups.List(OtherAccount).Count);
+
+        long freed = _backups.DeleteAllForAccount(Account);
+        Assert.True(freed > 0);
+        Assert.Empty(_backups.List(Account));
+        Assert.Equal(2, _backups.List(OtherAccount).Count);
+        Assert.Equal("manual B", Read($"save-backups/20261129T152000Z-manual/steam/{OtherAccount}/profile1/saves/progress.save"));
+        Assert.Equal("cloud copy B", Read($"save-backups/20261129T153000Z-steam-cloud/files/profile1/saves/progress.save"));
     }
 
     private void CreateSwitchBackup(string id, string account, string progress)

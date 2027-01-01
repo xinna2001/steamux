@@ -52,7 +52,8 @@ public sealed record SteaMuxUnifiedModItem(
     bool On,
     string? IssueWarning,
     ulong? WorkshopItemId,
-    int? NexusModId = null);
+    int? NexusModId = null,
+    HallModStatus? LoadStatus = null);
 
 public sealed record SteaMuxBackupSlot(
     string Id,
@@ -321,7 +322,7 @@ public sealed class SteaMuxMultiGameManager
         return (gameMod, saveBak);
     }
 
-    public (long GameBytes, long ModBytes, long SaveBytes) MeasureAppStorageBytes(uint appId)
+    public (long GameBytes, long ModBytes, long SaveBytes) MeasureAppStorageBytes(uint appId, string? targetAccountKey = null)
     {
         RecoverInterruptedDepotSwap(appId);
         string appDir = GetGameRoot(appId);
@@ -330,9 +331,23 @@ public sealed class SteaMuxMultiGameManager
                        + SumDirectoryBytes(System.IO.Path.Combine(appDir, "depot.staging"))
                        + SumDirectoryBytes(System.IO.Path.Combine(appDir, "depot.rollback"));
         long modBytes = SumDirectoryBytes(System.IO.Path.Combine(appDir, "mods"));
-        long saveBytes = SumDirectoryBytes(System.IO.Path.Combine(appDir, "accounts"))
-                       + SumDirectoryBytes(System.IO.Path.Combine(appDir, "saves"))
-                       + SumDirectoryBytes(System.IO.Path.Combine(appDir, "backups"));
+        long saveBytes;
+        if (!string.IsNullOrWhiteSpace(targetAccountKey))
+        {
+            string acct = SanitizeAccountKey(targetAccountKey);
+            saveBytes = SumDirectoryBytes(System.IO.Path.Combine(appDir, "accounts", acct));
+            if (acct == "local")
+            {
+                saveBytes += SumDirectoryBytes(System.IO.Path.Combine(appDir, "saves"))
+                           + SumDirectoryBytes(System.IO.Path.Combine(appDir, "backups"));
+            }
+        }
+        else
+        {
+            saveBytes = SumDirectoryBytes(System.IO.Path.Combine(appDir, "accounts"))
+                      + SumDirectoryBytes(System.IO.Path.Combine(appDir, "saves"))
+                      + SumDirectoryBytes(System.IO.Path.Combine(appDir, "backups"));
+        }
         return (gameBytes, modBytes, saveBytes);
     }
 
@@ -402,17 +417,25 @@ public sealed class SteaMuxMultiGameManager
     }
 
     /// <summary>
-    /// Deletes local saves and backup snapshots for the currently active account of <paramref name="appId"/> only when explicitly confirmed.
+    /// Deletes local saves and backup snapshots ONLY for the explicitly pinned <paramref name="expectedAccountKey"/>,
+    /// failing closed if the active account changed or is unverified.
     /// </summary>
-    public long DeleteLocalSavesForCurrentAccount(uint appId)
+    public long DeleteLocalSavesForAccountVerified(uint appId, string expectedAccountKey)
     {
-        string acct = SanitizeAccountKey(_currentAccountKey);
-        string acctRoot = System.IO.Path.Combine(GetGameRoot(appId), "accounts", acct);
+        if (string.IsNullOrWhiteSpace(expectedAccountKey))
+            throw new System.IO.IOException("未提供经过确认的账号标识，已中止删除存档。");
+
+        string pinned = SanitizeAccountKey(expectedAccountKey);
+        string active = SanitizeAccountKey(_currentAccountKey);
+        if (!string.Equals(active, pinned, StringComparison.Ordinal))
+            throw new System.IO.IOException("当前账号状态已变更，已中止删除存档以保护数据。");
+
+        string acctRoot = System.IO.Path.Combine(GetGameRoot(appId), "accounts", pinned);
         long freed = SumDirectoryBytes(acctRoot);
         if (System.IO.Directory.Exists(acctRoot))
             System.IO.Directory.Delete(acctRoot, recursive: true);
 
-        if (acct == "local")
+        if (pinned == "local")
         {
             string legacySaves = System.IO.Path.Combine(GetGameRoot(appId), "saves");
             string legacyBackups = System.IO.Path.Combine(GetGameRoot(appId), "backups");
@@ -2208,7 +2231,7 @@ public sealed class SteaMuxMultiGameManager
             GameHasUpdate: gameHasUpdate,
             CurrentGameVersion: curVer,
             TargetGameVersion: targetVer,
-            EstimatedGameBytes: meta?.TotalBytes > 0 ? Math.Max(12L << 20, meta.TotalBytes / 5) : 0,
+            EstimatedGameBytes: 0, // The installed size is not a measurement of the next transfer.
             TargetGameBuild: latestBuild,
             PendingDlcChanges: dlcDiffs,
             ModUpdates: modUpdates);

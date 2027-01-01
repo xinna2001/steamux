@@ -21,6 +21,7 @@ public partial class Launcher
     // Mods added, deleted or switched since this launch's preparation: Play prepares them again, or the next launch does when it cannot.
     private readonly HashSet<string> _modsChanged = new(StringComparer.Ordinal);
     private bool _modsSwitchChanged;
+    private bool _skipModsThisStart;
     private static string ModInputs => ProjectSettings.GlobalizePath("user://" + ModPackageImport.FolderName);
 
     private const string PreparingModChanges = "正在应用模组配置";
@@ -59,25 +60,34 @@ public partial class Launcher
     private async Task<string> ModsForThisStartAsync()
     {
         string choice = OS.GetEnvironment("STS2_MODS");
-        if (choice != "1" || ModStartRecord.Read(LauncherFolder)?.StopSummary is not { } stopped) return choice;
-        bool withoutMods = await AskModAsync(stopped + " Play this time without mods? Your mods stay installed and the Mods screen says what each one did.",
-            "Play without mods", "Play with mods", canGoBack: false);
+        if (choice != "1" || ModStartRecord.Read(LauncherFolder) is not { ReachedMenu: false } previous) return choice;
+        bool legacy = OS.GetEnvironment("STS2_AUTO_TAP").Length > 0;
+        string detail = previous.StoppedIn is { } id
+            ? $"上次启动在加载「{id}」时中断。" : "上次启动未能进入主菜单。";
+        bool withoutMods = await AskModAsync(detail + "可暂时跳过模组，安装文件和已保存的开关都会保留。",
+            legacy ? "Play without mods" : "本次跳过模组", legacy ? "Play with mods" : "仍然加载模组", canGoBack: false);
+        _skipModsThisStart = withoutMods;
         GD.Print($"Last start with mods stopped before the main menu; this start is {(withoutMods ? "without" : "with")} mods.");
-        _view.ShowWorking("Preparing the game...");
+        _view.ShowWorking("正在准备游戏");
         return withoutMods ? "0" : choice;
     }
 
     /// <summary>Prepares the mod changes saved before Play, so the game starts with them. False when it is not to start; the screen says why.</summary>
     private async Task<bool> ApplyModChangesAsync()
     {
-        if (!ModChangesPending) return true;
-        ModLaunchSettings.Capture(LauncherFolder);
-        OS.SetEnvironment("STS2_MODS", ModLaunchSettings.Enabled ? "1" : "0");
+        if (!ModChangesPending && _modRefusal == null) return true;
+        if (_modsSwitchChanged)
+        {
+            ModLaunchSettings.Capture(LauncherFolder);
+            OS.SetEnvironment("STS2_MODS", ModLaunchSettings.Enabled ? "1" : "0");
+            _skipModsThisStart = false;
+        }
+        GD.Print($"Preparing mod changes at Play: mods {(ModLaunchSettings.Enabled ? "on" : "off")}; game assembly: {ModLaunchSettings.AssemblyFile}.");
+        _view.ShowProgress(PreparingModChanges, -1);
+        if (!await PrepareForThisLaunchAsync()) return false;
         _modsChanged.Clear();
         _modsSwitchChanged = false;
-        GD.Print($"Mod changes prepared at Play: mods {(ModLaunchSettings.Enabled ? "on" : "off")}; game assembly: {ModLaunchSettings.AssemblyFile}.");
-        _view.ShowProgress(PreparingModChanges, -1);
-        return await PrepareForThisLaunchAsync();
+        return true;
     }
 
     /// <summary>

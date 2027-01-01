@@ -54,6 +54,12 @@ public sealed record SteaMuxStorageSnapshot(
     bool HasError,
     bool BackupExclusionVerified);
 
+public sealed record SteaMuxSaveDeleteTarget(
+    bool Verified,
+    string? AccountKey,
+    string DisplayLabel,
+    string? BlockReason);
+
 /// <summary>
 /// Connects the SteaMux Spatial Obsidian Hall to the real STS2Mobile engine (2868840),
 /// SteaMuxMultiGameManager (413150 Stardew Valley &amp; 1942280 Brotato + automatic Multi-DLC merger),
@@ -77,7 +83,6 @@ public partial class Launcher
     private TaskCompletionSource<string>? _hallGuardCodeWait;
     private uint? _hallDownloadingAppId;
     private readonly HashSet<uint> _failedDownloadApps = [];
-    private readonly ConcurrentDictionary<uint, int> _lastCheckedUpdateCountByApp = new();
     private double _hallDownloadFraction;
     private string _hallDownloadTitle = "";
     private string _hallDownloadDetail = "";
@@ -125,8 +130,6 @@ public partial class Launcher
             : (_login?.PersistenceState ?? SteamAuthPersistenceState.SignedOut);
     internal bool HallIsAuthInFlight => _hallAuthCts != null;
     internal bool HallDidDownloadFail(uint appId) => _failedDownloadApps.Contains(appId);
-    internal int? HallLastCheckedUpdateCount(uint appId) =>
-        _lastCheckedUpdateCountByApp.TryGetValue(appId, out int count) ? count : null;
     internal string? HallAccountName => _tourSandboxAccountName ?? (_login?.HasStoredCredentials == true ? _login.AccountName : null);
     internal string HallPersonaName => _tourSandboxAccountName ?? (_login?.HasStoredCredentials == true ? _login.PlayerName : "未登录");
     internal bool HallTokenLockEnabled => _login?.HasStoredCredentials == true && _login.LockToken;
@@ -168,7 +171,6 @@ public partial class Launcher
             CurrentAccountKey = SteaMuxMultiGameManager.SanitizeAccountKey(accountId ?? accountName ?? "local"),
         };
         _hallNexus.SetTourSandbox(_tourSandboxLauncherFolder, tourUser: null);
-        _lastCheckedUpdateCountByApp.Clear();
         _saveSnapshotCache.Clear();
         InvalidateHallDiskCaches();
     }
@@ -181,7 +183,6 @@ public partial class Launcher
         _tourSandboxAccountName = null;
         _tourMultiGames = null;
         _hallNexus.SetTourSandbox(null);
-        _lastCheckedUpdateCountByApp.Clear();
         _saveSnapshotCache.Clear();
         SyncHallAccountContext(clearTransientCaches: true);
     }
@@ -334,8 +335,11 @@ public partial class Launcher
                 string ver = isWs && ws != null
                     ? DateTimeOffset.FromUnixTimeSeconds(ws.Updated).ToLocalTime().ToString("MM-dd 更新", CultureInfo.InvariantCulture)
                     : (!string.IsNullOrWhiteSpace(mVer) ? "v" + mVer.TrimStart('v', 'V') : i.Id);
-                string? warn = i.Issues.Count > 0 ? i.Issues[0].Text : null;
-                return new SteaMuxUnifiedModItem(i.Id, i.Name, src, ver, i.On, warn, isWs ? ws?.Item : null);
+                var status = _skipModsThisStart && i.On && masterEnabled
+                    ? new HallModStatus("本次已选择跳过模组", false)
+                    : HallModStatus.Describe(i, masterEnabled, _modsSwitchChanged || _modsChanged.Contains(i.Id), lastStart);
+                return new SteaMuxUnifiedModItem(i.Id, i.Name, src, ver, i.On, status.Warning ? status.Text : null,
+                    isWs ? ws?.Item : null, LoadStatus: status);
             }).ToList();
 
             return (mapped.Count(m => m.On), mapped.Count, mapped);
@@ -688,7 +692,8 @@ public partial class Launcher
         try
         {
             ModLaunchSettings.Write(ActiveLauncherFolder, next);
-            _modsSwitchChanged = true;
+            _modsSwitchChanged = next != ModLaunchSettings.Enabled;
+            _skipModsThisStart = false;
             InvalidateHallDiskCaches();
             RefreshHall(next ? "已开启 Mod 模式（启动游戏时自动加载）" : "已切回原版模式（触控适配依然生效）");
         }
@@ -731,19 +736,22 @@ public partial class Launcher
         {
             var selection = ModSelectionSettings.Read(ActiveLauncherFolder);
             bool on = !selection.IsEnabled(id);
-            selection.WithEnabled(id, on).Write(ActiveLauncherFolder);
-            if (on) GameModList.EnsureEnabledInGame(ActiveUserRoot, ActiveAccountId, [id]);
-            _modsChanged.Add(id);
+            var next = selection.WithEnabled(id, on);
             if (on && _noGameReason == null && _tourSandboxUserRoot == null)
             {
                 string game = GamePreparation.GameFolderOnDisk;
-                string? refusal = await Task.Run(() => GameAssemblyPreparation.ForApp(game, includeImportedMods: true, selection: selection).CheckMods());
+                string? refusal = await Task.Run(() => GameAssemblyPreparation.ForApp(game, includeImportedMods: true, selection: next).CheckMods());
                 if (refusal != null)
                 {
-                    RefreshHall(refusal, isError: true);
+                    RefreshHall("未开启模组 · " + refusal, isError: true);
                     return;
                 }
             }
+            next.Write(ActiveLauncherFolder);
+            if (on)
+                GameModList.EnsureEnabledInGame(ActiveUserRoot, ActiveAccountId, [id]);
+            _modsChanged.Add(id);
+            InvalidateHallDiskCaches();
             RefreshHall();
         }
         catch (Exception error)
@@ -760,7 +768,6 @@ public partial class Launcher
             try
             {
                 await Task.Run(() => MultiGames.DeleteSingleMod(appId, id));
-                _lastCheckedUpdateCountByApp.TryRemove(appId, out _);
                 InvalidateHallDiskCaches();
                 RefreshHall("已移除 Mod：" + id);
             }
@@ -780,7 +787,6 @@ public partial class Launcher
             await Task.Run(() => ModPackageImport.Delete(inputs, id));
             ModSelectionSettings.Read(ActiveLauncherFolder).Removed(id).Write(ActiveLauncherFolder);
             _modsChanged.Add(id);
-            _lastCheckedUpdateCountByApp.TryRemove(2868840, out _);
             InvalidateHallDiskCaches();
             RefreshHall("已移除 Mod：" + id);
         }
@@ -791,28 +797,73 @@ public partial class Launcher
         finally { _modInstalling = false; }
     }
 
-    internal (long GameBytes, long ModBytes, long SaveBytes) HallMeasureSingleAppBytes(uint appId)
+    internal SteaMuxSaveDeleteTarget HallResolveSaveDeleteTarget(uint appId)
+    {
+        if (HallSteamPersistenceState == SteamAuthPersistenceState.TemporarilyLocked)
+        {
+            return new SteaMuxSaveDeleteTarget(
+                false,
+                null,
+                "钥匙串受锁保护",
+                "系统钥匙串当前受锁保护，无法确认账号身份，已禁止删除存档以防误删。");
+        }
+
+        if (HallIsSignedIn)
+        {
+            string? acctId = ActiveAccountId;
+            if (string.IsNullOrEmpty(acctId) || !acctId.All(char.IsAsciiDigit))
+            {
+                return new SteaMuxSaveDeleteTarget(
+                    false,
+                    null,
+                    "账号待核实",
+                    "当前无法核实已登录 Steam 账号的数字 ID，已禁止删除存档以保护数据。");
+            }
+            string label = !string.IsNullOrWhiteSpace(HallAccountName)
+                ? $"{HallAccountName} ({acctId})"
+                : $"SteamID {acctId}";
+            return new SteaMuxSaveDeleteTarget(true, acctId, label, null);
+        }
+
+        if (appId == 2868840)
+        {
+            return new SteaMuxSaveDeleteTarget(
+                false,
+                null,
+                "未登录 Steam",
+                "《杀戮尖塔 2》本机存档按 Steam 账号独立存放，未登录状态下无当前账号存档可删。");
+        }
+
+        return new SteaMuxSaveDeleteTarget(true, "local", "未登录访客槽位", null);
+    }
+
+    internal (long GameBytes, long ModBytes, long SaveBytes) HallMeasureSingleAppBytes(uint appId, string? targetSaveAccountKey = null)
     {
         if (appId != 2868840)
         {
             MultiGames.CurrentAccountKey = HallAccountKey;
-            return MultiGames.MeasureAppStorageBytes(appId);
+            return MultiGames.MeasureAppStorageBytes(appId, targetSaveAccountKey);
         }
 
         string gameDir = ActiveGameFolder.TrimEnd(System.IO.Path.DirectorySeparatorChar);
-        long gameBytes = StrictDirBytes(gameDir)
-                       + StrictDirBytes(gameDir + ".staging")
-                       + StrictDirBytes(gameDir + ".rollback")
-                       + StrictDirBytes(gameDir + GameInstaller.CheckSuffix);
-        long modBytes = StrictDirBytes(ActiveModInputs);
-        string userRoot = ActiveUserRoot;
-        string? acct = ActiveAccountId;
-        long saveBytes = !string.IsNullOrEmpty(acct) && acct.All(char.IsAsciiDigit)
-            ? StrictDirBytes(System.IO.Path.Combine(userRoot, "steam", acct))
-              + StrictDirBytes(System.IO.Path.Combine(userRoot, "save-backups", acct))
-            : StrictDirBytes(System.IO.Path.Combine(userRoot, "steam"))
-              + StrictDirBytes(System.IO.Path.Combine(userRoot, "save-backups"));
-        return (gameBytes, modBytes, saveBytes);
+        long gBytes = StrictDirBytes(gameDir)
+                    + StrictDirBytes(gameDir + ".staging")
+                    + StrictDirBytes(gameDir + ".rollback")
+                    + StrictDirBytes(gameDir + GameInstaller.CheckSuffix);
+        long mBytes = StrictDirBytes(ActiveModInputs);
+        long sBytes = 0;
+        string? acct = targetSaveAccountKey ?? ActiveAccountId;
+        if (!string.IsNullOrEmpty(acct) && acct.All(char.IsAsciiDigit))
+        {
+            string userRoot = ActiveUserRoot;
+            sBytes = StrictDirBytes(System.IO.Path.Combine(userRoot, "steam", acct));
+            try
+            {
+                sBytes += new SaveBackupStore(userRoot).List(acct).Sum(b => b.CombinedSaveBytes);
+            }
+            catch { }
+        }
+        return (gBytes, mBytes, sBytes);
     }
 
     internal async Task HallClearAllModsAsync(uint appId)
@@ -824,17 +875,18 @@ public partial class Launcher
         try
         {
             _hall?.CloseSheet();
-            _hall?.SetBusyOverlay("正在清空全部已安装模组...");
+            var entry = SteaMuxCatalog.Find(appId);
+            _hall?.SetBusyOverlay($"正在清空《{entry.TitleZh}》全部已安装 Mod...");
             if (appId != 2868840)
             {
                 var (removed, freed) = await Task.Run(() => MultiGames.ClearAllMods(appId), cts.Token);
-                _lastCheckedUpdateCountByApp.TryRemove(appId, out _);
+                _checkLabels.Remove(appId);
                 _hall?.SetBusyOverlay(null);
                 InvalidateHallDiskCaches();
                 await HallWarmCachesAsync();
                 RefreshHall(removed > 0
-                    ? $"已清空 {removed} 个 Mod，释放 {AppStorage.FormatBytes(freed)}（游戏与存档保留不变）"
-                    : "已重置模组目录（游戏与存档保留不变）");
+                    ? $"已清空 {removed} 个 Mod，释放 {AppStorage.FormatBytes(freed)}（游戏本体与存档保留不变）"
+                    : "已重置模组目录（游戏本体与存档保留不变）");
                 return;
             }
 
@@ -858,21 +910,22 @@ public partial class Launcher
                         System.IO.File.Delete(file);
                     }
                 }
-                new ModSelectionSettings().Write(launcherFolder);
+                ModSelectionSettings.Empty.Write(launcherFolder);
                 ModLaunchSettings.Write(launcherFolder, false);
                 return (count, bytes);
             }, cts.Token);
 
-            _modsSwitchChanged = true;
+            _modsSwitchChanged = ModLaunchSettings.Enabled;
+            _skipModsThisStart = false;
             _modsChanged.Clear();
             _modsChanged.Add("*");
-            _lastCheckedUpdateCountByApp.TryRemove(2868840, out _);
+            _checkLabels.Remove(2868840);
             _hall?.SetBusyOverlay(null);
             InvalidateHallDiskCaches();
             await HallWarmCachesAsync();
             RefreshHall(removedSpire > 0
-                ? $"已清空 {removedSpire} 个 Mod，释放 {AppStorage.FormatBytes(freedSpire)}（游戏与存档保留不变）"
-                : "已清空模组配置（游戏与存档保留不变）");
+                ? $"已清空 {removedSpire} 个 Mod，释放 {AppStorage.FormatBytes(freedSpire)}（游戏本体与存档保留不变）"
+                : "已清空模组配置（游戏本体与存档保留不变）");
         }
         catch (Exception error)
         {
@@ -887,9 +940,24 @@ public partial class Launcher
         }
     }
 
-    internal async Task HallUninstallGameAsync(uint appId, bool alsoClearMods, bool alsoDeleteSaves)
+    internal async Task HallUninstallGameAsync(
+        uint appId,
+        bool alsoClearMods,
+        bool alsoDeleteSaves,
+        string? confirmedSaveAccountKey)
     {
         if (_hallOp != null || _hallDownloadingAppId != null || _modInstalling) return;
+        if (alsoDeleteSaves)
+        {
+            var preCheck = HallResolveSaveDeleteTarget(appId);
+            if (!preCheck.Verified || string.IsNullOrEmpty(confirmedSaveAccountKey) ||
+                !string.Equals(preCheck.AccountKey, confirmedSaveAccountKey, StringComparison.Ordinal))
+            {
+                RefreshHall(preCheck.BlockReason ?? "当前账号状态已变更，已中止卸载与删档操作以保护数据。", isError: true);
+                return;
+            }
+        }
+
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
         _hallOp = cts;
         var entry = SteaMuxCatalog.Find(appId);
@@ -897,22 +965,40 @@ public partial class Launcher
         {
             _hall?.CloseSheet();
             _hall?.SetBusyOverlay($"正在清理《{entry.TitleZh}》本机空间...");
-            MultiGames.CurrentAccountKey = HallAccountKey;
             long totalFreed = 0;
 
             if (appId != 2868840)
             {
+                if (alsoDeleteSaves)
+                {
+                    var liveBefore = HallResolveSaveDeleteTarget(appId);
+                    if (!liveBefore.Verified || !string.Equals(liveBefore.AccountKey, confirmedSaveAccountKey, StringComparison.Ordinal))
+                        throw new System.IO.IOException(liveBefore.BlockReason ?? "当前账号已切换，已中止清理以保护数据。");
+                    MultiGames.CurrentAccountKey = confirmedSaveAccountKey!;
+                }
+                else
+                {
+                    MultiGames.CurrentAccountKey = HallAccountKey;
+                }
+
                 totalFreed = await Task.Run(() =>
                 {
+                    if (alsoDeleteSaves)
+                    {
+                        var liveInWorker = HallResolveSaveDeleteTarget(appId);
+                        if (!liveInWorker.Verified || !string.Equals(liveInWorker.AccountKey, confirmedSaveAccountKey, StringComparison.Ordinal))
+                            throw new System.IO.IOException(liveInWorker.BlockReason ?? "当前账号已切换，已中止删除存档以保护数据。");
+                        MultiGames.CurrentAccountKey = confirmedSaveAccountKey!;
+                    }
                     long f = MultiGames.UninstallGameFilesKeepSaves(appId);
                     if (alsoClearMods)
                         f += MultiGames.ClearAllMods(appId).FreedBytes;
                     if (alsoDeleteSaves)
-                        f += MultiGames.DeleteLocalSavesForCurrentAccount(appId);
+                        f += MultiGames.DeleteLocalSavesForAccountVerified(appId, confirmedSaveAccountKey!);
                     return f;
                 }, cts.Token);
                 _failedDownloadApps.Remove(appId);
-                _lastCheckedUpdateCountByApp.TryRemove(appId, out _);
+                _checkLabels.Remove(appId);
             }
             else
             {
@@ -920,11 +1006,21 @@ public partial class Launcher
                 string inputs = ActiveModInputs;
                 string launcherFolder = ActiveLauncherFolder;
                 string userRoot = ActiveUserRoot;
-                string? acct = ActiveAccountId;
                 bool isLiveInstaller = _tourSandboxUserRoot == null;
 
                 totalFreed = await Task.Run(() =>
                 {
+                    if (alsoDeleteSaves)
+                    {
+                        var liveInWorker = HallResolveSaveDeleteTarget(2868840);
+                        if (!liveInWorker.Verified || string.IsNullOrEmpty(confirmedSaveAccountKey) ||
+                            !confirmedSaveAccountKey.All(char.IsAsciiDigit) ||
+                            !string.Equals(liveInWorker.AccountKey, confirmedSaveAccountKey, StringComparison.Ordinal))
+                        {
+                            throw new System.IO.IOException(liveInWorker.BlockReason ?? "当前账号已切换，已中止删除存档以保护数据。");
+                        }
+                    }
+
                     long f = StrictDirBytes(gameDir)
                            + StrictDirBytes(gameDir + ".staging")
                            + StrictDirBytes(gameDir + ".rollback")
@@ -947,22 +1043,21 @@ public partial class Launcher
 
                     if (alsoClearMods)
                     {
+                        ModPackageImport.Recover(inputs);
                         f += StrictDirBytes(inputs);
                         if (System.IO.Directory.Exists(inputs))
                             System.IO.Directory.Delete(inputs, recursive: true);
-                        new ModSelectionSettings().Write(launcherFolder);
+                        ModSelectionSettings.Empty.Write(launcherFolder);
                         ModLaunchSettings.Write(launcherFolder, false);
                     }
 
-                    if (alsoDeleteSaves && !string.IsNullOrEmpty(acct) && acct.All(char.IsAsciiDigit))
+                    if (alsoDeleteSaves && !string.IsNullOrEmpty(confirmedSaveAccountKey) && confirmedSaveAccountKey.All(char.IsAsciiDigit))
                     {
-                        string steamAcct = System.IO.Path.Combine(userRoot, "steam", acct);
-                        string backupAcct = System.IO.Path.Combine(userRoot, "save-backups", acct);
-                        f += StrictDirBytes(steamAcct) + StrictDirBytes(backupAcct);
+                        string steamAcct = System.IO.Path.Combine(userRoot, "steam", confirmedSaveAccountKey);
+                        f += StrictDirBytes(steamAcct);
                         if (System.IO.Directory.Exists(steamAcct))
                             System.IO.Directory.Delete(steamAcct, recursive: true);
-                        if (System.IO.Directory.Exists(backupAcct))
-                            System.IO.Directory.Delete(backupAcct, recursive: true);
+                        f += new SaveBackupStore(userRoot).DeleteAllForAccount(confirmedSaveAccountKey);
                     }
                     return f;
                 }, cts.Token);
@@ -971,24 +1066,25 @@ public partial class Launcher
                 _modsPrepared = false;
                 if (alsoClearMods)
                 {
-                    _modsSwitchChanged = true;
+                    _modsSwitchChanged = ModLaunchSettings.Enabled;
+                    _skipModsThisStart = false;
                     _modsChanged.Clear();
                 }
                 _failedDownloadApps.Remove(2868840);
-                _lastCheckedUpdateCountByApp.TryRemove(2868840, out _);
+                _checkLabels.Remove(2868840);
             }
 
             _hall?.SetBusyOverlay(null);
             _saveSnapshotCache.Clear();
             InvalidateHallDiskCaches();
             await HallWarmCachesAsync();
-            string keepNote = alsoDeleteSaves ? "所选本机存档已一并清理" : "本机存档已完整保留";
+            string keepNote = alsoDeleteSaves ? "指定账号本机存档与快照已一并清理" : "本机存档与快照已完整保留";
             RefreshHall($"已卸载《{entry.TitleZh}》，释放 {AppStorage.FormatBytes(totalFreed)}（{keepNote}）");
         }
         catch (Exception error)
         {
             _hall?.SetBusyOverlay(null);
-            RefreshHall("卸载清理未完成：" + error.Message, isError: true);
+            RefreshHall("清理未完成：" + error.Message, isError: true);
         }
         finally
         {
@@ -1050,6 +1146,11 @@ public partial class Launcher
                 return;
             }
 
+            if (_modInstalling || _hallOp != null)
+            {
+                RefreshHall("当前操作完成后即可启动游戏");
+                return;
+            }
             if (ModChangesPending && ModChangesNeedReopen)
             {
                 ShowReopen(ModChangesReopen, openGameNext: true);
@@ -1317,7 +1418,8 @@ public partial class Launcher
     internal const string CancelledUpdateSentinel = "已取消下载";
 
     /// <summary>Runs Spire 2 (2868840) Steam depot download + ASTC texture conversion with in-place button progress (Screen 05).</summary>
-    internal async Task<string?> HallRunDownloadSpire2Async(bool autoEnterAfter, string? forceBranch = null, bool quietSuccess = false, bool allowInPlaceOverwriteWhenLowSpace = false)
+    internal async Task<string?> HallRunDownloadSpire2Async(bool autoEnterAfter, string? forceBranch = null, bool quietSuccess = false,
+        bool allowInPlaceOverwriteWhenLowSpace = false, string? modWarning = null)
     {
         if (_hallDownloadingAppId != null || _hallOp != null) return "当前已有下载任务进行中";
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
@@ -1493,7 +1595,7 @@ public partial class Launcher
             if (prepared.Status == PreparationStatus.Prepared)
             {
                 UpdateInlineProgress(TexturesEnd, "正在检查游戏文件", "检查完成后将准备画面特效");
-                bool mounted = await FinishSetupAsync(continueDownload: true);
+                bool mounted = await FinishSetupAsync(continueDownload: true, modWarning: modWarning);
                 if (!mounted)
                 {
                     _hallDownloadingAppId = null;
@@ -2180,7 +2282,7 @@ public partial class Launcher
                 _modsSwitchChanged = true;
                 _modsChanged.UnionWith(result.Ids);
                 InvalidateHallDiskCaches();
-                RefreshHall($"已安装并启用 Mod：{string.Join(", ", result.Ids)}");
+                RefreshHall(HallModInstallSummary(result.Ids, "已导入"));
             }
             else
             {
@@ -2447,7 +2549,7 @@ public partial class Launcher
             InvalidateHallDiskCaches();
             var updated = await HallLoadBackupsAsync(2868840);
             _hall?.OpenBackupsSheet(2868840, updated);
-            _hall?.ShowBannerToast($"已备份当前进度（{entry.Files} 个文件）", false);
+            _hall?.ShowBannerToast($"已备份当前进度（{entry.CombinedSaveFiles} 个存档文件）", false);
         }
         catch (Exception error)
         {
@@ -2604,8 +2706,10 @@ public partial class Launcher
             reqAccountKey = HallAccountKey;
 
             var client = new WorkshopClient(_login.Connection, appId);
+            string inputs = ActiveModInputs;
+            string folder = ActiveLauncherFolder;
             HashSet<ulong> installedSet = appId == 2868840
-                ? WorkshopItemsHere()
+                ? await Task.Run(() => ModLibrary.CompleteWorkshopItems(inputs, ModSelectionSettings.Read(folder)), cts.Token)
                 : MultiGames.ReadMods(appId).WorkshopIds;
 
             string trimmedQuery = (query ?? "").Trim();
@@ -2648,7 +2752,7 @@ public partial class Launcher
 
     internal async Task HallOpenWorkshopModDetailAsync(uint appId, WorkshopItem previewItem)
     {
-        _hall?.OpenWorkshopModDetailSheet(appId, previewItem, chain: null, loadingDetails: true);
+        _hall?.OpenWorkshopModDetailSheet(appId, previewItem, chain: null, loadingDetails: HallIsSignedIn);
         if (!HallIsSignedIn) return;
 
         try { _hallModDetailCts?.Cancel(); } catch { }
@@ -2659,22 +2763,34 @@ public partial class Launcher
             await _login.ConnectAndVerifyAppAsync(appId, cts.Token);
             var client = new WorkshopClient(_login.Connection, appId);
             var chain = await OffMainThread(() => client.GetRichDetailsWithRequiredAsync(previewItem.Id), cts.Token);
-            if (!cts.IsCancellationRequested && chain.Count > 0)
-            {
-                _hall?.UpdateWorkshopModDetailSheetIfOpen(appId, previewItem.Id, chain[^1], chain);
-            }
+            if (!cts.IsCancellationRequested)
+                _hall?.UpdateWorkshopModDetailSheetIfOpen(appId, previewItem.Id,
+                    chain.Count > 0 ? chain[^1] : previewItem, chain.Count > 0 ? chain : null);
         }
         catch (OperationCanceledException) { }
         catch
         {
             if (!cts.IsCancellationRequested)
-                _hall?.UpdateWorkshopModDetailSheetIfOpen(appId, previewItem.Id, previewItem, [previewItem]);
+                _hall?.UpdateWorkshopModDetailSheetIfOpen(appId, previewItem.Id, previewItem, null);
         }
         finally
         {
             if (ReferenceEquals(_hallModDetailCts, cts))
                 _hallModDetailCts = null;
         }
+    }
+
+    private string HallModInstallSummary(IReadOnlyList<string> added, string prefix)
+    {
+        var ids = added.ToHashSet(StringComparer.Ordinal);
+        var installed = HallReadUnifiedMods(2868840).Items.Where(m => ids.Contains(m.Id)).ToArray();
+        if (installed.Length != ids.Count) return prefix + " · 请在 Mod 配置中核对文件";
+        if (_skipModsThisStart && !_modsSwitchChanged) return prefix + " · 本次启动已选择跳过模组";
+        if (installed.FirstOrDefault(m => m.LoadStatus?.Warning == true)?.LoadStatus is { } warning)
+            return prefix + " · " + warning.Text;
+        if (!HallModsMasterEnabled(2868840)) return prefix + " · 模组总开关已关闭";
+        if (installed.Any(m => !m.On)) return prefix + " · 已保留关闭的模组，请查看 Mod 配置";
+        return prefix + " · 下次启动游戏时加载";
     }
 
     internal async Task HallInstallWorkshopItemAsync(uint appId, ulong itemId)
@@ -2684,7 +2800,7 @@ public partial class Launcher
             _hall?.OpenSteamLoginPromptSheet(appId);
             return;
         }
-        if (_hallOp != null) return;
+        if (_hallOp != null || _modInstalling) return;
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
         _hallOp = cts;
         try
@@ -2739,7 +2855,9 @@ public partial class Launcher
             var client = new WorkshopClient(_login.Connection, SteamApp.Id);
             var chain = await OffMainThread(() => client.WithRequiredAsync(itemId), ct);
             var app = await WorkshopAppAsync(ct);
-            var here = WorkshopItemsHere();
+            string inputs = ActiveModInputs;
+            var saved = ModSelectionSettings.Read(ActiveLauncherFolder);
+            var here = await Task.Run(() => ModLibrary.CompleteWorkshopItems(inputs, saved), ct);
             var (branch, branchName) = GameBranch();
             var plan = WorkshopDownloadPlan.For(chain, here, branch, branchName, app);
             if (plan.Refusal != null)
@@ -2769,10 +2887,15 @@ public partial class Launcher
                 folders.Add(folder);
             }
 
+            // Updating an installed item must not turn a disabled mod profile back on.
+            bool enableForNewInstall = !saved.Workshop.Values.Any(record => record.Item == itemId) &&
+                !ModLaunchSettings.Read(ActiveLauncherFolder);
             var added = new List<string>();
+            var newlyInstalledIds = new List<string>();
             for (int i = 0; i < plan.Downloads.Count; i++)
             {
                 var dl = plan.Downloads[i];
+                bool wasAlreadyInstalled = saved.Workshop.Values.Any(record => record.Item == dl.Item.Id);
                 _hall?.SetBusyOverlay(dl.Item.Title, cancellable: false, heading: $"安装模组  {i + 1} / {plan.Downloads.Count}");
                 var src = new ModPackageSource(dl.Item.Title,
                     ModSelectionSettings.Read(ActiveLauncherFolder).Workshop.Where(p => p.Value.Item == dl.Item.Id).Select(p => p.Key).ToHashSet());
@@ -2783,38 +2906,26 @@ public partial class Launcher
                 ModSelectionSettings.Read(ActiveLauncherFolder)
                     .Added(res.Ids, new ModWorkshopRecord(dl.Item.Id, dl.Item.TimeUpdated, dl.Manifest))
                     .Write(ActiveLauncherFolder);
-                GameModList.EnsureEnabledInGame(ActiveUserRoot, ActiveAccountId, res.Ids);
-                ModLaunchSettings.Write(ActiveLauncherFolder, true);
-                _modsSwitchChanged = true;
+                if (!wasAlreadyInstalled)
+                    newlyInstalledIds.AddRange(res.Ids);
                 _modsChanged.UnionWith(res.Ids);
                 added.AddRange(res.Ids);
             }
-            _hall?.MarkWorkshopInstalledIds(2868840, HallAccountKey, WorkshopItemsHere());
-            var reqTitles = chain
-                .Where(x => x.Id != itemId && !string.IsNullOrWhiteSpace(x.Title))
-                .Select(x => x.Title)
-                .Distinct(StringComparer.Ordinal)
-                .ToList();
-            if (added.Count == 0)
+            if (newlyInstalledIds.Count > 0)
+                GameModList.EnsureEnabledInGame(ActiveUserRoot, ActiveAccountId, newlyInstalledIds);
+            if (enableForNewInstall && added.Count > 0)
             {
-                var existingIds = ModSelectionSettings.Read(ActiveLauncherFolder).Workshop
-                    .Where(p => chain.Any(c => c.Id == p.Value.Item))
-                    .Select(p => p.Key)
-                    .ToList();
-                if (existingIds.Count > 0)
-                {
-                    GameModList.EnsureEnabledInGame(ActiveUserRoot, ActiveAccountId, existingIds);
-                    ModLaunchSettings.Write(ActiveLauncherFolder, true);
-                    _modsSwitchChanged = true;
-                }
-                return (true, reqTitles.Count > 0
-                    ? $"Mod 与前置（{string.Join("、", reqTitles)}）均已是最新版本并已启用"
-                    : "Mod 已是最新版本并已启用（无额外前置依赖）", false);
+                ModLaunchSettings.Write(ActiveLauncherFolder, true);
+                _modsSwitchChanged = true;
             }
-            string reqSuffix = reqTitles.Count > 0
-                ? $"（已自动连带安装前置：{string.Join("、", reqTitles)}）"
-                : "（无额外前置依赖）";
-            return (true, $"已安装并启用 Mod：{string.Join(", ", added)}{reqSuffix}", false);
+            var installedSelection = ModSelectionSettings.Read(ActiveLauncherFolder);
+            var onDisk = await Task.Run(() => ModLibrary.CompleteWorkshopItems(inputs, installedSelection));
+            _hall?.MarkWorkshopInstalledIds(2868840, HallAccountKey, onDisk);
+            if (chain.Any(entry => !onDisk.Contains(entry.Id)))
+                return (false, "安装文件不完整，请重新安装此模组及前置", false);
+            if (added.Count == 0) return (true, "未发现可更新的模组", false);
+            string prefix = plan.RequiredCount > 0 ? $"已安装，含 {plan.RequiredCount} 个前置" : "已安装";
+            return (true, HallModInstallSummary(added, prefix), false);
         }
         catch (UnauthorizedAccessException)
         {
@@ -3005,7 +3116,13 @@ public partial class Launcher
         return true;
     }
 
-    /// <summary>Checks game build + DLC manifests + Workshop mod updates for Screen 12 (One-Tap Update Bottom Sheet).</summary>
+    // Results are valid only for the installation and account that requested them.
+    private readonly Dictionary<uint, (string Account, int Epoch, string Label)> _checkLabels = new();
+
+    internal string GameCheckLabel(uint appId) =>
+        _checkLabels.TryGetValue(appId, out var result) && result.Account == HallAccountKey && result.Epoch == _hallCacheEpoch
+            ? result.Label : "检查更新";
+
     internal async Task HallOpenOneTapUpdateSheetAsync(uint appId)
     {
         if (!HallIsAppInstalled(appId))
@@ -3023,18 +3140,29 @@ public partial class Launcher
         if (_hallOp != null) return;
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
         _hallOp = cts;
+        string account = HallAccountKey;
+        int epoch = _hallCacheEpoch;
+        string label = "检查更新";
+        void PresentPlan(SteaMuxUpdatePlan plan, bool comparable)
+        {
+            cts.Token.ThrowIfCancellationRequested();
+            if (account != HallAccountKey || epoch != _hallCacheEpoch) return;
+            label = plan.GameHasUpdate || plan.ModUpdates.Count > 0
+                ? "更新到最新版" : comparable ? "已是最新版" : "本体版本待核实";
+            _hall?.OpenUpdateSheet(plan, comparable);
+        }
         try
         {
             var entry = SteaMuxCatalog.Find(appId);
+            _checkLabels[appId] = (account, epoch, "正在检查…");
+            _hall?.Rebuild();
             _hall?.SetBusyOverlay($"正在检查《{entry.TitleZh}》本体与 Mod 更新...");
 
             if (appId != 2868840)
             {
                 var multiPlan = await MultiGames.CheckUpdatesAsync(_login, entry, cts.Token);
-                _lastCheckedUpdateCountByApp[appId] = (multiPlan.GameHasUpdate ? 1 : 0) + multiPlan.ModUpdates.Count;
                 _hall?.SetBusyOverlay(null);
-                _hall?.Rebuild();
-                _hall?.OpenUpdateSheet(multiPlan);
+                PresentPlan(multiPlan, multiPlan.TargetGameBuild != null && multiPlan.CurrentGameVersion != "未安装");
                 return;
             }
 
@@ -3043,7 +3171,7 @@ public partial class Launcher
             try { SteamBuildsSeen.Write(ActiveLauncherFolder, builds); } catch { }
 
             var inst = InstalledBuild.Read(ActiveGameFolder);
-            bool gameHasUpdate = inst != null && VersionScreen.IsUpdateAvailable(inst, SteamBuildsSeen.Read(ActiveLauncherFolder));
+            bool gameHasUpdate = VersionScreen.IsUpdateAvailable(inst, builds);
             BranchBuild? targetBuild = inst != null ? builds.For(inst.Branch.Length > 0 ? inst.Branch : GameInstaller.NormalBranch) : builds.Normal;
 
             var wsInstalled = ModSelectionSettings.Read(ActiveLauncherFolder).Workshop.Values
@@ -3057,21 +3185,19 @@ public partial class Launcher
                 modUpdates = await OffMainThread(() => client.CheckUpdatesAsync(wsInstalled, branch, app), cts.Token);
             }
 
-            _lastCheckedUpdateCountByApp[2868840] = (gameHasUpdate ? 1 : 0) + modUpdates.Count;
             _hall?.SetBusyOverlay(null);
-            _hall?.Rebuild();
             string curVer = inst?.Version is { Length: > 0 } v ? "v" + v : "当前版本";
             string nextVer = targetBuild != null ? $"Build #{targetBuild.BuildId.ToString(CultureInfo.InvariantCulture)}" : "最新版本";
-            _hall?.OpenUpdateSheet(new SteaMuxUpdatePlan(
+            PresentPlan(new SteaMuxUpdatePlan(
                 AppId: 2868840,
                 GameHasUpdate: gameHasUpdate,
                 CurrentGameVersion: curVer,
                 TargetGameVersion: nextVer,
-                EstimatedGameBytes: gameHasUpdate ? (96L << 20) : 0,
+                EstimatedGameBytes: 0, // No depot transfer plan is available during a version check.
                 TargetGameBuild: targetBuild,
                 PendingDlcChanges: 0,
                 ModUpdates: modUpdates,
-                IsEstimatedSize: true));
+                IsEstimatedSize: true), inst is { Branch.Length: > 0, Manifest: > 0 } && targetBuild is { ManifestId: > 0 });
         }
         catch (UnauthorizedAccessException)
         {
@@ -3087,10 +3213,17 @@ public partial class Launcher
             _hall?.SetBusyOverlay(null);
             if (HandleExpiredSteamSessionIfApplicable(error, appId))
                 return;
+            label = "检查失败，重试";
             RefreshHall("检查更新失败：" + error.Message, isError: true);
             _hall?.OpenQueryFailureRetrySheet(appId, error.Message, () => HallOpenOneTapUpdateSheetAsync(appId).FireAndForget("Retry updates"));
         }
-        finally { _hallOp = null; }
+        finally
+        {
+            _hallOp = null;
+            if (account == HallAccountKey && epoch == _hallCacheEpoch) _checkLabels[appId] = (account, epoch, label);
+            else _checkLabels.Remove(appId);
+            _hall?.Rebuild();
+        }
     }
 
     internal async Task HallApplySelectedUpdatesAsync(
@@ -3108,9 +3241,9 @@ public partial class Launcher
 
         if (!cellularConfirmed && ShouldAskBeforeCellular())
         {
-            long estBytes = (doGame ? plan.EstimatedGameBytes : 0) + chosenMods.Sum(m => (long)m.Item.Bytes);
-            string sizePrefix = doGame && plan.IsEstimatedSize ? "预计 " : "";
-            string sizeDesc = estBytes > 0 ? $"（{sizePrefix}{AppStorage.FormatBytes(estBytes)}）" : "";
+            bool known = (!doGame || plan.EstimatedGameBytes > 0) && chosenMods.All(m => m.Item.Bytes > 0);
+            long estBytes = known ? (doGame ? plan.EstimatedGameBytes : 0) + chosenMods.Sum(m => (long)m.Item.Bytes) : 0;
+            string sizeDesc = known ? $"（预计 {AppStorage.FormatBytes(estBytes)}）" : "。下载量暂时未知，建议连接 Wi-Fi";
             _hall?.OpenCellularConfirmSheet(
                 "使用移动数据执行更新？",
                 $"当前未连接 Wi-Fi，本次将通过移动数据下载所选更新项{sizeDesc}。",
@@ -3180,15 +3313,21 @@ public partial class Launcher
         if (cancelled)
         {
             InvalidateHallDiskCaches();
-            string partialNote = succeeded.Count > 0 ? $"（已完成 {succeeded.Count} 项，后续项已停止）" : "（未改动任何游戏或 Mod 文件）";
-            RefreshHall("已取消更新" + partialNote, isError: false);
+            string partialNote = $"已取消后续更新，完成 {succeeded.Count} 项";
+            if (failures.Count > 0) partialNote += $"，失败 {failures.Count} 项，请重新检查更新";
+            RefreshHall(partialNote, isError: failures.Count > 0);
             return;
         }
 
         if (doGame && plan.TargetGameBuild != null)
         {
+            // A rebuilt pack can go straight to the native close screen, bypassing
+            // the usual result toast. Carry any earlier mod failures onto that screen.
+            string? modWarning = failures.Count == 0 ? null :
+                $"本体已准备好，有 {failures.Count} 项模组更新失败。请重新检查更新。\n" + string.Join("\n", failures);
             string? gameErr = plan.AppId == 2868840
-                ? await HallRunDownloadSpire2Async(autoEnterAfter: false, forceBranch: plan.TargetGameBuild.Branch, quietSuccess: true)
+                ? await HallRunDownloadSpire2Async(autoEnterAfter: false, forceBranch: plan.TargetGameBuild.Branch,
+                    quietSuccess: true, modWarning: modWarning)
                 : await HallRunDownloadMultiGameAsync(plan.AppId, forceBranch: plan.TargetGameBuild.Branch, showReadySheetAfter: false, quietSuccess: true);
 
             if (gameErr == null)
@@ -3204,7 +3343,7 @@ public partial class Launcher
         {
             int totalAvailable = (plan.GameHasUpdate ? 1 : 0) + plan.ModUpdates.Count;
             int remaining = Math.Max(0, totalAvailable - succeeded.Count);
-            _lastCheckedUpdateCountByApp[plan.AppId] = remaining;
+            _checkLabels[plan.AppId] = (HallAccountKey, _hallCacheEpoch, remaining <= 0 ? "已是最新版" : "更新到最新版");
         }
         if (_view.Step == SetupStep.Reopen) return;
 

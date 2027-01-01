@@ -2583,22 +2583,80 @@ public class AndroidFullRegressionRunner {
         cleanStore.importModZipFile(cleanApp, concV1Zip, null, 0);
         cleanStore.setModsMasterEnabled(cleanApp, true);
         try {
-            SteaMuxKeystoreVault.activeSid = "76561198000000011";
-            File aliceSave = new File(cleanStore.savesDir(cleanApp, false), "Alice_111");
-            aliceSave.getParentFile().mkdirs();
-            java.nio.file.Files.write(aliceSave.toPath(), "ALICE_SAVE".getBytes(StandardCharsets.UTF_8));
+            // Seed Guest ("local"), Alice, and Bob saves + Modded saves + Backups
+            SteaMuxKeystoreVault.activeSid = null;
+            SteaMuxKeystoreVault.simulateLocked = false;
+            File guestSave = new File(cleanStore.savesDir(cleanApp, false), "Guest_000");
+            guestSave.getParentFile().mkdirs();
+            java.nio.file.Files.write(guestSave.toPath(), "GUEST_SAVE".getBytes(StandardCharsets.UTF_8));
             cleanStore.createBackup(cleanApp, true);
+
+            SteaMuxKeystoreVault.activeSid = "76561198000000011";
+            SteaMuxCatalogAndStore.SaveDeleteTarget pinnedAlice = cleanStore.resolveVerifiedSaveDeleteTarget();
+            if (!pinnedAlice.verified || !"76561198000000011".equals(pinnedAlice.accountKey)) {
+                throw new AssertionError("v1.0.3 failed to pin verified Alice target!");
+            }
+            File aliceSave = new File(cleanStore.savesDir(cleanApp, false), "Alice_111");
+            File aliceModSave = new File(cleanStore.savesDir(cleanApp, true), "Alice_Mod_111");
+            aliceSave.getParentFile().mkdirs();
+            aliceModSave.getParentFile().mkdirs();
+            java.nio.file.Files.write(aliceSave.toPath(), "ALICE_SAVE".getBytes(StandardCharsets.UTF_8));
+            java.nio.file.Files.write(aliceModSave.toPath(), "ALICE_MOD_SAVE".getBytes(StandardCharsets.UTF_8));
+            cleanStore.createBackup(cleanApp, true);
+
             SteaMuxKeystoreVault.activeSid = "76561198000000022";
             File bobSave = new File(cleanStore.savesDir(cleanApp, false), "Bob_222");
+            File bobModSave = new File(cleanStore.savesDir(cleanApp, true), "Bob_Mod_222");
             bobSave.getParentFile().mkdirs();
+            bobModSave.getParentFile().mkdirs();
             java.nio.file.Files.write(bobSave.toPath(), "BOB_SAVE".getBytes(StandardCharsets.UTF_8));
+            java.nio.file.Files.write(bobModSave.toPath(), "BOB_MOD_SAVE".getBytes(StandardCharsets.UTF_8));
+            cleanStore.createBackup(cleanApp, true);
 
-            if (cleanStore.measureGameFilesBytes(cleanApp) < 4096 || cleanStore.measureModsBytes(cleanApp) <= 0 || cleanStore.measureSavesBytes(cleanApp) <= 0) {
+            // Guard 1 (Xinna RC1 synthetic repro): Alice confirmed delete-saves, then account switched to Bob before background execution ->
+            // MUST abort fail-closed and keep Alice, Bob (std+mod+backups), AND Guest 100% intact!
+            boolean switchBlocked = false;
+            try {
+                cleanStore.clearAccountSavesVerified(cleanApp, pinnedAlice.accountKey);
+            } catch (IOException expected) {
+                switchBlocked = true;
+            }
+            if (!switchBlocked || !aliceSave.isFile() || !aliceModSave.isFile()
+                    || !bobSave.isFile() || !bobModSave.isFile() || cleanStore.listBackups(cleanApp).size() != 1
+                    || !guestSave.isFile()) {
+                throw new AssertionError("v1.0.3 A->B switch race was NOT blocked fail-closed!");
+            }
+
+            // Guard 2 (Xinna RC1 locked-vault repro): Keystore temporarily locked -> MUST NOT fall back to Guest ("local") or delete anything!
+            SteaMuxKeystoreVault.simulateLocked = true;
+            SteaMuxCatalogAndStore.SaveDeleteTarget lockedTarget = cleanStore.resolveVerifiedSaveDeleteTarget();
+            if (lockedTarget.verified || lockedTarget.accountKey != null) {
+                throw new AssertionError("v1.0.3 locked vault returned verified target!");
+            }
+            for (String attemptKey : new String[]{"local", pinnedAlice.accountKey, "76561198000000022"}) {
+                boolean lockBlocked = false;
+                try {
+                    cleanStore.clearAccountSavesVerified(cleanApp, attemptKey);
+                } catch (IOException expected) {
+                    lockBlocked = true;
+                }
+                if (!lockBlocked) {
+                    throw new AssertionError("v1.0.3 locked vault allowed save deletion for " + attemptKey);
+                }
+            }
+            SteaMuxKeystoreVault.simulateLocked = false;
+            if (!guestSave.isFile() || !aliceSave.isFile() || !bobSave.isFile()) {
+                throw new AssertionError("v1.0.3 locked vault damaged Guest/Alice/Bob saves!");
+            }
+
+            if (cleanStore.measureGameFilesBytes(cleanApp) < 4096 || cleanStore.measureModsBytes(cleanApp) <= 0
+                    || cleanStore.measureSavesBytesForAccount(cleanApp, "76561198000000022") <= 0) {
                 throw new AssertionError("v1.0.3 storage measurement failed before cleanup");
             }
             long freedGame = cleanStore.uninstallGameFilesKeepSaves(cleanApp);
             if (freedGame < 4096 || cleanDepot.exists() || new File(cleanRoot, "steamux-merged-dlcs.json").exists()
-                    || !aliceSave.isFile() || !bobSave.isFile() || cleanStore.listInstalledMods(cleanApp).size() != 1) {
+                    || !aliceSave.isFile() || !bobSave.isFile() || !guestSave.isFile()
+                    || cleanStore.listInstalledMods(cleanApp).size() != 1) {
                 throw new AssertionError("v1.0.3 uninstallGameFilesKeepSaves broke saves or mods!");
             }
             // Recreate depot, then clearAllMods -> depot & saves stay, mods & master toggle reset
@@ -2609,12 +2667,15 @@ public class AndroidFullRegressionRunner {
                     || !new File(cleanDepot, "Stardew Valley.dll").isFile() || !aliceSave.isFile() || !bobSave.isFile()) {
                 throw new AssertionError("v1.0.3 clearAllMods broke depot, saves, or master toggle!");
             }
-            // Clear current account (bob) saves -> bob gone, alice & depot stay intact
-            long freedBob = cleanStore.clearCurrentAccountSaves(cleanApp);
-            if (freedBob <= 0 || bobSave.exists() || !aliceSave.isFile() || !new File(cleanDepot, "Stardew Valley.dll").isFile()) {
-                throw new AssertionError("v1.0.3 clearCurrentAccountSaves touched another account or depot!");
+            // Verified Bob deletion while Bob IS active -> Bob std+mod+backups gone, Alice & Guest & depot stay intact!
+            long freedBob = cleanStore.clearAccountSavesVerified(cleanApp, "76561198000000022");
+            if (freedBob <= 0 || bobSave.exists() || bobModSave.exists() || !cleanStore.listBackups(cleanApp).isEmpty()
+                    || !aliceSave.isFile() || !aliceModSave.isFile() || !guestSave.isFile()
+                    || !new File(cleanDepot, "Stardew Valley.dll").isFile()) {
+                throw new AssertionError("v1.0.3 clearAccountSavesVerified touched another account, left backups, or broke depot!");
             }
         } finally {
+            SteaMuxKeystoreVault.simulateLocked = false;
             SteaMuxKeystoreVault.activeSid = null;
         }
         System.out.println("v103_android_uninstall_and_cleanup_guards=PASS");
@@ -2761,10 +2822,10 @@ public class AndroidFullRegressionRunner {
                 extract_cs_member("public string GetModsFolder(uint appId)"),
                 extract_cs_member("public void EnsureIsolatedFolders(uint appId)"),
                 extract_cs_member("public void ApplyBackupPolicyForGame(uint appId)"),
-                extract_cs_member("public (long GameBytes, long ModBytes, long SaveBytes) MeasureAppStorageBytes(uint appId)"),
+                extract_cs_member("public (long GameBytes, long ModBytes, long SaveBytes) MeasureAppStorageBytes(uint appId, string? targetAccountKey = null)"),
                 extract_cs_member("public long UninstallGameFilesKeepSaves(uint appId)"),
                 extract_cs_member("public (int RemovedMods, long FreedBytes) ClearAllMods(uint appId)"),
-                extract_cs_member("public long DeleteLocalSavesForCurrentAccount(uint appId)"),
+                extract_cs_member("public long DeleteLocalSavesForAccountVerified(uint appId, string expectedAccountKey)"),
                 extract_cs_member("private static long SumDirectoryBytes(string path)"),
                 extract_cs_member("public SteaMuxSaveZipInspection InspectSaveZip(uint appId, string archivePath)"),
                 extract_cs_member("public int ImportSaveZip(uint appId, string archivePath, CancellationToken ct = default)"),
@@ -2888,7 +2949,8 @@ public class AndroidFullRegressionRunner {
                 "    public bool IsModsMasterEnabled(uint appId) => ModsOn;\n"
                 "}\n"
                 "public sealed record SteaMuxBackupSlot(string Id, bool IsManual, DateTimeOffset CreatedUtc, int Files, long TotalBytes, SaveBackupEntry? NativeEntry = null);\n"
-                "public sealed record SteaMuxUnifiedModItem(string Id, string Name, string SourceLabel, string VersionLabel, bool On, string? IssueWarning, ulong? WorkshopItemId, int? NexusModId = null);\n"
+                "public sealed record HallModStatus(string Text, bool Warning);\n"
+                "public sealed record SteaMuxUnifiedModItem(string Id, string Name, string SourceLabel, string VersionLabel, bool On, string? IssueWarning, ulong? WorkshopItemId, int? NexusModId = null, HallModStatus? LoadStatus = null);\n"
                 "public sealed record SteaMuxSaveZipInspection(uint AppId, string ArchivePath, int Files, int Profiles, long UncompressedBytes, bool HasModded, bool HasStandard = true, bool HasModSidecarsOnly = false);\n"
                 "public sealed class SteaMuxMultiGameManager {\n"
                 "    private sealed record ValidatedMultiSaveEntry(ZipArchiveEntry Entry, string InnerRelative, bool IsModded, bool IsConfigSidecar);\n"
@@ -3833,8 +3895,15 @@ try
         string bobSave = Path.Combine(cleanMgr.GetSavesFolder(cleanApp, false), "Bob_222");
         Directory.CreateDirectory(Path.GetDirectoryName(bobSave)!);
         File.WriteAllText(bobSave, "BOB_SAVE");
+        cleanMgr.CreateBackup(cleanApp, manual: true);
 
-        var (gBytes, mBytes, sBytes) = cleanMgr.MeasureAppStorageBytes(cleanApp);
+        // Guard 1: Alice pinned, active switched to Bob -> MUST fail closed and keep both Alice & Bob saves + backups!
+        bool mismatchBlocked = false;
+        try { cleanMgr.DeleteLocalSavesForAccountVerified(cleanApp, "76561198000000011"); }
+        catch (IOException) { mismatchBlocked = true; }
+        z8Ok &= mismatchBlocked && File.Exists(aliceSave) && File.Exists(bobSave) && cleanMgr.ListBackups(cleanApp).Count == 1;
+
+        var (gBytes, mBytes, sBytes) = cleanMgr.MeasureAppStorageBytes(cleanApp, "76561198000000022");
         z8Ok &= gBytes >= 4096 && mBytes > 0 && sBytes > 0;
 
         long freedGame = cleanMgr.UninstallGameFilesKeepSaves(cleanApp);
@@ -3856,11 +3925,29 @@ try
             && File.Exists(aliceSave)
             && File.Exists(bobSave);
 
-        long freedBob = cleanMgr.DeleteLocalSavesForCurrentAccount(cleanApp);
+        long freedBob = cleanMgr.DeleteLocalSavesForAccountVerified(cleanApp, "76561198000000022");
         z8Ok &= freedBob > 0
             && !File.Exists(bobSave)
+            && cleanMgr.ListBackups(cleanApp).Count == 0
             && File.Exists(aliceSave)
             && File.Exists(Path.Combine(cleanMgr.GetDepotFolder(cleanApp), "Stardew Valley.dll"));
+
+        // Guard 2: Spire 2 SaveBackupStore.DeleteAllForAccount deletes ALL snapshot types for Alice so deleted saves
+        // CANNOT resurrect from snapshots, while preserving Bob's snapshots untouched!
+        string spireUserRoot = Path.Combine(cleanRoot, "spire2_user");
+        Directory.CreateDirectory(Path.Combine(spireUserRoot, "steam", "76561198000000011", "profile1", "saves"));
+        File.WriteAllText(Path.Combine(spireUserRoot, "steam", "76561198000000011", "profile1", "saves", "progress.save"), "ALICE_SPIRE");
+        Directory.CreateDirectory(Path.Combine(spireUserRoot, "steam", "76561198000000022", "profile1", "saves"));
+        File.WriteAllText(Path.Combine(spireUserRoot, "steam", "76561198000000022", "profile1", "saves", "progress.save"), "BOB_SPIRE");
+        var spireBackups = new SaveBackupStore(spireUserRoot);
+        spireBackups.CreateManualBackup("76561198000000011", DateTime.UtcNow);
+        spireBackups.CreateManualBackup("76561198000000022", DateTime.UtcNow.AddSeconds(2));
+        z8Ok &= spireBackups.List("76561198000000011").Count == 1 && spireBackups.List("76561198000000022").Count == 1;
+        Directory.Delete(Path.Combine(spireUserRoot, "steam", "76561198000000011"), recursive: true);
+        long freedSpireSnaps = spireBackups.DeleteAllForAccount("76561198000000011");
+        z8Ok &= freedSpireSnaps > 0
+            && spireBackups.List("76561198000000011").Count == 0
+            && spireBackups.List("76561198000000022").Count == 1;
     }
     Console.WriteLine($"Z8 iOS v1.0.3 uninstall, clear-mods & per-account save cleanup: {(z8Ok ? "PASS" : "FAIL")}");
     failed |= !z8Ok;
@@ -3989,14 +4076,14 @@ foreach (string mode in new[] {
     var step = l._view.Step;
 
     bool modeOk = mode switch {
-        "normal" => !old && !rollback && step == SetupStep.Reopen && installed && l._lastCheckedUpdateCountByApp.TryGetValue(2868840, out int rem0) && rem0 == 0,
+        "normal" => !old && !rollback && step == SetupStep.Reopen && installed && l._checkLabels.TryGetValue(2868840, out var cl0) && cl0.Label == "已是最新版",
         "cancel_download" => old && !rollback && stagedPending && step == SetupStep.None && installed && !ui.ToastIsError,
         "download_error" => old && !rollback && stagedPending && step == SetupStep.None && installed && ui.RetryOpened && !ui.RetryIncompleteFlag && ui.Toast.Contains("injected connection drop"),
         "prepare_refused" => old && !rollback && step == SetupStep.None && installed && ui.Toast.Contains("injected preparation failure"),
         "mount_failed" => old && !rollback && step == SetupStep.None && installed && ui.Toast.Contains("挂载校验未通过"),
         "cancel_prepare" => old && !rollback && step == SetupStep.None && installed && !ui.ToastIsError,
         "low_cancel" => old && !rollback && !livePending && step == SetupStep.None && installed && !ui.ToastIsError && !ui.Toast.Contains("待确认覆盖更新"),
-        "low_confirm" => !old && !rollback && !livePending && step == SetupStep.Reopen && installed && !ui.Toast.Contains("待确认覆盖更新") && l._lastCheckedUpdateCountByApp.TryGetValue(2868840, out int rem1) && rem1 == 0,
+        "low_confirm" => !old && !rollback && !livePending && step == SetupStep.Reopen && installed && !ui.Toast.Contains("待确认覆盖更新") && l._checkLabels.TryGetValue(2868840, out var cl1) && cl1.Label == "已是最新版",
         "low_confirm_error" => livePending && !installed && step == SetupStep.None && ui.RetryOpened && ui.RetryIncompleteFlag && ui.Toast.Contains("injected connection drop") && !ui.Toast.Contains("待确认覆盖更新"),
         "low_confirm_cancel" => livePending && !installed && step == SetupStep.None && !ui.ToastIsError && ui.Toast.Contains("游戏本体尚未下载完成") && !ui.Toast.Contains("未改动现有可玩版本"),
         "no_space" => old && !rollback && step == SetupStep.None && installed && ui.SpaceSheetOpened,
@@ -4053,7 +4140,8 @@ class Launcher {
     readonly CancellationTokenSource _stop = new();
     CancellationTokenSource? _attempt = null, _hallOp, _hallBrowseCts = null, _hallModDetailCts = null;
     readonly HashSet<uint> _failedDownloadApps = [];
-    public readonly ConcurrentDictionary<uint, int> _lastCheckedUpdateCountByApp = new();
+    public readonly Dictionary<uint, (string Account, int Epoch, string Label)> _checkLabels = new();
+    int _hallCacheEpoch = 1;
     DepotTransferRate? _hallTransferRate;
     const double DownloadStart = 0.06, DownloadEnd = 0.75, TexturesEnd = 0.90, EffectsStart = 0.91;
     uint? _hallDownloadingAppId;
@@ -4111,6 +4199,7 @@ class Ui {
         RetryAction = retry;
     }
     public void Rebuild() {} public void Hide() {} public Ui? GetParent() => null;
+    public void SetPreparingEffects(bool p) {}
     public bool IsInstalled(uint id) => false;
 }
 enum SetupStep { None, Effects, Reopen }
