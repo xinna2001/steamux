@@ -31,7 +31,10 @@ public final class SteaMuxArtworkLoader {
 
     private static final ExecutorService POOL = Executors.newFixedThreadPool(3);
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
-    private static final LruCache<String, Bitmap> MEM_CACHE = new LruCache<String, Bitmap>(28 * 1024) {
+    private static final int MEM_CACHE_KB = Math.max(
+            6 * 1024,
+            Math.min(14 * 1024, (int) (Runtime.getRuntime().maxMemory() / 1024L / 12L)));
+    private static final LruCache<String, Bitmap> MEM_CACHE = new LruCache<String, Bitmap>(MEM_CACHE_KB) {
         @Override
         protected int sizeOf(String key, Bitmap value) {
             return Math.max(1, value.getByteCount() / 1024);
@@ -328,12 +331,12 @@ public final class SteaMuxArtworkLoader {
             Bitmap decoded = null;
             try {
                 if (diskFile.isFile() && diskFile.length() > 128) {
-                    decoded = decodeBoundedFile(diskFile.getAbsolutePath(), 256);
+                    decoded = decodeBoundedFile(diskFile.getAbsolutePath(), 160);
                 }
                 if (decoded == null) {
                     byte[] bytes = fetchPreviewBytesStrict(cleanUrl, 4 * 1024 * 1024);
                     if (bytes != null && bytes.length > 128) {
-                        decoded = decodeBoundedBytes(bytes, 256);
+                        decoded = decodeBoundedBytes(bytes, 160);
                         if (decoded != null) {
                             File tmp = new File(cacheDir, memKey + "." + Thread.currentThread().getId() + ".tmp");
                             try (FileOutputStream fos = new FileOutputStream(tmp)) {

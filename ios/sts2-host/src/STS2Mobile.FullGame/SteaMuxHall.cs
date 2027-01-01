@@ -97,7 +97,12 @@ public sealed partial class SteaMuxHall : Control
 
     // Saved Library scroll & Spatial Shared-Element Card <-> Fullscreen Hero Morph
     private int _savedLibraryScrollVertical;
+    private int _workshopSortScrollH;
+    private int _nexusSortScrollH;
     private readonly Dictionary<uint, (Control Card, int Radius)> _libraryCardRefs = new();
+    private (uint AppId, Control Card, int Radius)? _libraryFeaturedBannerRef;
+    private bool _openedFromFeaturedBanner;
+    private uint _heroMorphClosingAppId;
     private Control _heroMorphLayer = null!;
     private ColorRect _heroMorphScrim = null!;
     private PanelContainer _heroMorphCard = null!;
@@ -150,6 +155,7 @@ public sealed partial class SteaMuxHall : Control
     private LineEdit? _authPassEdit;
     private bool _authKeepSignedIn = true;
     private bool _authInputsLocked;
+    private Action<bool>? _authKeepSignedInSetEditable;
     private HBoxContainer? _authStatusRow;
     private Label? _authStatusLabel;
     private Control? _authRetryPill;
@@ -195,6 +201,28 @@ public sealed partial class SteaMuxHall : Control
     {
         if (_heroMorphActive && _heroMorphLayer != null)
         {
+            if (!_heroMorphExpanding && _screen == HallScreen.Library)
+            {
+                int targetScroll = Math.Max(0, _savedLibraryScrollVertical);
+                if (targetScroll > 0 && _scroll.ScrollVertical != targetScroll)
+                {
+                    var vbar = _scroll.GetVScrollBar();
+                    double minBodyH = _pageBody.GetCombinedMinimumSize().Y;
+                    if (minBodyH > vbar.MaxValue)
+                        vbar.MaxValue = minBodyH;
+                    _scroll.ScrollVertical = targetScroll;
+                    int appliedScroll = _scroll.ScrollVertical;
+                    if (appliedScroll > 0 && MathF.Abs(_pageBody.Position.Y + appliedScroll) > 0.5f)
+                        _pageBody.Position = new Vector2(_pageBody.Position.X, -appliedScroll);
+                }
+                if (ResolveLibraryReturnTarget(_heroMorphClosingAppId) is { } liveTarget &&
+                    TryCaptureControlRectInHall(liveTarget.Card) is { } liveRect)
+                {
+                    _heroMorphEndRect = liveRect;
+                    _heroMorphEndRadius = liveTarget.Radius;
+                }
+            }
+
             _heroMorphElapsed += Math.Min(delta, 0.05);
             float t = Math.Clamp((float)(_heroMorphElapsed / Math.Max(0.01, _heroMorphDuration)), 0f, 1f);
             float ease = 1f - MathF.Pow(1f - t, 3f);
@@ -1022,6 +1050,7 @@ public sealed partial class SteaMuxHall : Control
     private void BuildLibraryScreen()
     {
         _libraryCardRefs.Clear();
+        _libraryFeaturedBannerRef = null;
         var prefs = _launcher.HallPrefs;
         var body = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
         body.AddThemeConstantOverride("separation", 28);
@@ -1258,15 +1287,16 @@ public sealed partial class SteaMuxHall : Control
             ? (installed ? "继续玩" : "下载游戏")
             : (installed ? "管理合包" : "下载游戏");
         var heroCtaIcon = installed && game.InProcessNativeReady ? SteaMuxIconKind.Play : SteaMuxIconKind.Download;
-        var cta = MakeRoundedPillCta(heroCtaLabel, Emerald, EmeraldDarkInk, () => OpenGameDetail(game.AppId, card, 32), heroCtaIcon);
+        var cta = MakeRoundedPillCta(heroCtaLabel, Emerald, EmeraldDarkInk, () => OpenGameDetail(game.AppId, card, 32, fromFeaturedBanner: true), heroCtaIcon);
         cta.SizeFlagsVertical = SizeFlags.ShrinkEnd;
         bottomRow.AddChild(cta);
 
         outerCol.AddChild(bottomRow);
         contentPad.AddChild(outerCol);
         layer.AddChild(contentPad);
-        layer.AddChild(OverlayTap(() => OpenGameDetail(game.AppId, card, 32)));
+        layer.AddChild(OverlayTap(() => OpenGameDetail(game.AppId, card, 32, fromFeaturedBanner: true)));
         card.AddChild(layer);
+        _libraryFeaturedBannerRef = (game.AppId, card, 32);
         return card;
     }
 
@@ -1498,7 +1528,21 @@ public sealed partial class SteaMuxHall : Control
         _heroMorphLayer.Visible = true;
     }
 
-    private void OpenGameDetail(uint appId, Control? sourceCard = null, int sourceRadius = 28)
+    private (Control Card, int Radius)? ResolveLibraryReturnTarget(uint appId)
+    {
+        if (_openedFromFeaturedBanner &&
+            _libraryFeaturedBannerRef is { } banner &&
+            banner.AppId == appId &&
+            GodotObject.IsInstanceValid(banner.Card))
+        {
+            return (banner.Card, banner.Radius);
+        }
+        if (_libraryCardRefs.TryGetValue(appId, out var cardRef) && GodotObject.IsInstanceValid(cardRef.Card))
+            return cardRef;
+        return null;
+    }
+
+    private void OpenGameDetail(uint appId, Control? sourceCard = null, int sourceRadius = 28, bool fromFeaturedBanner = false)
     {
         if (_heroMorphActive) return;
 
@@ -1506,12 +1550,17 @@ public sealed partial class SteaMuxHall : Control
         if (_screen == HallScreen.Library)
         {
             _savedLibraryScrollVertical = _scroll.ScrollVertical;
+            _openedFromFeaturedBanner = fromFeaturedBanner;
             capturedCardRect = TryCaptureControlRectInHall(sourceCard);
-            if (capturedCardRect == null && _libraryCardRefs.TryGetValue(appId, out var fallbackRef))
+            if (capturedCardRect == null && ResolveLibraryReturnTarget(appId) is { } fallbackRef)
             {
                 capturedCardRect = TryCaptureControlRectInHall(fallbackRef.Card);
                 sourceRadius = fallbackRef.Radius;
             }
+        }
+        else
+        {
+            _openedFromFeaturedBanner = false;
         }
 
         if (_selectedAppId != appId)
@@ -1524,6 +1573,7 @@ public sealed partial class SteaMuxHall : Control
             _workshopInstalledIds = [];
             _workshopQuery = "";
             _workshopStatusNote = null;
+            _workshopSortScrollH = 0;
             _nexusRequestToken++;
             _nexusItems = [];
             _nexusOffset = 0;
@@ -1532,6 +1582,7 @@ public sealed partial class SteaMuxHall : Control
             _nexusInstalledIds = [];
             _nexusQuery = "";
             _nexusStatusNote = null;
+            _nexusSortScrollH = 0;
         }
         _selectedAppId = appId;
         _launcher.HallPrefs.LastSelectedAppId = appId;
@@ -1556,6 +1607,7 @@ public sealed partial class SteaMuxHall : Control
     {
         if (_heroMorphActive) return;
         uint closingAppId = _selectedAppId;
+        _heroMorphClosingAppId = closingAppId;
         int restoredScroll = Math.Max(0, _savedLibraryScrollVertical);
         Vector2 canvas = GetViewportRect().Size;
         if (canvas.X <= 0) canvas = new Vector2(1080, 2340);
@@ -1563,15 +1615,36 @@ public sealed partial class SteaMuxHall : Control
 
         _screen = HallScreen.Library;
         Rebuild();
-        _scroll.ScrollVertical = restoredScroll;
+
+        if (restoredScroll > 0)
+        {
+            var vbar = _scroll.GetVScrollBar();
+            double minBodyH = _pageBody.GetCombinedMinimumSize().Y;
+            if (minBodyH > vbar.MaxValue)
+                vbar.MaxValue = minBodyH;
+            _scroll.ScrollVertical = restoredScroll;
+            int applied = _scroll.ScrollVertical;
+            if (applied > 0)
+                _pageBody.Position = new Vector2(_pageBody.Position.X, -applied);
+        }
 
         bool isTour = !string.IsNullOrWhiteSpace(OS.GetEnvironment("STEAMUX_TOUR_DIR"));
         Callable.From(() =>
         {
             if (_screen != HallScreen.Library || !GodotObject.IsInstanceValid(_scroll))
                 return;
-            _scroll.ScrollVertical = restoredScroll;
-            if (!isTour && _libraryCardRefs.TryGetValue(closingAppId, out var targetRef) &&
+            if (restoredScroll > 0)
+            {
+                var vbar = _scroll.GetVScrollBar();
+                double minBodyH = _pageBody.GetCombinedMinimumSize().Y;
+                if (minBodyH > vbar.MaxValue)
+                    vbar.MaxValue = minBodyH;
+                _scroll.ScrollVertical = restoredScroll;
+                int applied = _scroll.ScrollVertical;
+                if (applied > 0 && MathF.Abs(_pageBody.Position.Y + applied) > 0.5f)
+                    _pageBody.Position = new Vector2(_pageBody.Position.X, -applied);
+            }
+            if (!isTour && ResolveLibraryReturnTarget(closingAppId) is { } targetRef &&
                 TryCaptureControlRectInHall(targetRef.Card) is { } liveCardRect)
             {
                 _heroMorphEndRect = liveCardRect;
@@ -1581,9 +1654,11 @@ public sealed partial class SteaMuxHall : Control
 
         if (!isTour)
         {
-            float fallbackY = Math.Clamp(520f - restoredScroll * 0.2f, _safeTopInset + 140f, canvas.Y - 480f);
-            Rect2 provisionalTarget = new(SidePad, fallbackY, (canvas.X - SidePad * 2f - 26f) * 0.5f, 620f);
-            int targetRadius = _libraryCardRefs.TryGetValue(closingAppId, out var known) ? known.Radius : 28;
+            var known = ResolveLibraryReturnTarget(closingAppId);
+            Rect2 provisionalTarget = known is { } kr && TryCaptureControlRectInHall(kr.Card) is { } immediateRect
+                ? immediateRect
+                : new(SidePad, Math.Clamp(520f - restoredScroll * 0.2f, _safeTopInset + 140f, canvas.Y - 480f), (canvas.X - SidePad * 2f - 26f) * 0.5f, 620f);
+            int targetRadius = known?.Radius ?? 28;
             _mainStack.Modulate = new Color(1f, 1f, 1f, 0.35f);
             StartHeroMorphAnimation(closingAppId, heroStartRect, provisionalTarget, 0f, targetRadius, expanding: false);
         }
@@ -2296,8 +2371,10 @@ public sealed partial class SteaMuxHall : Control
                 VerticalScrollMode = ScrollContainer.ScrollMode.Disabled,
                 ScrollDeadzone = 18,
             };
+            sortStrip.GetHScrollBar().ValueChanged += v => _workshopSortScrollH = Math.Max(0, (int)Math.Round(v));
             var sortChips = new HBoxContainer { MouseFilter = MouseFilterEnum.Pass };
             sortChips.AddThemeConstantOverride("separation", 14);
+            Control? activeWorkshopChip = null;
             foreach (var (sortVal, sortLabel) in new (WorkshopBrowseSort Sort, string Label)[]
             {
                 (WorkshopBrowseSort.Trend, "近期热门"),
@@ -2310,9 +2387,10 @@ public sealed partial class SteaMuxHall : Control
             {
                 bool active = _workshopSort == sortVal;
                 var sortCopy = sortVal;
-                sortChips.AddChild(MakeFilterChip(sortLabel, active, () =>
+                var chipCtrl = MakeFilterChip(sortLabel, active, () =>
                 {
                     if (_workshopSort == sortCopy && _workshopItems.Count > 0) return;
+                    _workshopSortScrollH = sortStrip.ScrollHorizontal;
                     _workshopSort = sortCopy;
                     _workshopPage = 1;
                     _workshopLoadingMore = false;
@@ -2327,10 +2405,13 @@ public sealed partial class SteaMuxHall : Control
                         _launcher.HallSearchWorkshopAsync(game.AppId, q, sortCopy, page: 1, append: false, requestToken: tok)
                             .FireAndForget("Switch workshop sort");
                     }
-                }));
+                });
+                if (active) activeWorkshopChip = chipCtrl;
+                sortChips.AddChild(chipCtrl);
             }
             sortStrip.AddChild(sortChips);
             body.AddChild(sortStrip);
+            RestoreStripHorizontalScroll(sortStrip, activeWorkshopChip, _workshopSortScrollH, v => _workshopSortScrollH = v);
 
             // 3. Section Header with Result Count
             var listHeader = new HBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
@@ -2469,8 +2550,10 @@ public sealed partial class SteaMuxHall : Control
                 VerticalScrollMode = ScrollContainer.ScrollMode.Disabled,
                 ScrollDeadzone = 18,
             };
+            nxSortStrip.GetHScrollBar().ValueChanged += v => _nexusSortScrollH = Math.Max(0, (int)Math.Round(v));
             var nxSortChips = new HBoxContainer { MouseFilter = MouseFilterEnum.Pass };
             nxSortChips.AddThemeConstantOverride("separation", 14);
+            Control? activeNexusChip = null;
             foreach (var (sortVal, sortLabel) in new (NexusBrowseSort Sort, string Label)[]
             {
                 (NexusBrowseSort.Endorsements, "最多推荐"),
@@ -2481,9 +2564,10 @@ public sealed partial class SteaMuxHall : Control
             {
                 bool active = _nexusSort == sortVal;
                 var sortCopy = sortVal;
-                nxSortChips.AddChild(MakeFilterChip(sortLabel, active, () =>
+                var chipCtrl = MakeFilterChip(sortLabel, active, () =>
                 {
                     if (_nexusSort == sortCopy && _nexusItems.Count > 0) return;
+                    _nexusSortScrollH = nxSortStrip.ScrollHorizontal;
                     _nexusSort = sortCopy;
                     _nexusOffset = 0;
                     _nexusLoadingMore = false;
@@ -2494,10 +2578,13 @@ public sealed partial class SteaMuxHall : Control
                     Rebuild();
                     _launcher.HallSearchNexusModsAsync(game.AppId, _nexusQuery, sortCopy, offset: 0, append: false, requestToken: tok)
                         .FireAndForget("Switch Nexus sort");
-                }));
+                });
+                if (active) activeNexusChip = chipCtrl;
+                nxSortChips.AddChild(chipCtrl);
             }
             nxSortStrip.AddChild(nxSortChips);
             body.AddChild(nxSortStrip);
+            RestoreStripHorizontalScroll(nxSortStrip, activeNexusChip, _nexusSortScrollH, v => _nexusSortScrollH = v);
 
             // Header row: 模组排序标题  |  [● 已授权 / 仅本次 / 暂时锁定 / 绑定 Nexus 账号]
             var nxHeader = new HBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
@@ -2660,6 +2747,37 @@ public sealed partial class SteaMuxHall : Control
         return frame;
     }
 
+    private static void RestoreStripHorizontalScroll(ScrollContainer strip, Control? activeChip, int savedScrollH, Action<int> saveScroll)
+    {
+        Callable.From(() =>
+        {
+            if (!GodotObject.IsInstanceValid(strip)) return;
+            int target = Math.Max(0, savedScrollH);
+            if (activeChip != null && GodotObject.IsInstanceValid(activeChip) && strip.Size.X > 40f)
+            {
+                float chipLeft = activeChip.Position.X;
+                float chipRight = chipLeft + activeChip.Size.X;
+                float viewW = strip.Size.X;
+                if (chipRight > target + viewW - 24f)
+                    target = (int)MathF.Ceiling(chipRight - viewW + 24f);
+                else if (chipLeft < target + 16f)
+                    target = Math.Max(0, (int)MathF.Floor(chipLeft - 16f));
+            }
+            strip.ScrollHorizontal = target;
+            saveScroll(strip.ScrollHorizontal);
+        }).CallDeferred();
+    }
+
+    private static Label MakeSingleLineRowLabel(string text, int fontSize, Color color, bool bold = false)
+    {
+        var lbl = MakeLabel(text, fontSize, color, bold: bold, wrap: false);
+        lbl.AutowrapMode = TextServer.AutowrapMode.Off;
+        lbl.ClipText = true;
+        lbl.TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis;
+        lbl.SizeFlagsHorizontal = SizeFlags.ExpandFill;
+        return lbl;
+    }
+
     private Control BuildWorkshopModRow(uint appId, WorkshopItem item, int index)
     {
         bool here = _workshopInstalledIds.Contains(item.Id);
@@ -2671,14 +2789,14 @@ public sealed partial class SteaMuxHall : Control
             _ => (SteaMuxIconKind.ModPuzzle, new Color("0f2520"), Emerald),
         };
 
-        var rowWrap = new Control
+        var rowWrap = new PanelContainer
         {
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
-            CustomMinimumSize = new Vector2(0, 162),
+            CustomMinimumSize = new Vector2(0, 174),
             MouseFilter = MouseFilterEnum.Pass,
         };
+        rowWrap.AddThemeStyleboxOverride("panel", new StyleBoxEmpty());
         var rowPad = Pad(28, 22);
-        rowPad.SetAnchorsPreset(LayoutPreset.FullRect);
 
         var r = new HBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
         r.AddThemeConstantOverride("separation", 20);
@@ -2686,7 +2804,7 @@ public sealed partial class SteaMuxHall : Control
 
         var tc = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill, SizeFlagsVertical = SizeFlags.ShrinkCenter };
         tc.AddThemeConstantOverride("separation", 6);
-        tc.AddChild(MakeLabel(item.Title, 34, InkPrimary, bold: true, wrap: true));
+        tc.AddChild(MakeSingleLineRowLabel(item.Title.ReplaceLineEndings(" ").Trim(), 34, InkPrimary, bold: true));
 
         var metaParts = new List<string>();
         if (!string.IsNullOrWhiteSpace(item.AuthorName))
@@ -2700,21 +2818,20 @@ public sealed partial class SteaMuxHall : Control
         if (metaParts.Count == 0 && item.TimeUpdated > 0)
             metaParts.Add(DateTimeOffset.FromUnixTimeSeconds(item.TimeUpdated).ToLocalTime().ToString("MM-dd 更新", CultureInfo.InvariantCulture));
         if (metaParts.Count > 0)
-            tc.AddChild(MakeLabel(string.Join("  ·  ", metaParts), 25, Cyan, bold: false, wrap: true));
+            tc.AddChild(MakeSingleLineRowLabel(string.Join("  ·  ", metaParts), 25, Cyan, bold: false));
 
         string desc = item.Summary.ReplaceLineEndings(" ").Trim();
-        if (desc.Length > 64) desc = desc[..62] + "...";
         if (desc.Length == 0 && item.TagList.Count > 0)
             desc = "标签：" + string.Join(" / ", item.TagList.Take(3));
         if (desc.Length > 0)
-            tc.AddChild(MakeLabel(desc, 27, InkSecondary, wrap: true));
+            tc.AddChild(MakeSingleLineRowLabel(desc, 27, InkSecondary, bold: false));
 
         r.AddChild(tc);
 
         // Right-side placeholder spacer so text never collides with action pill; actual action button sits above row tap!
         var actionSlot = new CenterContainer
         {
-            CustomMinimumSize = new Vector2(138, 84),
+            CustomMinimumSize = new Vector2(146, 84),
             SizeFlagsVertical = SizeFlags.ShrinkCenter,
         };
         r.AddChild(actionSlot);
@@ -2724,46 +2841,32 @@ public sealed partial class SteaMuxHall : Control
         var itemCopy = item;
         rowWrap.AddChild(OverlayTap(() => _launcher.HallOpenWorkshopModDetailAsync(appId, itemCopy).FireAndForget("Workshop mod detail")));
 
+        var rightOverlay = new HBoxContainer
+        {
+            SizeFlagsHorizontal = SizeFlags.ExpandFill,
+            SizeFlagsVertical = SizeFlags.ExpandFill,
+            Alignment = BoxContainer.AlignmentMode.End,
+            MouseFilter = MouseFilterEnum.Ignore,
+        };
+        var rightPad = new MarginContainer { MouseFilter = MouseFilterEnum.Ignore };
+        rightPad.AddThemeConstantOverride("margin_right", 26);
+        var rightCenter = new CenterContainer { MouseFilter = MouseFilterEnum.Ignore, SizeFlagsVertical = SizeFlags.ExpandFill };
         if (here)
         {
-            var installedHolder = new MarginContainer
-            {
-                AnchorLeft = 1,
-                AnchorRight = 1,
-                AnchorTop = 0,
-                AnchorBottom = 1,
-                OffsetLeft = -168,
-                OffsetRight = -28,
-                MouseFilter = MouseFilterEnum.Ignore,
-            };
-            var centerTag = new CenterContainer { MouseFilter = MouseFilterEnum.Ignore };
-            var installedTag = MakeLabel("已启用", 29, Emerald, bold: true);
-            centerTag.AddChild(installedTag);
-            installedHolder.AddChild(centerTag);
-            rowWrap.AddChild(installedHolder);
+            rightCenter.AddChild(MakeLabel("已启用", 29, Emerald, bold: true));
         }
         else
         {
-            var installHolder = new MarginContainer
-            {
-                AnchorLeft = 1,
-                AnchorRight = 1,
-                AnchorTop = 0,
-                AnchorBottom = 1,
-                OffsetLeft = -172,
-                OffsetRight = -26,
-                MouseFilter = MouseFilterEnum.Ignore,
-            };
-            var centerBtn = new CenterContainer { MouseFilter = MouseFilterEnum.Ignore };
             var dlBtn = MakePillButton(
                 "安装",
                 Emerald,
                 EmeraldDarkInk,
                 () => _launcher.HallInstallWorkshopItemAsync(appId, itemCopy.Id).FireAndForget("Install workshop"));
-            centerBtn.AddChild(dlBtn);
-            installHolder.AddChild(centerBtn);
-            rowWrap.AddChild(installHolder);
+            rightCenter.AddChild(dlBtn);
         }
+        rightPad.AddChild(rightCenter);
+        rightOverlay.AddChild(rightPad);
+        rowWrap.AddChild(rightOverlay);
 
         return rowWrap;
     }
@@ -2780,14 +2883,14 @@ public sealed partial class SteaMuxHall : Control
             _ => (SteaMuxIconKind.Layers, new Color("1b1630"), new Color("a78bfa")),
         };
 
-        var rowWrap = new Control
+        var rowWrap = new PanelContainer
         {
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
-            CustomMinimumSize = new Vector2(0, 162),
+            CustomMinimumSize = new Vector2(0, 174),
             MouseFilter = MouseFilterEnum.Pass,
         };
+        rowWrap.AddThemeStyleboxOverride("panel", new StyleBoxEmpty());
         var rowPad = Pad(28, 22);
-        rowPad.SetAnchorsPreset(LayoutPreset.FullRect);
 
         var r = new HBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
         r.AddThemeConstantOverride("separation", 20);
@@ -2795,7 +2898,7 @@ public sealed partial class SteaMuxHall : Control
 
         var tc = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill, SizeFlagsVertical = SizeFlags.ShrinkCenter };
         tc.AddThemeConstantOverride("separation", 6);
-        tc.AddChild(MakeLabel(mod.Name, 34, InkPrimary, bold: true, wrap: true));
+        tc.AddChild(MakeSingleLineRowLabel(mod.Name.ReplaceLineEndings(" ").Trim(), 34, InkPrimary, bold: true));
 
         var metaParts = new List<string>();
         if (!string.IsNullOrWhiteSpace(mod.Author))
@@ -2807,18 +2910,17 @@ public sealed partial class SteaMuxHall : Control
         if (mod.Endorsements > 0)
             metaParts.Add($"{FormatCountZh(mod.Endorsements)} 推荐");
         if (metaParts.Count > 0)
-            tc.AddChild(MakeLabel(string.Join("  ·  ", metaParts), 25, Cyan, bold: false, wrap: true));
+            tc.AddChild(MakeSingleLineRowLabel(string.Join("  ·  ", metaParts), 25, Cyan, bold: false));
 
         string cleanSum = mod.Summary.ReplaceLineEndings(" ").Trim();
-        if (cleanSum.Length > 64) cleanSum = cleanSum[..62] + "...";
         if (cleanSum.Length > 0)
-            tc.AddChild(MakeLabel(cleanSum, 27, InkSecondary, wrap: true));
+            tc.AddChild(MakeSingleLineRowLabel(cleanSum, 27, InkSecondary, bold: false));
 
         r.AddChild(tc);
 
         var actionSlot = new CenterContainer
         {
-            CustomMinimumSize = new Vector2(138, 84),
+            CustomMinimumSize = new Vector2(146, 84),
             SizeFlagsVertical = SizeFlags.ShrinkCenter,
         };
         r.AddChild(actionSlot);
@@ -2828,17 +2930,16 @@ public sealed partial class SteaMuxHall : Control
         var modCopy = mod;
         rowWrap.AddChild(OverlayTap(() => OpenNexusModDetailSheet(appId, modCopy, activeHere, hasLocalState, localModState.HasWarning)));
 
-        var rightHolder = new MarginContainer
+        var rightOverlay = new HBoxContainer
         {
-            AnchorLeft = 1,
-            AnchorRight = 1,
-            AnchorTop = 0,
-            AnchorBottom = 1,
-            OffsetLeft = -172,
-            OffsetRight = -26,
+            SizeFlagsHorizontal = SizeFlags.ExpandFill,
+            SizeFlagsVertical = SizeFlags.ExpandFill,
+            Alignment = BoxContainer.AlignmentMode.End,
             MouseFilter = MouseFilterEnum.Ignore,
         };
-        var rightCenter = new CenterContainer { MouseFilter = MouseFilterEnum.Ignore };
+        var rightPad = new MarginContainer { MouseFilter = MouseFilterEnum.Ignore };
+        rightPad.AddThemeConstantOverride("margin_right", 26);
+        var rightCenter = new CenterContainer { MouseFilter = MouseFilterEnum.Ignore, SizeFlagsVertical = SizeFlags.ExpandFill };
         if (activeHere)
         {
             rightCenter.AddChild(MakeLabel("已启用", 29, Emerald, bold: true));
@@ -2859,8 +2960,9 @@ public sealed partial class SteaMuxHall : Control
                 EmeraldDarkInk,
                 () => _launcher.HallInstallNexusModAsync(appId, modCopy).FireAndForget("Install Nexus mod")));
         }
-        rightHolder.AddChild(rightCenter);
-        rowWrap.AddChild(rightHolder);
+        rightPad.AddChild(rightCenter);
+        rightOverlay.AddChild(rightPad);
+        rowWrap.AddChild(rightOverlay);
         return rowWrap;
     }
 
@@ -3030,30 +3132,70 @@ public sealed partial class SteaMuxHall : Control
 
         if (signedIn)
         {
-            _sheetContent.AddChild(MakeFullPrimaryButton("解除 Nexus 账号绑定", new Color("2c1518"), Danger,
-                () => _launcher.HallSignOutNexus(), height: 118f, radius: 26));
+            var unbindErrLbl = MakeLabel(
+                _launcher.HallNexus.LastSignOutFailed ? "无法从系统钥匙串清除授权，请确认手机已解锁后点击下方重试。" : "",
+                28,
+                Amber,
+                wrap: true);
+            unbindErrLbl.Visible = _launcher.HallNexus.LastSignOutFailed;
+            _sheetContent.AddChild(unbindErrLbl);
+
+            Control? unbindBtn = null;
+            void TryUnbind()
+            {
+                if (_launcher.HallSignOutNexus())
+                    return;
+                if (GodotObject.IsInstanceValid(unbindErrLbl))
+                {
+                    unbindErrLbl.Text = "无法从系统钥匙串清除授权，请确认手机已解锁后点击下方重试。";
+                    unbindErrLbl.Visible = true;
+                }
+                if (unbindBtn != null && GodotObject.IsInstanceValid(unbindBtn) && unbindBtn.GetChildCount() > 0 && unbindBtn.GetChild(0) is CenterContainer cc && cc.GetChildCount() > 0 && cc.GetChild(0) is Label bl)
+                {
+                    bl.Text = "重试解除绑定";
+                }
+                UpdateSheetKeyboardLayout(force: true);
+            }
+            unbindBtn = MakeFullPrimaryButton(
+                _launcher.HallNexus.LastSignOutFailed ? "重试解除绑定" : "解除 Nexus 账号绑定",
+                new Color("2c1518"),
+                Danger,
+                TryUnbind,
+                height: 118f,
+                radius: 26);
+            _sheetContent.AddChild(unbindBtn);
             PresentSheet();
             return;
         }
 
-        _sheetContent.AddChild(MakeKeepSignedInCard(
+        var (keepCard, setKeepEditable) = MakeKeepSignedInCard(
             initial: true,
             subtitleWhenOn: "保存到系统钥匙串，应用更新后免重登",
             subtitleWhenOff: "仅本次打开有效，退出后不留存凭据",
-            on => keepNexusSignedIn = on));
+            on => keepNexusSignedIn = on);
+        _sheetContent.AddChild(keepCard);
 
+        bool nexusBusy = false;
         _sheetContent.AddChild(MakeSheetPrimaryButton("使用 SteaMux 标识网页授权", () =>
         {
+            if (nexusBusy) return;
+            nexusBusy = true;
+            setKeepEditable(false);
             statusLbl.Visible = true;
             statusLbl.AddThemeColorOverride("font_color", Cyan);
             statusLbl.Text = "正在启动 SteaMux 授权页面...";
             UpdateSheetKeyboardLayout(force: true);
             _launcher.HallAuthorizeNexusSsoAsync(msg =>
             {
+                bool isErr = msg.Contains("未") || msg.Contains("失败") || msg.Contains("断开");
+                if (isErr)
+                {
+                    nexusBusy = false;
+                    setKeepEditable(true);
+                }
                 if (GodotObject.IsInstanceValid(statusLbl))
                 {
                     statusLbl.Visible = true;
-                    bool isErr = msg.Contains("未") || msg.Contains("失败") || msg.Contains("断开");
                     statusLbl.AddThemeColorOverride("font_color", isErr ? Amber : Cyan);
                     statusLbl.Text = msg;
                     UpdateSheetKeyboardLayout(force: true);
@@ -3067,26 +3209,9 @@ public sealed partial class SteaMuxHall : Control
             Secret = true,
             CustomMinimumSize = new Vector2(0, 108),
         };
-        keyEdit.TextSubmitted += txt =>
+        void SubmitNexusKey()
         {
-            if (txt.Trim().Length > 0)
-            {
-                _launcher.HallBindNexusApiKeyAsync(txt, keepNexusSignedIn, err =>
-                {
-                    if (GodotObject.IsInstanceValid(statusLbl))
-                    {
-                        statusLbl.Visible = true;
-                        statusLbl.AddThemeColorOverride("font_color", Danger);
-                        statusLbl.Text = err;
-                        UpdateSheetKeyboardLayout(force: true);
-                    }
-                }).FireAndForget("Bind Nexus key");
-            }
-        };
-        _sheetContent.AddChild(keyEdit);
-        _sheetContent.AddChild(statusLbl);
-        _sheetContent.AddChild(MakeFullPrimaryButton("验证测试密钥", BgElevated, InkPrimary, () =>
-        {
+            if (nexusBusy) return;
             if (keyEdit.Text.Trim().Length == 0)
             {
                 statusLbl.Visible = true;
@@ -3095,8 +3220,15 @@ public sealed partial class SteaMuxHall : Control
                 UpdateSheetKeyboardLayout(force: true);
                 return;
             }
+            nexusBusy = true;
+            keyEdit.Editable = false;
+            setKeepEditable(false);
             _launcher.HallBindNexusApiKeyAsync(keyEdit.Text, keepNexusSignedIn, err =>
             {
+                nexusBusy = false;
+                if (GodotObject.IsInstanceValid(keyEdit))
+                    keyEdit.Editable = true;
+                setKeepEditable(true);
                 if (GodotObject.IsInstanceValid(statusLbl))
                 {
                     statusLbl.Visible = true;
@@ -3105,7 +3237,11 @@ public sealed partial class SteaMuxHall : Control
                     UpdateSheetKeyboardLayout(force: true);
                 }
             }).FireAndForget("Bind Nexus key");
-        }, height: 112f, radius: 26));
+        }
+        keyEdit.TextSubmitted += _ => SubmitNexusKey();
+        _sheetContent.AddChild(keyEdit);
+        _sheetContent.AddChild(statusLbl);
+        _sheetContent.AddChild(MakeFullPrimaryButton("验证测试密钥", BgElevated, InkPrimary, SubmitNexusKey, height: 112f, radius: 26));
         PresentSheet();
     }
 
@@ -3922,11 +4058,13 @@ public sealed partial class SteaMuxHall : Control
         _sheetContent.AddChild(userEdit);
         _sheetContent.AddChild(passEdit);
 
-        _sheetContent.AddChild(MakeKeepSignedInCard(
+        var (keepCard, setAuthKeepEditable) = MakeKeepSignedInCard(
             initial: true,
             subtitleWhenOn: "保存到系统钥匙串，应用覆盖更新后免重登",
             subtitleWhenOff: "仅本次会话有效，退出应用后自动清除",
-            on => _authKeepSignedIn = on));
+            on => _authKeepSignedIn = on);
+        _authKeepSignedInSetEditable = setAuthKeepEditable;
+        _sheetContent.AddChild(keepCard);
 
         _authGuardBox = new VBoxContainer { Visible = false, SizeFlagsHorizontal = SizeFlags.ExpandFill };
         _authGuardBox.AddThemeConstantOverride("separation", 16);
@@ -4012,6 +4150,7 @@ public sealed partial class SteaMuxHall : Control
     public void SetAuthInputsEditable(bool editable)
     {
         _authInputsLocked = !editable;
+        bool guardOpen = _authGuardBox != null && GodotObject.IsInstanceValid(_authGuardBox) && _authGuardBox.Visible;
         if (_authUserEdit != null && GodotObject.IsInstanceValid(_authUserEdit))
             _authUserEdit.Editable = editable;
         if (_authPassEdit != null && GodotObject.IsInstanceValid(_authPassEdit))
@@ -4019,16 +4158,19 @@ public sealed partial class SteaMuxHall : Control
             _authPassEdit.Editable = editable;
             _authPassEdit.Modulate = editable ? Colors.White : new Color(1f, 1f, 1f, 0.75f);
         }
+        // Lock "保持登录" once credentials are submitted and throughout Steam Guard verification so the visual toggle
+        // never drifts out of sync with the keepSignedIn choice captured for this login attempt!
+        _authKeepSignedInSetEditable?.Invoke(editable && !guardOpen);
         if (_authSubmitButton != null && GodotObject.IsInstanceValid(_authSubmitButton))
         {
-            bool guardOpen = _authGuardBox != null && GodotObject.IsInstanceValid(_authGuardBox) && _authGuardBox.Visible;
             _authSubmitButton.Modulate = (editable || guardOpen) ? Colors.White : new Color(1f, 1f, 1f, 0.55f);
         }
     }
 
-    private static Control MakeKeepSignedInCard(bool initial, string subtitleWhenOn, string subtitleWhenOff, Action<bool> onChanged)
+    private static (Control Card, Action<bool> SetEditable) MakeKeepSignedInCard(bool initial, string subtitleWhenOn, string subtitleWhenOff, Action<bool> onChanged)
     {
         bool state = initial;
+        bool editable = true;
         var card = new PanelContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
         card.AddThemeStyleboxOverride("panel", Box(new Color("0b131e"), new Color("1c2b3e"), 2, 24, 24, 18));
         var row = new HBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
@@ -4047,6 +4189,7 @@ public sealed partial class SteaMuxHall : Control
             ClearChildren(toggleHost);
             toggleHost.AddChild(MakeTogglePill(state, () =>
             {
+                if (!editable) return;
                 state = !state;
                 subLbl.Text = state ? subtitleWhenOn : subtitleWhenOff;
                 subLbl.AddThemeColorOverride("font_color", state ? Emerald : InkSecondary);
@@ -4058,7 +4201,15 @@ public sealed partial class SteaMuxHall : Control
         RebuildToggle();
         row.AddChild(toggleHost);
         card.AddChild(row);
-        return card;
+
+        void SetEditable(bool nextEditable)
+        {
+            editable = nextEditable;
+            if (GodotObject.IsInstanceValid(card))
+                card.Modulate = editable ? Colors.White : new Color(1f, 1f, 1f, 0.58f);
+        }
+
+        return (card, SetEditable);
     }
 
     public void UpdateAuthSheetStatus(string text, bool spinning, bool isError = false, bool showRetry = false)

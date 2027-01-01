@@ -53,7 +53,9 @@ public sealed class SteamOnlyHandler : DelegatingHandler
         switch (_cloudStorage)
         {
             case CloudStorageAccess.Download:
-                if (!(request.Method == HttpMethod.Get && SteamNetworkPolicy.IsCloudStorage(request.RequestUri)))
+                if (!(request.Method == HttpMethod.Get &&
+                      (SteamNetworkPolicy.IsCloudStorage(request.RequestUri) ||
+                       SteamNetworkPolicy.IsWorkshopPreviewStorage(request.RequestUri))))
                     SteamNetworkPolicy.RequireAllowed(request.RequestUri);
                 break;
             case CloudStorageAccess.Upload:

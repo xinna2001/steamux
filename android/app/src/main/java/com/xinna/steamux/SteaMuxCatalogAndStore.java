@@ -154,9 +154,10 @@ public final class SteaMuxCatalogAndStore {
         public boolean enabled;
         public final String issueWarning;
         public final int nexusModId;
+        public final String workshopFileId;
 
         public ModItem(String id, String name, String version, String source, String requiredFramework, boolean enabled) {
-            this(id, name, version, source, requiredFramework, enabled, null, 0);
+            this(id, name, version, source, requiredFramework, enabled, null, 0, "");
         }
 
         public ModItem(
@@ -169,6 +170,20 @@ public final class SteaMuxCatalogAndStore {
                 String issueWarning,
                 int nexusModId
         ) {
+            this(id, name, version, source, requiredFramework, enabled, issueWarning, nexusModId, "");
+        }
+
+        public ModItem(
+                String id,
+                String name,
+                String version,
+                String source,
+                String requiredFramework,
+                boolean enabled,
+                String issueWarning,
+                int nexusModId,
+                String workshopFileId
+        ) {
             this.id = id;
             this.name = name;
             this.version = version;
@@ -177,6 +192,7 @@ public final class SteaMuxCatalogAndStore {
             this.enabled = enabled;
             this.issueWarning = (issueWarning != null && !issueWarning.isEmpty()) ? issueWarning : null;
             this.nexusModId = nexusModId;
+            this.workshopFileId = workshopFileId != null ? workshopFileId : "";
         }
     }
 
@@ -417,12 +433,24 @@ public final class SteaMuxCatalogAndStore {
         public final int page;
         public final boolean requiresSignIn;
         public final List<WorkshopEntry> items;
+        public final String errorMessage;
 
         public WorkshopSearchPage(int totalCount, int page, boolean requiresSignIn, List<WorkshopEntry> items) {
+            this(totalCount, page, requiresSignIn, items, null);
+        }
+
+        public WorkshopSearchPage(
+                int totalCount,
+                int page,
+                boolean requiresSignIn,
+                List<WorkshopEntry> items,
+                String errorMessage
+        ) {
             this.totalCount = totalCount;
             this.page = page;
             this.requiresSignIn = requiresSignIn;
             this.items = items != null ? items : Collections.<WorkshopEntry>emptyList();
+            this.errorMessage = (errorMessage != null && !errorMessage.trim().isEmpty()) ? errorMessage.trim() : null;
         }
     }
 
@@ -1419,10 +1447,74 @@ public final class SteaMuxCatalogAndStore {
     // =========================================================================
     // Steam Encrypted Session (Zero Fake SteamIDs + Keep-Signed-In + Renewal!)
     // =========================================================================
+    private static final String STEAM_SESSION_V2_KEY = "steam_session_v2";
+
+    private static String encodeSteamSessionV2(String sid, String persona, String accessToken, String refreshToken) {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("v", 2);
+            obj.put("steamId64", sid != null ? sid : "");
+            obj.put("persona", persona != null ? persona : "");
+            obj.put("accessToken", accessToken != null ? accessToken : "");
+            obj.put("refreshToken", refreshToken != null ? refreshToken : "");
+            return obj.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static String[] tryParseSteamSessionV2(String raw) {
+        if (raw == null || raw.trim().length() < 12) return null;
+        try {
+            JSONObject obj = new JSONObject(raw);
+            String sid = obj.optString("steamId64", "").trim();
+            if (sid.length() < 15) return null;
+            String persona = obj.optString("persona", "").trim();
+            String access = obj.optString("accessToken", "");
+            String refresh = obj.optString("refreshToken", "");
+            return new String[]{sid, persona, access, refresh};
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private boolean hasSurvivingPersistedSteamAuth() {
+        SteaMuxKeystoreVault.ReadResult r1 = vault.readSecretWithStatus(STEAM_SESSION_V2_KEY);
+        if (r1.status != SteaMuxKeystoreVault.ReadStatus.NOT_FOUND) return true;
+        SteaMuxKeystoreVault.ReadResult r2 = vault.readSecretWithStatus("steam_id64");
+        return r2.status != SteaMuxKeystoreVault.ReadStatus.NOT_FOUND;
+    }
+
+    private String getEffectiveSteamLoginCookie() {
+        synchronized (STEAM_SESSION_LOCK) {
+            if (sessionOnlySteamId64 != null && sessionOnlySteamId64.length() >= 15) {
+                if (sessionOnlyAccessToken != null && !sessionOnlyAccessToken.isEmpty()) {
+                    return "steamLoginSecure=" + sessionOnlySteamId64 + "%7C%7C" + sessionOnlyAccessToken;
+                }
+                return null;
+            }
+        }
+        String[] v2 = tryParseSteamSessionV2(vault.getSecret(STEAM_SESSION_V2_KEY));
+        if (v2 != null) {
+            return !v2[2].isEmpty() ? ("steamLoginSecure=" + v2[0] + "%7C%7C" + v2[2]) : null;
+        }
+        return vault.getSecret("steam_login_secure");
+    }
+
     public int getSteamAuthState() {
         synchronized (STEAM_SESSION_LOCK) {
             if (sessionOnlySteamId64 != null && sessionOnlySteamId64.length() >= 15) {
                 return STEAM_AUTH_SESSION_ONLY;
+            }
+        }
+        SteaMuxKeystoreVault.ReadResult v2Res = vault.readSecretWithStatus(STEAM_SESSION_V2_KEY);
+        if (v2Res.status == SteaMuxKeystoreVault.ReadStatus.LOCKED_OR_ERROR) {
+            return STEAM_AUTH_TEMPORARILY_LOCKED;
+        }
+        if (v2Res.status == SteaMuxKeystoreVault.ReadStatus.FOUND) {
+            String[] parsed = tryParseSteamSessionV2(v2Res.value);
+            if (parsed != null) {
+                return STEAM_AUTH_SAVED_PERSISTENT;
             }
         }
         SteaMuxKeystoreVault.ReadResult sidRes = vault.readSecretWithStatus("steam_id64");
@@ -1469,6 +1561,8 @@ public final class SteaMuxCatalogAndStore {
                 return sessionOnlySteamId64;
             }
         }
+        String[] v2 = tryParseSteamSessionV2(vault.getSecret(STEAM_SESSION_V2_KEY));
+        if (v2 != null) return v2[0];
         return vault.getSecret("steam_id64");
     }
 
@@ -1486,6 +1580,8 @@ public final class SteaMuxCatalogAndStore {
                 return "SteamID " + sessionOnlySteamId64;
             }
         }
+        String[] v2 = tryParseSteamSessionV2(vault.getSecret(STEAM_SESSION_V2_KEY));
+        if (v2 != null && !v2[1].isEmpty()) return v2[1];
         String name = prefs.getString("steam_persona", null);
         String sid = getSteamId64();
         if (name != null && !name.isEmpty()) return name;
@@ -1521,8 +1617,11 @@ public final class SteaMuxCatalogAndStore {
         String persona = !cleanAcct.isEmpty()
                 ? cleanAcct
                 : ("Steam 用户 " + steamId64.substring(Math.max(0, steamId64.length() - 6)));
+        String safeAccess = accessToken != null ? accessToken : "";
+        String safeRefresh = refreshToken != null ? refreshToken : "";
 
         if (!keepSignedIn) {
+            vault.removeSecret(STEAM_SESSION_V2_KEY);
             vault.removeSecret("steam_id64");
             vault.removeSecret("steam_login_secure");
             vault.removeSecret("steam_refresh_token");
@@ -1538,17 +1637,36 @@ public final class SteaMuxCatalogAndStore {
             return STEAM_AUTH_SESSION_ONLY;
         }
 
-        boolean okSid = vault.putSecret("steam_id64", steamId64);
-        boolean okCookie = (accessToken == null || accessToken.isEmpty())
-                || vault.putSecret("steam_login_secure", "steamLoginSecure=" + steamId64 + "%7C%7C" + accessToken);
-        boolean okRefresh = (refreshToken == null || refreshToken.isEmpty())
-                || vault.putSecret("steam_refresh_token", refreshToken);
+        String recordJson = encodeSteamSessionV2(steamId64, persona, safeAccess, safeRefresh);
+        boolean persisted = !recordJson.isEmpty() && vault.putSecret(STEAM_SESSION_V2_KEY, recordJson);
+        if (persisted) {
+            SteaMuxKeystoreVault.ReadResult verify = vault.readSecretWithStatus(STEAM_SESSION_V2_KEY);
+            String[] vp = verify.status == SteaMuxKeystoreVault.ReadStatus.FOUND ? tryParseSteamSessionV2(verify.value) : null;
+            persisted = vp != null
+                    && steamId64.equals(vp[0])
+                    && persona.equals(vp[1])
+                    && safeAccess.equals(vp[2])
+                    && safeRefresh.equals(vp[3]);
+        }
 
-        if (!okSid || !okCookie || !okRefresh) {
-            // Never silently claim persistent binding when Keystore write fails: fall back honestly to SessionOnly!
+        if (!persisted) {
+            // Never silently claim persistent binding or leave half-written split keys when Keystore write fails!
+            vault.removeSecret(STEAM_SESSION_V2_KEY);
             vault.removeSecret("steam_id64");
             vault.removeSecret("steam_login_secure");
             vault.removeSecret("steam_refresh_token");
+            prefs.edit().remove("steam_persona").commit();
+            if (hasSurvivingPersistedSteamAuth()) {
+                synchronized (STEAM_SESSION_LOCK) {
+                    sessionOnlySteamId64 = null;
+                    sessionOnlyPersona = null;
+                    sessionOnlyAccessToken = null;
+                    sessionOnlyRefreshToken = null;
+                    steamPersistenceFallback = true;
+                    steamTokenExpiredNoticePending = false;
+                }
+                return getSteamAuthState();
+            }
             synchronized (STEAM_SESSION_LOCK) {
                 sessionOnlySteamId64 = steamId64;
                 sessionOnlyPersona = persona;
@@ -1560,7 +1678,10 @@ public final class SteaMuxCatalogAndStore {
             return STEAM_AUTH_SESSION_ONLY;
         }
 
-        SharedPreferences.Editor ed = prefs.edit().putString("steam_persona", persona);
+        vault.removeSecret("steam_id64");
+        vault.removeSecret("steam_login_secure");
+        vault.removeSecret("steam_refresh_token");
+        SharedPreferences.Editor ed = prefs.edit().remove("steam_persona");
         if (!cleanAcct.isEmpty()) {
             ed.putString("steam_last_account_name", cleanAcct);
         }
@@ -1576,7 +1697,7 @@ public final class SteaMuxCatalogAndStore {
         return STEAM_AUTH_SAVED_PERSISTENT;
     }
 
-    public void signOutSteam() {
+    public boolean signOutSteam() {
         synchronized (STEAM_SESSION_LOCK) {
             sessionOnlySteamId64 = null;
             sessionOnlyPersona = null;
@@ -1585,10 +1706,24 @@ public final class SteaMuxCatalogAndStore {
             steamPersistenceFallback = false;
             steamTokenExpiredNoticePending = false;
         }
+        vault.removeSecret(STEAM_SESSION_V2_KEY);
         vault.removeSecret("steam_id64");
         vault.removeSecret("steam_login_secure");
         vault.removeSecret("steam_refresh_token");
         prefs.edit().remove("steam_persona").commit();
+        return !hasSurvivingPersistedSteamAuth();
+    }
+
+    public String getSteamRefreshTokenForWorkshop() {
+        synchronized (STEAM_SESSION_LOCK) {
+            if (sessionOnlySteamId64 != null && sessionOnlySteamId64.length() >= 15) {
+                return sessionOnlyRefreshToken != null ? sessionOnlyRefreshToken : "";
+            }
+        }
+        String[] v2 = tryParseSteamSessionV2(vault.getSecret(STEAM_SESSION_V2_KEY));
+        if (v2 != null) return v2[3];
+        String rt = vault.getSecret("steam_refresh_token");
+        return rt != null ? rt : "";
     }
 
     private static String extractTokenFromLoginCookie(String cookie) {
@@ -1610,13 +1745,16 @@ public final class SteaMuxCatalogAndStore {
      */
     public String ensureFreshSteamAccessToken() {
         String sid;
+        String persona = "";
         String currentAccess;
         String refreshToken;
         boolean inSessionOnly;
+        boolean fromV2 = false;
         synchronized (STEAM_SESSION_LOCK) {
             inSessionOnly = sessionOnlySteamId64 != null && sessionOnlySteamId64.length() >= 15;
             if (inSessionOnly) {
                 sid = sessionOnlySteamId64;
+                persona = sessionOnlyPersona != null ? sessionOnlyPersona : "";
                 currentAccess = sessionOnlyAccessToken;
                 refreshToken = sessionOnlyRefreshToken;
             } else {
@@ -1626,9 +1764,19 @@ public final class SteaMuxCatalogAndStore {
             }
         }
         if (!inSessionOnly) {
-            sid = vault.getSecret("steam_id64");
-            currentAccess = extractTokenFromLoginCookie(vault.getSecret("steam_login_secure"));
-            refreshToken = vault.getSecret("steam_refresh_token");
+            String[] v2 = tryParseSteamSessionV2(vault.getSecret(STEAM_SESSION_V2_KEY));
+            if (v2 != null) {
+                fromV2 = true;
+                sid = v2[0];
+                persona = v2[1];
+                currentAccess = v2[2];
+                refreshToken = v2[3];
+            } else {
+                sid = vault.getSecret("steam_id64");
+                persona = prefs.getString("steam_persona", "");
+                currentAccess = extractTokenFromLoginCookie(vault.getSecret("steam_login_secure"));
+                refreshToken = vault.getSecret("steam_refresh_token");
+            }
         }
         if (sid == null || sid.length() < 15) return null;
 
@@ -1653,6 +1801,11 @@ public final class SteaMuxCatalogAndStore {
             if (inSessionOnly) {
                 synchronized (STEAM_SESSION_LOCK) {
                     sessionOnlyAccessToken = ren.accessToken;
+                }
+            } else if (fromV2) {
+                String updated = encodeSteamSessionV2(sid, persona, ren.accessToken, refreshToken);
+                if (!updated.isEmpty()) {
+                    vault.putSecret(STEAM_SESSION_V2_KEY, updated);
                 }
             } else {
                 vault.putSecret("steam_login_secure", "steamLoginSecure=" + sid + "%7C%7C" + ren.accessToken);
@@ -1714,7 +1867,7 @@ public final class SteaMuxCatalogAndStore {
             conn = (HttpURLConnection) url.openConnection();
             conn.setConnectTimeout(6000);
             conn.setReadTimeout(8000);
-            String cookie = vault.getSecret("steam_login_secure");
+            String cookie = getEffectiveSteamLoginCookie();
             if (cookie != null) {
                 conn.setRequestProperty("Cookie", cookie);
             }
@@ -1853,12 +2006,12 @@ public final class SteaMuxCatalogAndStore {
         Arrays.sort(children, Comparator.comparing(File::getName));
 
         final class RawMod {
-            final String id, uniqueId, name, ver, cleanSemVer, src, reqFw, minApiVer;
+            final String id, uniqueId, name, ver, cleanSemVer, src, reqFw, minApiVer, workshopFileId;
             final List<String> reqDeps;
             final int nexusModId;
             final boolean userOn;
             RawMod(String id, String uniqueId, String name, String ver, String cleanSemVer, String src, String reqFw,
-                   String minApiVer, List<String> reqDeps, int nexusModId, boolean userOn) {
+                   String minApiVer, List<String> reqDeps, int nexusModId, String workshopFileId, boolean userOn) {
                 this.id = id;
                 this.uniqueId = uniqueId;
                 this.name = name;
@@ -1869,6 +2022,7 @@ public final class SteaMuxCatalogAndStore {
                 this.minApiVer = minApiVer;
                 this.reqDeps = reqDeps;
                 this.nexusModId = nexusModId;
+                this.workshopFileId = workshopFileId != null ? workshopFileId : "";
                 this.userOn = userOn;
             }
         }
@@ -1889,6 +2043,7 @@ public final class SteaMuxCatalogAndStore {
             String minApiVer = "";
             String reqDepsCsv = "";
             int nxId = 0;
+            String wsFileId = "";
             File meta = new File(dir, "steamux-mod.json");
             if (meta.isFile()) {
                 try {
@@ -1900,6 +2055,7 @@ public final class SteaMuxCatalogAndStore {
                     reqFw = obj.optString("requiredFramework", "");
                     minApiVer = obj.optString("minimumApiVersion", "");
                     reqDepsCsv = obj.optString("requiredDepsCsv", "");
+                    wsFileId = obj.optString("workshopFileId", "").trim();
                     String nxStr = obj.optString("nexusModId", "0");
                     try { nxId = Integer.parseInt(nxStr.trim()); } catch (NumberFormatException ignored) {}
                 } catch (Exception ignored) {}
@@ -1935,7 +2091,7 @@ public final class SteaMuxCatalogAndStore {
 
             boolean userOn = prefs.getBoolean("mod_on_" + appId + "_" + id, true);
             String cleanSemVer = ver.trim().replaceFirst("^[vV]", "");
-            rawList.add(new RawMod(id, uniqueId, name, ver, cleanSemVer, src, reqFw, minApiVer, reqDeps, nxId, userOn));
+            rawList.add(new RawMod(id, uniqueId, name, ver, cleanSemVer, src, reqFw, minApiVer, reqDeps, nxId, wsFileId, userOn));
         }
 
         boolean masterOn = isModsMasterEnabled(appId);
@@ -1999,7 +2155,7 @@ public final class SteaMuxCatalogAndStore {
             }
             boolean effectiveOn = masterOn && Boolean.TRUE.equals(depReadyById.get(r.id));
             String warn = warnById.get(r.id);
-            out.add(new ModItem(r.id, r.name, r.ver, r.src, r.reqFw, effectiveOn, warn, r.nexusModId));
+            out.add(new ModItem(r.id, r.name, r.ver, r.src, r.reqFw, effectiveOn, warn, r.nexusModId, r.workshopFileId));
         }
         return out;
         }
@@ -2023,24 +2179,66 @@ public final class SteaMuxCatalogAndStore {
     }
 
     /**
+     * Single-scan O(N) map of all installed Nexus Mod states:
+     * 1 = active & ready, 2 = missing/incompatible dependencies, 3 = installed but disabled.
+     */
+    public Map<Integer, Integer> getAllNexusModStates(int appId) {
+        List<ModItem> all = listInstalledMods(appId);
+        Map<Integer, boolean[]> agg = new LinkedHashMap<>();
+        for (ModItem m : all) {
+            if (m.nexusModId <= 0) continue;
+            boolean[] flags = agg.get(m.nexusModId);
+            if (flags == null) {
+                flags = new boolean[]{true, false}; // [allActive, anyWarn]
+                agg.put(m.nexusModId, flags);
+            }
+            if (!m.enabled) flags[0] = false;
+            if (m.issueWarning != null) flags[1] = true;
+        }
+        Map<Integer, Integer> out = new LinkedHashMap<>();
+        for (Map.Entry<Integer, boolean[]> e : agg.entrySet()) {
+            boolean allActive = e.getValue()[0];
+            boolean anyWarn = e.getValue()[1];
+            int st = (allActive && !anyWarn) ? 1 : (anyWarn ? 2 : 3);
+            out.put(e.getKey(), st);
+        }
+        return out;
+    }
+
+    /**
+     * Single-scan O(N) map of all installed Steam Workshop item states:
+     * 1 = active & ready, 2 = missing/incompatible dependencies, 3 = installed but disabled.
+     */
+    public Map<String, Integer> getAllWorkshopModStates(int appId) {
+        List<ModItem> all = listInstalledMods(appId);
+        Map<String, boolean[]> agg = new LinkedHashMap<>();
+        for (ModItem m : all) {
+            if (m.workshopFileId == null || m.workshopFileId.isEmpty()) continue;
+            boolean[] flags = agg.get(m.workshopFileId);
+            if (flags == null) {
+                flags = new boolean[]{true, false};
+                agg.put(m.workshopFileId, flags);
+            }
+            if (!m.enabled) flags[0] = false;
+            if (m.issueWarning != null) flags[1] = true;
+        }
+        Map<String, Integer> out = new LinkedHashMap<>();
+        for (Map.Entry<String, boolean[]> e : agg.entrySet()) {
+            boolean allActive = e.getValue()[0];
+            boolean anyWarn = e.getValue()[1];
+            int st = (allActive && !anyWarn) ? 1 : (anyWarn ? 2 : 3);
+            out.put(e.getKey(), st);
+        }
+        return out;
+    }
+
+    /**
      * 0 = not installed, 1 = active & ready, 2 = missing/incompatible dependencies, 3 = installed but disabled.
      */
     public int getNexusModState(int appId, int nexusModId) {
         if (nexusModId <= 0) return 0;
-        boolean foundAny = false;
-        boolean allActive = true;
-        boolean anyWarn = false;
-        for (ModItem m : listInstalledMods(appId)) {
-            if (m.nexusModId == nexusModId) {
-                foundAny = true;
-                if (!m.enabled) allActive = false;
-                if (m.issueWarning != null) anyWarn = true;
-            }
-        }
-        if (!foundAny) return 0;
-        if (allActive && !anyWarn) return 1;
-        if (anyWarn) return 2;
-        return 3;
+        Integer st = getAllNexusModStates(appId).get(nexusModId);
+        return st != null ? st : 0;
     }
 
     public void setSingleModEnabled(int appId, String modId, boolean enabled) {
@@ -2085,17 +2283,32 @@ public final class SteaMuxCatalogAndStore {
     }
 
     public String importModZip(int appId, Uri uri) throws Exception {
-        return importModZipInternal(appId, uri, null, 0);
+        return importModZipInternal(appId, uri, null, 0, "", null);
     }
 
     public String importModZipFile(int appId, File zipFile, String sourceOverride, int nexusModId) throws Exception {
         if (zipFile == null || !zipFile.isFile()) {
             throw new java.io.IOException("未找到下载的模组压缩包");
         }
-        return importModZipInternal(appId, Uri.fromFile(zipFile), sourceOverride, nexusModId);
+        return importModZipInternal(appId, Uri.fromFile(zipFile), sourceOverride, nexusModId, "", null);
     }
 
-    private String importModZipInternal(int appId, Uri uri, String sourceOverride, int nexusModId) throws Exception {
+    public String importWorkshopZipFile(int appId, File zipFile, String workshopFileId, String fallbackTitle) throws Exception {
+        if (zipFile == null || !zipFile.isFile()) {
+            throw new java.io.IOException("未找到下载的创意工坊模组文件");
+        }
+        String cleanWsId = workshopFileId != null ? workshopFileId.trim() : "";
+        return importModZipInternal(appId, Uri.fromFile(zipFile), "创意工坊", 0, cleanWsId, fallbackTitle);
+    }
+
+    private String importModZipInternal(
+            int appId,
+            Uri uri,
+            String sourceOverride,
+            int nexusModId,
+            String workshopFileId,
+            String fallbackDisplayName
+    ) throws Exception {
         synchronized (modsTxLock) {
         String fallbackId = "mod_" + (System.currentTimeMillis() % 100000);
         String rawLast = uri.getLastPathSegment();
@@ -2252,6 +2465,9 @@ public final class SteaMuxCatalogAndStore {
                     if (nexusModId > 0) {
                         meta.put("nexusModId", String.valueOf(nexusModId));
                     }
+                    if (workshopFileId != null && !workshopFileId.isEmpty()) {
+                        meta.put("workshopFileId", workshopFileId);
+                    }
                     writeFileStringAtomically(new File(unitStage, "steamux-mod.json"), meta.toString(2));
 
                     String prefKey = "mod_on_" + appId + "_" + unitId;
@@ -2274,9 +2490,13 @@ public final class SteaMuxCatalogAndStore {
                     }
                 }
             } else {
-                String modId = fallbackId;
-                String rawUniqueId = fallbackId;
-                String displayName = fallbackId;
+                String modId = (workshopFileId != null && !workshopFileId.isEmpty())
+                        ? sanitizeFolderId("ws_" + workshopFileId)
+                        : fallbackId;
+                String rawUniqueId = modId;
+                String displayName = (fallbackDisplayName != null && !fallbackDisplayName.trim().isEmpty())
+                        ? fallbackDisplayName.trim()
+                        : fallbackId;
                 String version = "1.0.0";
                 String source = defaultSource;
                 String requiredFramework = "";
@@ -2356,6 +2576,9 @@ public final class SteaMuxCatalogAndStore {
                 meta.put("batchId", batchId);
                 if (nexusModId > 0) {
                     meta.put("nexusModId", String.valueOf(nexusModId));
+                }
+                if (workshopFileId != null && !workshopFileId.isEmpty()) {
+                    meta.put("workshopFileId", workshopFileId);
                 }
                 writeFileStringAtomically(new File(unitStage, "steamux-mod.json"), meta.toString(2));
 
@@ -3275,6 +3498,15 @@ public final class SteaMuxCatalogAndStore {
         int safePage = Math.max(1, page);
         String trimmedQuery = query != null ? query.trim() : "";
 
+        if (!SteaMuxAndroidSteamAuth.hasActiveNetwork(appContext)) {
+            return new WorkshopSearchPage(
+                    0,
+                    safePage,
+                    !isSteamSignedIn(),
+                    Collections.<WorkshopEntry>emptyList(),
+                    "连不上 Steam 创意工坊，请检查网络后重试");
+        }
+
         // 1. Direct Workshop ID / URL lookup via official ISteamRemoteStorage/GetPublishedFileDetails/v1/ (works without login!)
         String directId = parseWorkshopNumericId(trimmedQuery);
         if (directId != null) {
@@ -3295,7 +3527,7 @@ public final class SteaMuxCatalogAndStore {
                     JSONArray arr = resp != null ? resp.optJSONArray("publishedfiledetails") : null;
                     List<WorkshopEntry> parsed = parsePublishedFileArray(arr, appId);
                     if (!parsed.isEmpty()) {
-                        return new WorkshopSearchPage(parsed.size(), 1, false, parsed);
+                        return new WorkshopSearchPage(parsed.size(), 1, false, parsed, null);
                     }
                 }
             } catch (Exception ignored) {
@@ -3308,9 +3540,11 @@ public final class SteaMuxCatalogAndStore {
         String accessToken = ensureFreshSteamAccessToken();
         String sid = getSteamId64();
         if (sortMode == WS_SORT_SUBSCRIBED && (accessToken == null || accessToken.isEmpty() || sid == null)) {
-            return new WorkshopSearchPage(0, safePage, true, Collections.<WorkshopEntry>emptyList());
+            return new WorkshopSearchPage(0, safePage, true, Collections.<WorkshopEntry>emptyList(), null);
         }
+        boolean apiAttempted = false;
         if (accessToken != null && !accessToken.isEmpty()) {
+            apiAttempted = true;
             HttpURLConnection apiConn = null;
             try {
                 String apiUrl;
@@ -3376,7 +3610,8 @@ public final class SteaMuxCatalogAndStore {
                             Math.max(total, (safePage - 1) * 24 + parsed.size()),
                             safePage,
                             false,
-                            parsed);
+                            parsed,
+                            null);
                 }
             } catch (Exception ignored) {
             } finally {
@@ -3386,6 +3621,7 @@ public final class SteaMuxCatalogAndStore {
 
         // 3. Fallback unauthenticated community HTML scrape (for overseas unauthenticated browsing)
         List<WorkshopEntry> results = new ArrayList<>();
+        boolean communityOk = false;
         HttpURLConnection conn = null;
         try {
             String browseSort;
@@ -3403,9 +3639,10 @@ public final class SteaMuxCatalogAndStore {
             conn.setConnectTimeout(4500);
             conn.setReadTimeout(5500);
             conn.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8");
-            String cookie = vault.getSecret("steam_login_secure");
+            String cookie = getEffectiveSteamLoginCookie();
             if (cookie != null) conn.setRequestProperty("Cookie", cookie);
             if (conn.getResponseCode() == 200) {
+                communityOk = true;
                 String html = readUtf8(conn.getInputStream());
                 Matcher m = Pattern.compile(
                         "sharedfiles/filedetails/\\?id=([0-9]+)[^>]*>\\s*<div class=\"workshopItemTitle[^\"]*\">([^<]+)</div>")
@@ -3421,7 +3658,12 @@ public final class SteaMuxCatalogAndStore {
         } finally {
             if (conn != null) conn.disconnect();
         }
-        return new WorkshopSearchPage(results.size(), safePage, results.isEmpty() && !isSteamSignedIn(), results);
+        String err = (!communityOk && results.isEmpty())
+                ? (apiAttempted || isSteamSignedIn()
+                        ? "连不上 Steam 创意工坊，请检查网络后重试"
+                        : "请先登录 Steam 或检查网络后重试")
+                : null;
+        return new WorkshopSearchPage(results.size(), safePage, results.isEmpty() && !isSteamSignedIn(), results, err);
     }
 
     private static List<WorkshopEntry> parsePublishedFileArray(JSONArray arr, int expectedAppId) {
@@ -5361,7 +5603,7 @@ public final class SteaMuxCatalogAndStore {
         return sum;
     }
 
-    private static void deleteRecursive(File f) {
+    public static void deleteRecursive(File f) {
         if (f == null || !f.exists()) return;
         if (f.isDirectory()) {
             File[] c = f.listFiles();

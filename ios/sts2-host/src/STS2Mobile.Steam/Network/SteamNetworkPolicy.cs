@@ -47,8 +47,13 @@ public static class SteamNetworkPolicy
     [
         // Alibaba Cloud OSS (Singapore and Hong Kong, transfer acceleration)
         "steamcloud-sgp.oss-accelerate.aliyuncs.com",
-        "steamcloud-hkg.oss-accelerate.aliyuncs.com",
-        // Akamai & Steam UGC Workshop preview images (GET-only via ForCloudDownloads)
+        "steamcloud-hkg.oss-accelerate.aliyuncs.com"
+    ];
+
+    // Read-only Steam UGC / Workshop preview image CDN hosts (permitted strictly for GET downloads,
+    // never for CloudStorageAccess.Upload PUT/POST requests).
+    private static readonly string[] WorkshopPreviewExactHosts =
+    [
         "steamusercontent-a.akamaihd.net",
         "steamuserimages-a.akamaihd.net",
         "images.steamusercontent.com",
@@ -110,6 +115,20 @@ public static class SteamNetworkPolicy
         string normalized = host.ToLowerInvariant();
         return CloudStorageExactHosts.Contains(normalized, StringComparer.Ordinal) ||
                CloudStorageHosts.Any(pattern => pattern.IsMatch(normalized));
+    }
+
+    public static bool IsWorkshopPreviewStorage(Uri? uri)
+    {
+        return uri is { IsAbsoluteUri: true } && uri.Scheme == "https" && uri.Port == 443 &&
+            string.IsNullOrEmpty(uri.UserInfo) && string.IsNullOrEmpty(uri.Fragment) &&
+            IsWorkshopPreviewHost(uri.IdnHost);
+    }
+
+    public static bool IsWorkshopPreviewHost(string? host)
+    {
+        if (string.IsNullOrWhiteSpace(host)) return false;
+        string normalized = host.ToLowerInvariant();
+        return WorkshopPreviewExactHosts.Contains(normalized, StringComparer.Ordinal);
     }
 
     /// <summary>

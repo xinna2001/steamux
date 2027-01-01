@@ -371,6 +371,7 @@ public class JSONArray {
     public int length() { return items.size(); }
     public JSONObject getJSONObject(int i) { return items.get(i); }
     public JSONObject optJSONObject(int i) { return (i >= 0 && i < items.size()) ? items.get(i) : null; }
+    public int optInt(int i) { return 0; }
 }
 """,
             "org/json/JSONObject.java": """
@@ -416,6 +417,7 @@ public class JSONObject {
             }
         }
     }
+    public boolean has(String k) { return map.containsKey(k); }
     public JSONObject put(String k, Object v) { map.put(k, v); return this; }
     public JSONObject optJSONObject(String k) { Object v = map.get(k); return v instanceof JSONObject ? (JSONObject) v : null; }
     public JSONArray optJSONArray(String k) { Object v = map.get(k); return v instanceof JSONArray ? (JSONArray) v : null; }
@@ -424,6 +426,8 @@ public class JSONObject {
     public long optLong(String k, long d) { Object v = map.get(k); return v instanceof Number ? ((Number) v).longValue() : d; }
     public double optDouble(String k, double d) { Object v = map.get(k); return v instanceof Number ? ((Number) v).doubleValue() : d; }
     public boolean optBoolean(String k, boolean d) { Object v = map.get(k); return v instanceof Boolean ? (Boolean) v : d; }
+    @Override
+    public String toString() { return toString(0); }
     public String toString(int indent) {
         StringBuilder sb = new StringBuilder("{");
         Object arr = map.get("mergedDlcs");
@@ -440,7 +444,13 @@ public class JSONObject {
             for (Map.Entry<String, Object> e : map.entrySet()) {
                 if (!first) sb.append(",");
                 first = false;
-                sb.append("\\"").append(e.getKey()).append("\\":\\"").append(String.valueOf(e.getValue())).append("\\"");
+                Object val = e.getValue();
+                sb.append("\\"").append(e.getKey()).append("\\":");
+                if (val instanceof Boolean || val instanceof Number) {
+                    sb.append(val);
+                } else {
+                    sb.append("\\"").append(String.valueOf(val)).append("\\"");
+                }
             }
         }
         sb.append("}");
@@ -464,6 +474,7 @@ public class SteaMuxKeystoreVault {
     public static int switchCountdown = -1;
     public static boolean simulateLocked = false;
     public static boolean simulateWriteFail = false;
+    public static boolean simulateDeleteFail = false;
     private static final Map<String, String> extras = new HashMap<>();
     public static void resetTestVault() {
         activeSid = null;
@@ -471,6 +482,7 @@ public class SteaMuxKeystoreVault {
         switchCountdown = -1;
         simulateLocked = false;
         simulateWriteFail = false;
+        simulateDeleteFail = false;
         extras.clear();
     }
     public SteaMuxKeystoreVault(Context ctx) {}
@@ -499,6 +511,7 @@ public class SteaMuxKeystoreVault {
         return true;
     }
     public boolean removeSecret(String k) {
+        if (simulateDeleteFail || simulateLocked) return false;
         if ("steam_id64".equals(k)) activeSid = null;
         else extras.remove(k);
         return true;
@@ -526,11 +539,15 @@ public class NetworkCapabilities {
             "android/util/Base64.java": """
 package android.util;
 public class Base64 {
+    public static final int DEFAULT = 0;
     public static final int NO_WRAP = 2;
     public static final int NO_PADDING = 1;
     public static final int URL_SAFE = 8;
     public static String encodeToString(byte[] input, int flags) {
         return java.util.Base64.getEncoder().encodeToString(input);
+    }
+    public static byte[] decode(String str, int flags) {
+        return java.util.Base64.getDecoder().decode(str);
     }
 }
 """,
@@ -1510,7 +1527,238 @@ public class AndroidFullRegressionRunner {
                 pendingMarker.setReadable(true, true);
             }
         }
+        pendingMarker.delete();
+
+        // 6. RC2: Atomic single-record Nexus & Steam switch + delete failure honesty + 401 revoked key cleanup!
+        nexus.saveValidatedCredentials("nx_key_A_123456", "Sample A", true, true);
+        store.saveAuthenticatedSteamSession("76561198011112222", "SampleSteamA", freshMintedAccess, validRefresh, true);
+
+        // Read-only vault during switch (both write & delete fail): MUST preserve Sample A consistently across active & fresh instances!
+        SteaMuxKeystoreVault.simulateWriteFail = true;
+        SteaMuxKeystoreVault.simulateDeleteFail = true;
+        SteaMuxNexusClient.AccountStatus roSwitch = nexus.saveValidatedCredentials("nx_key_B_999999", "Sample B", false, true);
+        int roSteamSwitch = store.saveAuthenticatedSteamSession("76561198099998888", "SampleSteamB", freshMintedAccess, validRefresh, true);
+        boolean nxDelOk = nexus.signOut();
+        boolean stDelOk = store.signOutSteam();
+        SteaMuxKeystoreVault.simulateWriteFail = false;
+        SteaMuxKeystoreVault.simulateDeleteFail = false;
+        SteaMuxNexusClient freshNexus = new SteaMuxNexusClient(ctx);
+        SteaMuxCatalogAndStore freshStore = new SteaMuxCatalogAndStore(ctx);
+        if (nxDelOk || stDelOk
+                || roSwitch.authState != SteaMuxNexusClient.AUTH_SAVED_PERSISTENT || !roSwitch.persistenceFallback
+                || roSteamSwitch != SteaMuxCatalogAndStore.STEAM_AUTH_SAVED_PERSISTENT
+                || !"Sample A".equals(freshNexus.getAccountStatus().userName) || !freshNexus.getAccountStatus().isPremium
+                || !"76561198011112222".equals(freshStore.getSteamId64()) || !"SampleSteamA".equals(freshStore.getSteamAccountLabel())) {
+            throw new AssertionError("RC2 Android read-only switch or failed signOut caused split/dishonest identity!");
+        }
+
+        // Revoked Nexus API key returning HTTP 401 on re-validation MUST clear stale stored binding!
+        SteaMuxNexusClient.setTransportOverrideForTests((u, k) -> new SteaMuxNexusClient.HttpResponse(401, "{}"));
+        boolean caught401 = false;
+        try {
+            nexus.validateAndSaveApiKey("nx_key_A_123456", true);
+        } catch (IOException expected) {
+            caught401 = true;
+        }
+        SteaMuxNexusClient.setTransportOverrideForTests(null);
+        if (!caught401 || nexus.getAccountStatus().authorized || new SteaMuxNexusClient(ctx).getAccountStatus().authorized) {
+            throw new AssertionError("RC2 Android 401 revoked Nexus API key left stale local binding intact!");
+        }
+
+        // 7. RC2: End-to-end SteaMuxAndroidWorkshopDownloader topological install (direct UGC prerequisite + encrypted SteamPipe DepotManifest + ownership denial)!
+        store.saveAuthenticatedSteamSession("76561198011112222", "SampleSteamA", freshMintedAccess, validRefresh, true);
+        final byte[] depotKey = new byte[32];
+        for (int i = 0; i < 32; i++) depotKey[i] = (byte) (0x21 + i);
+
+        // Build direct UGC ZIP for prerequisite child 3428910011 ("BaseLib")
+        ByteArrayOutputStream childZipBos = new ByteArrayOutputStream();
+        try (ZipOutputStream zos = new ZipOutputStream(childZipBos)) {
+            zos.putNextEntry(new ZipEntry("mod_manifest.json"));
+            zos.write("{\\"id\\":\\"BaseLib\\",\\"name\\":\\"BaseLib\\",\\"version\\":\\"1.2.0\\"}".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+            zos.putNextEntry(new ZipEntry("BaseLib.dll"));
+            zos.write(new byte[]{0x4D, 0x5A, 0x11, 0x22});
+            zos.closeEntry();
+        }
+        final byte[] childUgcBytes = childZipBos.toByteArray();
+
+        // Build encrypted-filename SteamPipe DepotManifest + AES-256 ZIP chunk for root 3429150220 ("Minty Spire 2")
+        final byte[] rootManifestFilePlain = "{\\"id\\":\\"MintySpire2\\",\\"name\\":\\"Minty Spire 2\\",\\"version\\":\\"2.0.1\\"}".getBytes(StandardCharsets.UTF_8);
+        final byte[] rootFileSha1 = java.security.MessageDigest.getInstance("SHA-1").digest(rootManifestFilePlain);
+        final int rootAdler = SteaMuxAndroidWorkshopDownloader.computeSteamAdlerHash(rootManifestFilePlain, 0, rootManifestFilePlain.length);
+        final byte[] chunkSha = new byte[20];
+        for (int i = 0; i < 20; i++) chunkSha[i] = (byte) (0xA0 + i);
+
+        ByteArrayOutputStream chunkZipBos = new ByteArrayOutputStream();
+        try (ZipOutputStream zos = new ZipOutputStream(chunkZipBos)) {
+            zos.putNextEntry(new ZipEntry("0"));
+            zos.write(rootManifestFilePlain);
+            zos.closeEntry();
+        }
+        final byte[] encryptedChunkBytes = aesEncryptSteamForTest(chunkZipBos.toByteArray(), depotKey);
+        final String encryptedFileNameB64 = java.util.Base64.getEncoder().encodeToString(
+                aesEncryptSteamForTest("MintySpire2/mod_manifest.json\\0".getBytes(StandardCharsets.UTF_8), depotKey));
+        final byte[] depotManifestZipBytes = buildTestDepotManifestZip(
+                encryptedFileNameB64, rootManifestFilePlain.length, rootFileSha1, chunkSha, rootAdler, encryptedChunkBytes.length);
+
+        SteaMuxAndroidWorkshopDownloader.setTestTransportFactory((c, sid, acct, accTok, refTok) ->
+                new SteaMuxAndroidWorkshopDownloader.WorkshopTransport() {
+                    @Override
+                    public List<SteaMuxAndroidWorkshopDownloader.ResolvedItemMeta> fetchPublishedDetails(int aId, List<String> ids) {
+                        List<SteaMuxAndroidWorkshopDownloader.ResolvedItemMeta> out = new ArrayList<>();
+                        for (String qid : ids) {
+                            if ("3429150220".equals(qid)) {
+                                out.add(new SteaMuxAndroidWorkshopDownloader.ResolvedItemMeta(
+                                        "3429150220", aId, "Minty Spire 2", "", 7788990011L,
+                                        Collections.singletonList("3428910011")));
+                            } else if ("3428910011".equals(qid)) {
+                                out.add(new SteaMuxAndroidWorkshopDownloader.ResolvedItemMeta(
+                                        "3428910011", aId, "BaseLib", "https://images.steamusercontent.com/ugc/baselib.zip", 0L,
+                                        Collections.<String>emptyList()));
+                            }
+                        }
+                        return out;
+                    }
+                    @Override
+                    public byte[] downloadDirectUgcUrl(String fileUrl) { return childUgcBytes; }
+                    @Override
+                    public byte[] requestDepotDecryptionKey(int aId, int dId, String title) throws Exception {
+                        if (aId == 999999) {
+                            throw new SteaMuxAndroidWorkshopDownloader.WorkshopOwnershipException("未拥有游戏");
+                        }
+                        return depotKey;
+                    }
+                    @Override
+                    public List<SteaMuxAndroidWorkshopDownloader.CdnServerCandidate> fetchSteamPipeServers(Integer cellId) {
+                        if (cellId == null) {
+                            // Default cell returns only China-only / HTTP servers -> forces APAC cell fallback!
+                            return Arrays.asList(
+                                    new SteaMuxAndroidWorkshopDownloader.CdnServerCandidate("cn.steamcontent.com", true, 443, false, true, 1f, Collections.<Integer>emptyList()),
+                                    new SteaMuxAndroidWorkshopDownloader.CdnServerCandidate("plain.steamcontent.com", false, 80, false, false, 1f, Collections.<Integer>emptyList()));
+                        }
+                        if (cellId == 33) {
+                            return Collections.singletonList(
+                                    new SteaMuxAndroidWorkshopDownloader.CdnServerCandidate("tyo1.steamcontent.com", true, 443, false, false, 5f, Collections.<Integer>emptyList()));
+                        }
+                        return Collections.emptyList();
+                    }
+                    @Override
+                    public long requestManifestCode(int aId, int dId, long mId, String br) { return 55667788L; }
+                    @Override
+                    public String requestCdnAuthToken(int aId, int dId, String host) { return "?token=ok"; }
+                    @Override
+                    public byte[] downloadCdnBytes(String httpsUrl) throws Exception {
+                        if (!httpsUrl.startsWith("https://tyo1.steamcontent.com/depot/")) {
+                            throw new IOException("Unexpected CDN host: " + httpsUrl);
+                        }
+                        if (!httpsUrl.contains("token=ok")) {
+                            throw new IOException("Auth token required");
+                        }
+                        if (httpsUrl.contains("/manifest/")) return depotManifestZipBytes;
+                        if (httpsUrl.contains("/chunk/")) return encryptedChunkBytes;
+                        throw new IOException("Unknown path: " + httpsUrl);
+                    }
+                    @Override
+                    public void close() {}
+                });
+        try {
+            List<String> installedWs = SteaMuxAndroidWorkshopDownloader.downloadAndInstallWorkshopMod(
+                    ctx, store, SteaMuxCatalogAndStore.APP_STS2, "3429150220", null);
+            Map<String, Integer> wsStates = store.getAllWorkshopModStates(SteaMuxCatalogAndStore.APP_STS2);
+            if (installedWs.size() != 2
+                    || !"BaseLib".equals(installedWs.get(0))
+                    || !"Minty Spire 2".equals(installedWs.get(1))
+                    || !Integer.valueOf(1).equals(wsStates.get("3428910011"))
+                    || !Integer.valueOf(1).equals(wsStates.get("3429150220"))) {
+                throw new AssertionError("RC2 Android Workshop downloader topological install failed: " + installedWs + " states=" + wsStates);
+            }
+        } finally {
+            SteaMuxAndroidWorkshopDownloader.setTestTransportFactory(null);
+        }
         System.out.println("v102_auth_persistence_renewal_and_mod_ux=PASS");
+    }
+
+    static byte[] aesEncryptSteamForTest(byte[] plain, byte[] key32) throws Exception {
+        byte[] iv = new byte[16];
+        for (int i = 0; i < 16; i++) iv[i] = (byte) (i + 1);
+        javax.crypto.spec.SecretKeySpec ks = new javax.crypto.spec.SecretKeySpec(key32, "AES");
+        javax.crypto.Cipher ecb = javax.crypto.Cipher.getInstance("AES/ECB/NoPadding");
+        ecb.init(javax.crypto.Cipher.ENCRYPT_MODE, ks);
+        byte[] encIv = ecb.doFinal(iv);
+        javax.crypto.Cipher cbc = javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding");
+        cbc.init(javax.crypto.Cipher.ENCRYPT_MODE, ks, new javax.crypto.spec.IvParameterSpec(iv));
+        byte[] encBody = cbc.doFinal(plain);
+        byte[] out = new byte[encIv.length + encBody.length];
+        System.arraycopy(encIv, 0, out, 0, encIv.length);
+        System.arraycopy(encBody, 0, out, encIv.length, encBody.length);
+        return out;
+    }
+
+    static void writeVarintTest(ByteArrayOutputStream out, long v) {
+        long u = v;
+        while ((u & ~0x7FL) != 0L) {
+            out.write((int) ((u & 0x7FL) | 0x80L));
+            u >>>= 7;
+        }
+        out.write((int) u);
+    }
+
+    static void writeBytesProtoTest(ByteArrayOutputStream out, int field, byte[] b) {
+        writeVarintTest(out, (field << 3) | 2);
+        writeVarintTest(out, b.length);
+        out.write(b, 0, b.length);
+    }
+
+    static byte[] buildTestDepotManifestZip(
+            String encFilenameB64,
+            int fileSize,
+            byte[] fileSha1,
+            byte[] chunkSha1,
+            int adlerCrc,
+            int compLen
+    ) throws Exception {
+        ByteArrayOutputStream chunkProto = new ByteArrayOutputStream();
+        writeBytesProtoTest(chunkProto, 1, chunkSha1);
+        writeVarintTest(chunkProto, (2 << 3) | 5); // fixed32 crc
+        byte[] crcLe = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(adlerCrc).array();
+        chunkProto.write(crcLe, 0, 4);
+        writeVarintTest(chunkProto, (3 << 3) | 0);
+        writeVarintTest(chunkProto, 0L);
+        writeVarintTest(chunkProto, (4 << 3) | 0);
+        writeVarintTest(chunkProto, fileSize);
+        writeVarintTest(chunkProto, (5 << 3) | 0);
+        writeVarintTest(chunkProto, compLen);
+
+        ByteArrayOutputStream fileProto = new ByteArrayOutputStream();
+        writeBytesProtoTest(fileProto, 1, encFilenameB64.getBytes(StandardCharsets.UTF_8));
+        writeVarintTest(fileProto, (2 << 3) | 0);
+        writeVarintTest(fileProto, fileSize);
+        writeVarintTest(fileProto, (3 << 3) | 0);
+        writeVarintTest(fileProto, 0);
+        writeBytesProtoTest(fileProto, 5, fileSha1);
+        writeBytesProtoTest(fileProto, 6, chunkProto.toByteArray());
+
+        ByteArrayOutputStream payloadProto = new ByteArrayOutputStream();
+        writeBytesProtoTest(payloadProto, 1, fileProto.toByteArray());
+        byte[] payloadSec = payloadProto.toByteArray();
+
+        ByteArrayOutputStream metaProto = new ByteArrayOutputStream();
+        writeVarintTest(metaProto, (4 << 3) | 0); // filenames_encrypted = true
+        writeVarintTest(metaProto, 1);
+        byte[] metaSec = metaProto.toByteArray();
+
+        ByteBuffer stream = ByteBuffer.allocate(8 + payloadSec.length + 8 + metaSec.length + 8).order(ByteOrder.LITTLE_ENDIAN);
+        stream.putInt(0x71F617D0).putInt(payloadSec.length).put(payloadSec);
+        stream.putInt(0x1F4812BE).putInt(metaSec.length).put(metaSec);
+        stream.putInt(0x16349781).putInt(0);
+
+        ByteArrayOutputStream zipBos = new ByteArrayOutputStream();
+        try (ZipOutputStream zos = new ZipOutputStream(zipBos)) {
+            zos.putNextEntry(new ZipEntry("z"));
+            zos.write(stream.array());
+            zos.closeEntry();
+        }
+        return zipBos.toByteArray();
     }
 
     static void testSmapiDepsWrapperFlattenAndFailureRollback(File base) throws Exception {
@@ -1920,7 +2168,8 @@ public class AndroidFullRegressionRunner {
 
             auth_src = REPO_ROOT / "android" / "app" / "src" / "main" / "java" / "com" / "xinna" / "steamux" / "SteaMuxAndroidSteamAuth.java"
             nexus_android_src = REPO_ROOT / "android" / "app" / "src" / "main" / "java" / "com" / "xinna" / "steamux" / "SteaMuxNexusClient.java"
-            for extra_src in (store_src, auth_src, nexus_android_src):
+            workshop_dl_src = REPO_ROOT / "android" / "app" / "src" / "main" / "java" / "com" / "xinna" / "steamux" / "SteaMuxAndroidWorkshopDownloader.java"
+            for extra_src in (store_src, auth_src, nexus_android_src, workshop_dl_src):
                 copied = src_dir / "com" / "xinna" / "steamux" / extra_src.name
                 copied.write_text(extra_src.read_text(encoding="utf-8"), encoding="utf-8")
                 java_files.append(str(copied))
@@ -3024,6 +3273,42 @@ try
         AppleKeychain.SimulateLocked = false;
         // Same instance MUST recover SavedPersistent automatically after Keychain unlocks!
         z7Ok &= nxLocked.AuthState == SteaMuxNexusAuthState.SavedPersistent && nxLocked.IsSignedIn && nxLocked.UserName == "PersistUser" && nxLocked.IsPremium;
+
+        // v1.0.2 RC2 Z10: 8-mode atomic INexusCredentialVault account switch & delete verification (0 split identities, honest SignOut failure)!
+        foreach (string vmode in new[] { "ok", "throw", "drop", "failRemove", "normalRemove", "temp", "sessionOnly", "readOnlySwitch" })
+        {
+            var customVault = new FaultInjectingNexusVault();
+            string keyA = "nxKeyA_" + Guid.NewGuid().ToString("N");
+            string keyB = "nxKeyB_" + Guid.NewGuid().ToString("N");
+            var seedClient = new SteaMuxNexusClient(customVault);
+            seedClient.SaveCredentials(keyA, "Sample A", true);
+            var activeClient = new SteaMuxNexusClient(customVault);
+            customVault.Mode = vmode;
+            if (vmode == "temp")
+            {
+                z7Ok &= activeClient.IsTemporarilyLocked;
+            }
+            else if (vmode.EndsWith("Remove", StringComparison.Ordinal))
+            {
+                bool removed = activeClient.SignOut();
+                if (vmode == "failRemove") z7Ok &= !removed && activeClient.LastSignOutFailed;
+                else z7Ok &= removed && !activeClient.LastSignOutFailed;
+            }
+            else
+            {
+                activeClient.SaveCredentials(keyB, "Sample B", false, keepSignedIn: vmode != "sessionOnly");
+            }
+            customVault.Mode = "ok";
+            var reported = activeClient.AuthState;
+            var freshClient = new SteaMuxNexusClient(customVault);
+            bool hasPersistedB = customVault.ContainsPlainSubstring(keyB);
+            bool consistent = freshClient.AuthState == SteaMuxNexusAuthState.SignedOut
+                ? reported is SteaMuxNexusAuthState.SignedOut or SteaMuxNexusAuthState.SessionOnly
+                : reported == SteaMuxNexusAuthState.SavedPersistent
+                    && ((hasPersistedB && freshClient.UserName == "Sample B" && !freshClient.IsPremium)
+                        || (!hasPersistedB && freshClient.UserName == "Sample A" && freshClient.IsPremium));
+            z7Ok &= consistent;
+        }
     }
     Console.WriteLine($"Z7 iOS SMAPI deps, wrapper flatten & failure rollback: {(z7Ok ? "PASS" : "FAIL")}");
     failed |= !z7Ok;
@@ -3033,6 +3318,33 @@ try
 finally
 {
     tmp.Delete(true);
+}
+
+sealed class FaultInjectingNexusVault : INexusCredentialVault
+{
+    private readonly Dictionary<string, byte[]> _data = new();
+    public string Mode = "ok";
+    public bool ContainsPlainSubstring(string needle) =>
+        _data.Values.Any(b => Encoding.UTF8.GetString(b).Contains(needle, StringComparison.Ordinal));
+    public (KeychainReadStatus Status, byte[]? Data) Read(string account)
+    {
+        if (Mode == "temp") return (KeychainReadStatus.TemporarilyLocked, null);
+        return _data.TryGetValue(account, out var v) ? (KeychainReadStatus.Found, v.ToArray()) : (KeychainReadStatus.NotFound, null);
+    }
+    public void Write(string account, byte[] data)
+    {
+        if (Mode == "readOnlySwitch") throw new InvalidOperationException("read-only");
+        if ((account == "user_meta" || account == "nexus_auth_v2") && Mode == "throw" && account == "user_meta")
+            throw new InvalidOperationException("meta unavailable");
+        if (Mode == "throw" && _data.Count > 0) throw new InvalidOperationException("write unavailable");
+        if (Mode == "drop" && _data.Count > 0) return;
+        _data[account] = data.ToArray();
+    }
+    public void Delete(string account)
+    {
+        if (Mode is "failRemove" or "readOnlySwitch") throw new InvalidOperationException("delete unavailable");
+        _data.Remove(account);
+    }
 }
 """,
                 encoding="utf-8",

@@ -1315,7 +1315,7 @@ public partial class Launcher
             }
             return CancelledUpdateSentinel;
         }
-        catch (UnauthorizedAccessException)
+        catch (UnauthorizedAccessException authError)
         {
             if (swappedWithRollback)
             {
@@ -1325,6 +1325,24 @@ public partial class Launcher
                 _noGameReason = null;
             }
             _hallDownloadingAppId = null;
+            // Distinguish genuine lack of game license from post-ownership depot key / manifest code rejection!
+            bool depotAuthRejectedAfterOwnership = authError.Message.Contains("文件清单授权码", StringComparison.Ordinal) ||
+                                                   authError.Message.Contains("仓库解密密钥", StringComparison.Ordinal);
+            if (depotAuthRejectedAfterOwnership)
+            {
+                if (!HallIsAppInstalled(2868840))
+                    _failedDownloadApps.Add(2868840);
+                RefreshHall("下载授权未就绪：" + authError.Message, isError: true);
+                string? retryBranch = targetBranchForRetry;
+                bool retryLowSpace = userConfirmedLowSpaceOverwrite;
+                bool incompleteLocal = !HallIsAppInstalled(2868840) && _installer.Pending != null;
+                _hall?.OpenQueryFailureRetrySheet(
+                    2868840,
+                    authError.Message,
+                    () => HallRetrySpire2Download(autoEnterAfter, retryBranch, retryLowSpace),
+                    incompleteDownloadPending: incompleteLocal);
+                return authError.Message;
+            }
             RefreshHall();
             _hall?.OpenNotOwnedSheet(2868840);
             return "当前 Steam 账号未拥有《杀戮尖塔 2》";
@@ -1355,7 +1373,7 @@ public partial class Launcher
             {
                 _hall?.OpenInsufficientSpaceSheet(2868840, error.Message);
             }
-            else if (error is TimeoutException or System.IO.IOException)
+            else if (error is TimeoutException or System.IO.IOException or System.Net.Http.HttpRequestException)
             {
                 string? retryBranch = targetBranchForRetry;
                 bool retryLowSpace = userConfirmedLowSpaceOverwrite;
@@ -1501,9 +1519,24 @@ public partial class Launcher
                 RefreshHall("已暂停下载，已下载分块已保留，下次点击可继续");
             return "已取消下载";
         }
-        catch (UnauthorizedAccessException)
+        catch (UnauthorizedAccessException authError)
         {
             _hallDownloadingAppId = null;
+            bool depotAuthRejectedAfterOwnership = authError.Message.Contains("文件清单授权码", StringComparison.Ordinal) ||
+                                                   authError.Message.Contains("仓库解密密钥", StringComparison.Ordinal);
+            if (depotAuthRejectedAfterOwnership)
+            {
+                if (!MultiGames.IsInstalled(appId))
+                    _failedDownloadApps.Add(appId);
+                RefreshHall("下载授权未就绪：" + authError.Message, isError: true);
+                bool incompleteMultiAuth = !MultiGames.IsInstalled(appId) && MultiGames.HasPartialDownload(appId);
+                _hall?.OpenQueryFailureRetrySheet(
+                    appId,
+                    authError.Message,
+                    () => HallRetryMultiGameDownload(appId, forceBranch, showReadySheetAfter),
+                    incompleteDownloadPending: incompleteMultiAuth);
+                return authError.Message;
+            }
             RefreshHall();
             _hall?.OpenNotOwnedSheet(appId);
             return $"当前 Steam 账号未拥有《{entry.TitleZh}》";
@@ -1526,7 +1559,7 @@ public partial class Launcher
             {
                 _hall?.OpenInsufficientSpaceSheet(appId, error.Message);
             }
-            else if (error is TimeoutException or System.IO.IOException)
+            else if (error is TimeoutException or System.IO.IOException or System.Net.Http.HttpRequestException)
             {
                 _hall?.OpenQueryFailureRetrySheet(
                     appId,
@@ -2667,11 +2700,16 @@ public partial class Launcher
         }
     }
 
-    internal void HallSignOutNexus()
+    internal bool HallSignOutNexus()
     {
-        _hallNexus.SignOut();
+        if (!_hallNexus.SignOut())
+        {
+            RefreshHall("无法清除系统钥匙串中的 Nexus 授权，请解锁设备后重试", isError: true);
+            return false;
+        }
         _hall?.CloseSheet();
         RefreshHall("已解除 Nexus 账号绑定");
+        return true;
     }
 
     /// <summary>Checks game build + DLC manifests + Workshop mod updates for Screen 12 (One-Tap Update Bottom Sheet).</summary>

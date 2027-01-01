@@ -18,7 +18,7 @@ public sealed class SteamContentUnavailableException : IOException
     public SteamContentUnavailableException(SteamContentUnavailableReason reason)
         : base(reason == SteamContentUnavailableReason.EmptyDirectory
             ? "暂时未获取到 Steam 下载节点列表，请检查网络后点击重试。"
-            : "Steam 当前返回的内容节点均不支持安全直连（HTTPS），请点击重试或切换网络。")
+            : "Steam 当前未返回适用于本游戏的安全直连下载节点，请点击重试或切换网络。")
     {
         Reason = reason;
     }
@@ -87,7 +87,37 @@ public sealed class SteamDepot : IDepotChunkSource, IDisposable
                     // Refresh directory candidates once if every initial server failed on manifest download.
                     var failedHosts = servers.Select(s => s.Host ?? "").ToHashSet(StringComparer.OrdinalIgnoreCase);
                     var refreshed = await SelectContentServersAsync(FetchDirectoryAsync, appId, cancellationToken).ConfigureAwait(false);
-                    var freshCandidates = refreshed.Where(s => !failedHosts.Contains(s.Host ?? "")).Concat(refreshed)
+                    var unseen = refreshed.Where(s => !failedHosts.Contains(s.Host ?? "")).ToList();
+                    if (unseen.Count == 0 && refreshed.Count < MaxServers)
+                    {
+                        foreach (uint cid in FallbackCellIds)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            try
+                            {
+                                var alt = await FetchDirectoryAsync(cid, cancellationToken).ConfigureAwait(false);
+                                if (alt != null)
+                                {
+                                    foreach (var s in alt.Where(server => IsUsable(server, appId)).OrderBy(server => server.WeightedLoad))
+                                    {
+                                        string hk = (s.Host ?? "").Trim();
+                                        if (hk.Length > 0 && !failedHosts.Contains(hk) && unseen.All(u => !string.Equals(u.Host, hk, StringComparison.OrdinalIgnoreCase)))
+                                            unseen.Add(s);
+                                    }
+                                }
+                                if (unseen.Count >= 2) break;
+                            }
+                            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                            {
+                                throw;
+                            }
+                            catch
+                            {
+                                // Continue probing next fallback cell.
+                            }
+                        }
+                    }
+                    var freshCandidates = unseen.Concat(refreshed)
                         .DistinctBy(s => (s.Host ?? "").ToLowerInvariant())
                         .Take(MaxServers)
                         .ToList();

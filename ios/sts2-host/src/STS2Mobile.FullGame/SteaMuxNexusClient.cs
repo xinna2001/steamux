@@ -71,6 +71,7 @@ public sealed class SteaMuxNexusClient
     private const string ApiBaseV1 = "https://api.nexusmods.com/v1";
     private const string SsoWssUrl = "wss://sso.nexusmods.com";
     private const string KeychainService = "com.xinna.steamux.nexus";
+    private const string AccountAuthRecord = "nexus_auth_v2";
     private const string AccountApiKey = "api_key";
     private const string AccountUserMeta = "user_meta";
 
@@ -86,6 +87,7 @@ public sealed class SteaMuxNexusClient
     private bool _isSessionOnly;
     private bool _temporarilyLocked;
     private bool _persistenceFallbackWarning;
+    private bool _lastSignOutFailed;
     private string? _tourSandboxFolder;
 
     public SteaMuxNexusClient() : this(null) { }
@@ -114,6 +116,8 @@ public sealed class SteaMuxNexusClient
 
     public bool DidPersistenceFallbackToSessionOnly => _persistenceFallbackWarning;
 
+    public bool LastSignOutFailed => _lastSignOutFailed;
+
     public string? UserName
     {
         get
@@ -141,6 +145,7 @@ public sealed class SteaMuxNexusClient
             _isSessionOnly = false;
             _temporarilyLocked = false;
             _persistenceFallbackWarning = false;
+            _lastSignOutFailed = false;
             _cachedApiKey = tourUser != null ? "tour-sandbox-key" : null;
             _cachedUserName = tourUser;
             _cachedIsPremium = isPremium;
@@ -151,8 +156,50 @@ public sealed class SteaMuxNexusClient
             _isSessionOnly = false;
             _temporarilyLocked = false;
             _persistenceFallbackWarning = false;
+            _lastSignOutFailed = false;
             EnsureLoaded();
         }
+    }
+
+    private static bool TryParseAuthRecord(byte[]? rawBytes, out string apiKey, out string userName, out bool isPremium)
+    {
+        apiKey = "";
+        userName = "";
+        isPremium = false;
+        if (rawBytes is not { Length: > 8 }) return false;
+        try
+        {
+            using var doc = JsonDocument.Parse(rawBytes);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return false;
+            if (!root.TryGetProperty("apiKey", out var kEl) || kEl.ValueKind != JsonValueKind.String) return false;
+            string key = (kEl.GetString() ?? "").Trim();
+            if (key.Length == 0) return false;
+            if (!root.TryGetProperty("name", out var nEl) || nEl.ValueKind != JsonValueKind.String) return false;
+            string name = (nEl.GetString() ?? "").Trim();
+            if (name.Length == 0) name = "Nexus 用户";
+            if (!root.TryGetProperty("premium", out var pEl) || pEl.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) return false;
+            apiKey = key;
+            userName = name;
+            isPremium = pEl.ValueKind == JsonValueKind.True;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static byte[] EncodeAuthRecord(string apiKey, string userName, bool isPremium)
+    {
+        var obj = new JsonObject
+        {
+            ["v"] = 2,
+            ["apiKey"] = apiKey,
+            ["name"] = userName,
+            ["premium"] = isPremium,
+        };
+        return Encoding.UTF8.GetBytes(obj.ToJsonString());
     }
 
     private void EnsureLoaded()
@@ -160,10 +207,28 @@ public sealed class SteaMuxNexusClient
         if (_tourSandboxFolder != null || _isSessionOnly || _loadedPersistentOnce) return;
         try
         {
+            // 1. Primary v2 atomic single-record entry (key + userName + isPremium stored & verified together).
+            var (recStatus, recBytes) = _vault.Read(AccountAuthRecord);
+            if (recStatus == KeychainReadStatus.TemporarilyLocked)
+            {
+                _temporarilyLocked = true;
+                _cachedApiKey = null;
+                return;
+            }
+            if (recStatus == KeychainReadStatus.Found && TryParseAuthRecord(recBytes, out string recKey, out string recName, out bool recPrem))
+            {
+                _cachedApiKey = recKey;
+                _cachedUserName = recName;
+                _cachedIsPremium = recPrem;
+                _temporarilyLocked = false;
+                _loadedPersistentOnce = true;
+                return;
+            }
+
+            // 2. Legacy v1 migration path (AccountApiKey + AccountUserMeta from v1.0.1 / RC1).
             var (keyStatus, keyBytes) = _vault.Read(AccountApiKey);
             if (keyStatus == KeychainReadStatus.TemporarilyLocked)
             {
-                // Device Keychain is locked right now: do NOT mark _loadedPersistentOnce so the next access after unlock recovers!
                 _temporarilyLocked = true;
                 _cachedApiKey = null;
                 return;
@@ -205,6 +270,24 @@ public sealed class SteaMuxNexusClient
                 isPrem = r.TryGetProperty("premium", out var p) && p.ValueKind == JsonValueKind.True;
             }
 
+            // Opportunistically upgrade legacy split keys into the v2 atomic record; delete legacy keys only after readback succeeds.
+            try
+            {
+                byte[] migrated = EncodeAuthRecord(decodedKey, userName, isPrem);
+                _vault.Write(AccountAuthRecord, migrated);
+                var (vStat, vBytes) = _vault.Read(AccountAuthRecord);
+                if (vStat == KeychainReadStatus.Found &&
+                    TryParseAuthRecord(vBytes, out string mk, out string mn, out bool mp) &&
+                    string.Equals(mk, decodedKey, StringComparison.Ordinal) &&
+                    string.Equals(mn, userName, StringComparison.Ordinal) &&
+                    mp == isPrem)
+                {
+                    TryDeleteKeyQuietly(AccountApiKey);
+                    TryDeleteKeyQuietly(AccountUserMeta);
+                }
+            }
+            catch { }
+
             _cachedApiKey = decodedKey;
             _cachedUserName = userName;
             _cachedIsPremium = isPrem;
@@ -229,14 +312,16 @@ public sealed class SteaMuxNexusClient
     public SteaMuxNexusAuthState SaveCredentials(string apiKey, string userName, bool isPremium, bool keepSignedIn = true)
     {
         string trimmedKey = apiKey.Trim();
-        _cachedApiKey = trimmedKey;
-        _cachedUserName = userName;
-        _cachedIsPremium = isPremium;
-        _temporarilyLocked = false;
-        _loadedPersistentOnce = true;
+        string cleanUser = string.IsNullOrWhiteSpace(userName) ? "Nexus 用户" : userName.Trim();
+        _lastSignOutFailed = false;
 
         if (_tourSandboxFolder != null)
         {
+            _cachedApiKey = trimmedKey;
+            _cachedUserName = cleanUser;
+            _cachedIsPremium = isPremium;
+            _temporarilyLocked = false;
+            _loadedPersistentOnce = true;
             _isSessionOnly = !keepSignedIn;
             _persistenceFallbackWarning = false;
             return _isSessionOnly ? SteaMuxNexusAuthState.SessionOnly : SteaMuxNexusAuthState.SavedPersistent;
@@ -245,6 +330,11 @@ public sealed class SteaMuxNexusClient
         if (!keepSignedIn)
         {
             TryDeleteVaultQuietly();
+            _cachedApiKey = trimmedKey;
+            _cachedUserName = cleanUser;
+            _cachedIsPremium = isPremium;
+            _temporarilyLocked = false;
+            _loadedPersistentOnce = true;
             _isSessionOnly = true;
             _persistenceFallbackWarning = false;
             return SteaMuxNexusAuthState.SessionOnly;
@@ -252,60 +342,120 @@ public sealed class SteaMuxNexusClient
 
         try
         {
-            byte[] keyBytes = Encoding.UTF8.GetBytes(trimmedKey);
-            _vault.Write(AccountApiKey, keyBytes);
-            var meta = new JsonObject
-            {
-                ["name"] = userName,
-                ["premium"] = isPremium,
-            };
-            _vault.Write(AccountUserMeta, Encoding.UTF8.GetBytes(meta.ToJsonString()));
+            byte[] payload = EncodeAuthRecord(trimmedKey, cleanUser, isPremium);
+            _vault.Write(AccountAuthRecord, payload);
 
-            // Read back to verify Keychain actually persisted the secret (never claim persistent save on silent no-op!).
-            var (verifyStatus, verifyBytes) = _vault.Read(AccountApiKey);
-            if (verifyStatus != KeychainReadStatus.Found ||
-                verifyBytes == null ||
-                !string.Equals(Encoding.UTF8.GetString(verifyBytes).Trim(), trimmedKey, StringComparison.Ordinal))
+            // Read back and verify ALL fields of the atomic record (apiKey + name + premium) before claiming SavedPersistent!
+            var (verifyStatus, verifyBytes) = _vault.Read(AccountAuthRecord);
+            if (verifyStatus == KeychainReadStatus.Found &&
+                TryParseAuthRecord(verifyBytes, out string vKey, out string vName, out bool vPrem) &&
+                string.Equals(vKey, trimmedKey, StringComparison.Ordinal) &&
+                string.Equals(vName, cleanUser, StringComparison.Ordinal) &&
+                vPrem == isPremium)
             {
-                _isSessionOnly = true;
-                _persistenceFallbackWarning = true;
-                return SteaMuxNexusAuthState.SessionOnly;
+                TryDeleteKeyQuietly(AccountApiKey);
+                TryDeleteKeyQuietly(AccountUserMeta);
+                _cachedApiKey = trimmedKey;
+                _cachedUserName = cleanUser;
+                _cachedIsPremium = isPremium;
+                _temporarilyLocked = false;
+                _loadedPersistentOnce = true;
+                _isSessionOnly = false;
+                _persistenceFallbackWarning = false;
+                return SteaMuxNexusAuthState.SavedPersistent;
             }
-
-            _isSessionOnly = false;
-            _persistenceFallbackWarning = false;
-            return SteaMuxNexusAuthState.SavedPersistent;
         }
         catch
         {
-            // Never claim persistent binding when Keychain write fails: fall back honestly to SessionOnly with warning flag!
-            _isSessionOnly = true;
-            _persistenceFallbackWarning = true;
-            return SteaMuxNexusAuthState.SessionOnly;
+            // Fall through to clean vault & honest SessionOnly fallback.
         }
+
+        // Write or verification failed: remove any partial/previous vault entries if possible so reopen never mixes identities
+        // or resurrects a credential that claimed SessionOnly!
+        TryDeleteVaultQuietly();
+        if (HasSurvivingVaultCredentials())
+        {
+            // Vault is completely read-only / locked and still holds an older credential: reload surviving record honestly
+            // rather than claiming SessionOnly while a different account remains persisted!
+            _isSessionOnly = false;
+            _loadedPersistentOnce = false;
+            _persistenceFallbackWarning = true;
+            EnsureLoaded();
+            return AuthState;
+        }
+
+        _cachedApiKey = trimmedKey;
+        _cachedUserName = cleanUser;
+        _cachedIsPremium = isPremium;
+        _temporarilyLocked = false;
+        _loadedPersistentOnce = true;
+        _isSessionOnly = true;
+        _persistenceFallbackWarning = true;
+        return SteaMuxNexusAuthState.SessionOnly;
+    }
+
+    private void TryDeleteKeyQuietly(string account)
+    {
+        try { _vault.Delete(account); } catch { }
     }
 
     private void TryDeleteVaultQuietly()
     {
-        try
-        {
-            _vault.Delete(AccountApiKey);
-            _vault.Delete(AccountUserMeta);
-        }
-        catch { }
+        TryDeleteKeyQuietly(AccountAuthRecord);
+        TryDeleteKeyQuietly(AccountApiKey);
+        TryDeleteKeyQuietly(AccountUserMeta);
     }
 
-    public void SignOut()
+    private bool HasSurvivingVaultCredentials()
     {
+        try
+        {
+            var (recStat, _) = _vault.Read(AccountAuthRecord);
+            if (recStat != KeychainReadStatus.NotFound) return true;
+            var (legStat, _) = _vault.Read(AccountApiKey);
+            return legStat != KeychainReadStatus.NotFound;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    public bool SignOut()
+    {
+        if (_tourSandboxFolder != null)
+        {
+            _cachedApiKey = null;
+            _cachedUserName = null;
+            _cachedIsPremium = false;
+            _isSessionOnly = false;
+            _temporarilyLocked = false;
+            _persistenceFallbackWarning = false;
+            _lastSignOutFailed = false;
+            _loadedPersistentOnce = true;
+            return true;
+        }
+
+        TryDeleteVaultQuietly();
+        if (HasSurvivingVaultCredentials())
+        {
+            // Deletion failed (e.g. Keychain locked or write-denied): do NOT falsely report SignedOut while credentials survive!
+            _isSessionOnly = false;
+            _loadedPersistentOnce = false;
+            _lastSignOutFailed = true;
+            EnsureLoaded();
+            return false;
+        }
+
         _cachedApiKey = null;
         _cachedUserName = null;
         _cachedIsPremium = false;
         _isSessionOnly = false;
         _temporarilyLocked = false;
         _persistenceFallbackWarning = false;
+        _lastSignOutFailed = false;
         _loadedPersistentOnce = true;
-        if (_tourSandboxFolder != null) return;
-        TryDeleteVaultQuietly();
+        return true;
     }
 
     public static (string Domain, int GameId) MapGameDomain(uint appId) => appId switch
@@ -349,10 +499,17 @@ public sealed class SteaMuxNexusClient
         if (key.Length < 12)
             throw new InvalidOperationException("请输入有效的 Nexus Personal API Key");
 
+        EnsureLoaded();
         using var http = CreateHttp(TimeSpan.FromSeconds(12), key);
         using var resp = await http.GetAsync($"{ApiBaseV1}/users/validate.json", ct).ConfigureAwait(false);
         if (resp.StatusCode == HttpStatusCode.Unauthorized || resp.StatusCode == HttpStatusCode.Forbidden)
+        {
+            if (!string.IsNullOrWhiteSpace(_cachedApiKey) && string.Equals(_cachedApiKey.Trim(), key, StringComparison.Ordinal))
+            {
+                SignOut();
+            }
             throw new InvalidOperationException("Nexus API Key 无效或已失效，请重新授权");
+        }
         resp.EnsureSuccessStatusCode();
 
         string json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
@@ -775,6 +932,11 @@ public sealed class SteaMuxNexusClient
 
         using var http = CreateHttp(TimeSpan.FromSeconds(12), _cachedApiKey);
         using var resp = await http.GetAsync(url, ct).ConfigureAwait(false);
+        if (resp.StatusCode == HttpStatusCode.Unauthorized)
+        {
+            SignOut();
+            return null;
+        }
         if (!resp.IsSuccessStatusCode) return null;
 
         using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));

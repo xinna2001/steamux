@@ -317,7 +317,7 @@ public sealed class SteaMuxArtCache
 {
     private readonly string _cacheFolder;
     private readonly Dictionary<string, Texture2D> _memory = new(StringComparer.Ordinal);
-    private readonly HashSet<string> _inflight = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, List<Action>> _inflightWaiters = new(StringComparer.Ordinal);
 
     public SteaMuxArtCache(string launcherFolder)
     {
@@ -326,7 +326,7 @@ public sealed class SteaMuxArtCache
         WarmBundled();
     }
 
-    public bool HasInflight => _inflight.Count > 0;
+    public bool HasInflight => _inflightWaiters.Count > 0;
 
     /// <summary>
     /// Pre-decodes all bundled official store posters and hero banners into GPU textures at startup
@@ -405,14 +405,19 @@ public sealed class SteaMuxArtCache
             }
         }
 
-        if (_inflight.Add(key))
+        if (_inflightWaiters.TryGetValue(key, out var waiters))
         {
-            FetchAsync(appId, hero, key, diskPath, onLoaded).FireAndForget("Steam art " + key);
+            waiters.Add(onLoaded);
+        }
+        else
+        {
+            _inflightWaiters[key] = [onLoaded];
+            FetchAsync(appId, hero, key, diskPath).FireAndForget("Steam art " + key);
         }
         return null;
     }
 
-    private async Task FetchAsync(uint appId, bool hero, string key, string diskPath, Action onLoaded)
+    private async Task FetchAsync(uint appId, bool hero, string key, string diskPath)
     {
         byte[]? bytes = null;
         try
@@ -454,14 +459,20 @@ public sealed class SteaMuxArtCache
         {
             Callable.From(() =>
             {
-                _inflight.Remove(key);
+                _inflightWaiters.Remove(key, out var callbacks);
                 if (bytes != null)
                 {
                     var tex = DecodeTextureFromBytes(bytes, maxDimension: 0);
                     if (tex != null)
                     {
                         _memory[key] = tex;
-                        onLoaded();
+                        if (callbacks != null)
+                        {
+                            foreach (var cb in callbacks)
+                            {
+                                try { cb(); } catch { }
+                            }
+                        }
                     }
                 }
             }).CallDeferred();
@@ -481,7 +492,9 @@ public sealed class SteaMuxArtCache
             return null;
         }
 
-        bool isSteamAllowed = SteamNetworkPolicy.IsAllowed(uri) || SteamNetworkPolicy.IsCloudStorage(uri);
+        bool isSteamAllowed = SteamNetworkPolicy.IsAllowed(uri) ||
+                              SteamNetworkPolicy.IsCloudStorage(uri) ||
+                              SteamNetworkPolicy.IsWorkshopPreviewStorage(uri);
         bool isNexusAllowed = !isSteamAllowed && SteaMuxNexusClient.IsAllowedNexusHost(uri.IdnHost);
         if (!isSteamAllowed && !isNexusAllowed)
             return null;
@@ -507,14 +520,19 @@ public sealed class SteaMuxArtCache
             catch { }
         }
 
-        if (_inflight.Add(key))
+        if (_inflightWaiters.TryGetValue(key, out var previewWaiters))
         {
-            FetchPreviewUrlAsync(uri, isSteamAllowed, key, diskPath, onLoaded).FireAndForget("Mod preview " + key);
+            previewWaiters.Add(onLoaded);
+        }
+        else
+        {
+            _inflightWaiters[key] = [onLoaded];
+            FetchPreviewUrlAsync(uri, isSteamAllowed, key, diskPath).FireAndForget("Mod preview " + key);
         }
         return null;
     }
 
-    private async Task FetchPreviewUrlAsync(Uri uri, bool useSteamHandler, string key, string diskPath, Action onLoaded)
+    private async Task FetchPreviewUrlAsync(Uri uri, bool useSteamHandler, string key, string diskPath)
     {
         const int maxPreviewBytes = 4 * 1024 * 1024;
         byte[]? bytes = null;
@@ -574,14 +592,20 @@ public sealed class SteaMuxArtCache
         {
             Callable.From(() =>
             {
-                _inflight.Remove(key);
+                _inflightWaiters.Remove(key, out var callbacks);
                 if (bytes != null)
                 {
                     var tex = DecodeTextureFromBytes(bytes, maxDimension: 384);
                     if (tex != null)
                     {
                         _memory[key] = tex;
-                        onLoaded();
+                        if (callbacks != null)
+                        {
+                            foreach (var cb in callbacks)
+                            {
+                                try { cb(); } catch { }
+                            }
+                        }
                     }
                 }
             }).CallDeferred();
