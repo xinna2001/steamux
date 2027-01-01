@@ -1984,6 +1984,70 @@ public class AndroidFullRegressionRunner {
             throw new AssertionError("RC4 Workshop manifest rename did not maintain 1-to-1 mapping + config + disabled toggle!");
         }
 
+        // RC5-A: Crash recovery during Workshop manifest ID rename (Old -> New, with Old disabled):
+        // Window 1: Post-commit crash (pending tx cleared, .steamux-rb-Old.rollback still on disk) -> two cold opens MUST keep ONLY New (disabled) and delete Old's .rollback!
+        Context postCrashCtx = new Context(new File(base, "rc5_rename_postcommit_crash"));
+        SteaMuxCatalogAndStore postCrashStore = new SteaMuxCatalogAndStore(postCrashCtx);
+        postCrashStore.importWorkshopZipFile(SteaMuxCatalogAndStore.APP_STS2, makeZip(new File(base, "rc5_old1.zip"), goodStsV1), "1000", "Root");
+        postCrashStore.setSingleModEnabled(SteaMuxCatalogAndStore.APP_STS2, "QA.root", false);
+        File postModsRoot = new File(postCrashStore.gameRoot(SteaMuxCatalogAndStore.APP_STS2), "mods");
+        File oldBackupCopy = new File(base, "rc5_saved_old_dir");
+        // Snapshot Old before rename, run rename to New, then plant .steamux-rb-QA.root.rollback back on disk + stale old pref to simulate halt right after pendingTxFile.delete()!
+        postCrashStore.importWorkshopZipFile(SteaMuxCatalogAndStore.APP_STS2, makeZip(new File(base, "rc5_new1.zip"), renamedStsV2), "1000", "Root v2");
+        File plantedOldRb = new File(postModsRoot, ".steamux-rb-QA.root.rollback");
+        plantedOldRb.mkdirs();
+        java.nio.file.Files.write(new File(plantedOldRb, "mod_manifest.json").toPath(), "{\\"id\\":\\"QA.root\\",\\"name\\":\\"Root v1\\",\\"version\\":\\"1.0.0\\"}".getBytes(StandardCharsets.UTF_8));
+        java.nio.file.Files.write(new File(plantedOldRb, "payload.txt").toPath(), "v1".getBytes(StandardCharsets.UTF_8));
+        java.nio.file.Files.write(new File(plantedOldRb, "steamux-mod.json").toPath(), "{\\"id\\":\\"QA.root\\",\\"workshopFileId\\":\\"1000\\"}".getBytes(StandardCharsets.UTF_8));
+        postCrashCtx.prefs.map.put("mod_on_" + SteaMuxCatalogAndStore.APP_STS2 + "_QA.root", Boolean.FALSE);
+        for (int coldIdx = 1; coldIdx <= 2; coldIdx++) {
+            SteaMuxCatalogAndStore coldStore = new SteaMuxCatalogAndStore(postCrashCtx);
+            List<SteaMuxCatalogAndStore.ModItem> coldMods = coldStore.listInstalledMods(SteaMuxCatalogAndStore.APP_STS2);
+            if (coldMods.size() != 1
+                    || !"QA.renamed".equals(coldMods.get(0).id)
+                    || coldMods.get(0).enabled
+                    || coldStore.isSingleModSelected(SteaMuxCatalogAndStore.APP_STS2, "QA.renamed")
+                    || new File(postModsRoot, "QA.root").exists()
+                    || plantedOldRb.exists()) {
+                throw new AssertionError("RC5 post-commit rename crash resurrected Old or lost disabled toggle on cold open #" + coldIdx + ": mods=" + coldMods.size());
+            }
+        }
+
+        // Window 2: Pre-commit crash after Old's toggle was deleted from prefs & New staged to live, while STATE=PENDING remains ->
+        // cold open MUST roll back to ONLY Old AND restore Old's disabled=false toggle!
+        Context preCrashCtx = new Context(new File(base, "rc5_rename_precommit_crash"));
+        SteaMuxCatalogAndStore preCrashStore = new SteaMuxCatalogAndStore(preCrashCtx);
+        preCrashStore.importWorkshopZipFile(SteaMuxCatalogAndStore.APP_STS2, makeZip(new File(base, "rc5_old2.zip"), goodStsV1), "1000", "Root");
+        preCrashStore.setSingleModEnabled(SteaMuxCatalogAndStore.APP_STS2, "QA.root", false);
+        File preModsRoot = new File(preCrashStore.gameRoot(SteaMuxCatalogAndStore.APP_STS2), "mods");
+        File preLiveOld = new File(preModsRoot, "QA.root");
+        File preRbOld = new File(preModsRoot, ".steamux-rb-QA.root.rollback");
+        if (!preLiveOld.renameTo(preRbOld)) throw new AssertionError("Failed to move QA.root to .rollback for pre-commit test");
+        File preLiveNew = new File(preModsRoot, "QA.renamed");
+        preLiveNew.mkdirs();
+        java.nio.file.Files.write(new File(preLiveNew, "mod_manifest.json").toPath(), "{\\"id\\":\\"QA.renamed\\",\\"name\\":\\"Root v2\\",\\"version\\":\\"2.0.0\\"}".getBytes(StandardCharsets.UTF_8));
+        java.nio.file.Files.write(new File(preLiveNew, "payload.txt").toPath(), "v2".getBytes(StandardCharsets.UTF_8));
+        java.nio.file.Files.write(new File(preLiveNew, "steamux-mod.json").toPath(), "{\\"id\\":\\"QA.renamed\\",\\"batchId\\":\\"tx_rc5_pre\\",\\"workshopFileId\\":\\"1000\\",\\"supersedesCsv\\":\\"QA.root\\"}".getBytes(StandardCharsets.UTF_8));
+        // Simulate Old's pref already deleted & New's pref written before halt!
+        preCrashCtx.prefs.map.remove("mod_on_" + SteaMuxCatalogAndStore.APP_STS2 + "_QA.root");
+        preCrashCtx.prefs.map.put("mod_on_" + SteaMuxCatalogAndStore.APP_STS2 + "_QA.renamed", Boolean.FALSE);
+        java.nio.file.Files.write(
+                new File(preModsRoot, ".steamux-pending-tx.txt").toPath(),
+                ("STATE=PENDING\\nAPP=" + SteaMuxCatalogAndStore.APP_STS2 + "\\nBATCH=tx_rc5_pre\\nCREATED=QA.renamed\\nUPGRADED=QA.root\\nPREFS=QA.renamed:-,QA.root:0\\n").getBytes(StandardCharsets.UTF_8));
+        for (int coldIdx = 1; coldIdx <= 2; coldIdx++) {
+            SteaMuxCatalogAndStore coldStore = new SteaMuxCatalogAndStore(preCrashCtx);
+            List<SteaMuxCatalogAndStore.ModItem> coldMods = coldStore.listInstalledMods(SteaMuxCatalogAndStore.APP_STS2);
+            if (coldMods.size() != 1
+                    || !"QA.root".equals(coldMods.get(0).id)
+                    || coldMods.get(0).enabled
+                    || coldStore.isSingleModSelected(SteaMuxCatalogAndStore.APP_STS2, "QA.root")
+                    || preLiveNew.exists()
+                    || preRbOld.exists()
+                    || preCrashCtx.prefs.map.containsKey("mod_on_" + SteaMuxCatalogAndStore.APP_STS2 + "_QA.renamed")) {
+                throw new AssertionError("RC5 pre-commit rename crash failed to restore Old disabled=false on cold open #" + coldIdx);
+            }
+        }
+
         // RC4-C: STS2 multi-item Workshop update declaring has_dll=true where EITHER prerequisite OR root omits its declared <id>.dll
         // MUST reject the entire batch and retain BOTH v1 DLLs + player config.json!
         for (String missingWhich : new String[]{"missing-base", "missing-root"}) {

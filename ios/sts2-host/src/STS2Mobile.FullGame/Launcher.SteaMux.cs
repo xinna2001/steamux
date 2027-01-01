@@ -2646,15 +2646,22 @@ public partial class Launcher
         }
     }
 
-    internal async Task HallAuthorizeNexusSsoAsync(Action<string>? onStatus, bool keepSignedIn = true)
+    internal Task HallAuthorizeNexusSsoAsync(Action<string>? onStatus, bool keepSignedIn = true) =>
+        HallAuthorizeNexusSsoAsync(onStatus == null ? null : (msg, _) => onStatus(msg), keepSignedIn);
+
+    internal async Task HallAuthorizeNexusSsoAsync(Action<string, bool>? onStatus, bool keepSignedIn = true)
     {
-        if (_hallOp != null) return;
+        if (_hallOp != null)
+        {
+            onStatus?.Invoke("当前正在执行另一项操作，请稍候重试", true);
+            return;
+        }
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
         _hallOp = cts;
         try
         {
             var (userName, _) = await _hallNexus.AuthorizeViaInAppSsoAsync(
-                msg => Callable.From(() => onStatus?.Invoke(msg)).CallDeferred(),
+                msg => Callable.From(() => onStatus?.Invoke(msg, false)).CallDeferred(),
                 cts.Token,
                 keepSignedIn: keepSignedIn);
             _hall?.CloseSheet();
@@ -2665,11 +2672,11 @@ public partial class Launcher
         }
         catch (OperationCanceledException)
         {
-            onStatus?.Invoke("已取消授权");
+            onStatus?.Invoke("已取消授权", true);
         }
         catch (Exception error)
         {
-            onStatus?.Invoke(error.Message);
+            onStatus?.Invoke(error.Message, true);
             if (onStatus == null || _hall?.IsSheetVisible != true)
                 Callable.From(() => _hall?.ShowBannerToast(error.Message, isError: true)).CallDeferred();
         }

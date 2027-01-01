@@ -18,6 +18,7 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -2107,9 +2108,11 @@ public final class SteaMuxCatalogAndStore {
             int nxId = 0;
             String wsFileId = "";
             File meta = new File(dir, "steamux-mod.json");
+            JSONObject metaObj = null;
             if (meta.isFile()) {
                 try {
                     JSONObject obj = new JSONObject(readFileString(meta));
+                    metaObj = obj;
                     name = obj.optString("name", id);
                     uniqueId = obj.optString("uniqueId", id);
                     ver = obj.optString("version", "1.0.0");
@@ -2151,7 +2154,7 @@ public final class SteaMuxCatalogAndStore {
                 }
             }
 
-            boolean userOn = prefs.getBoolean("mod_on_" + appId + "_" + id, true);
+            boolean userOn = resolveModUserSelected(appId, id, metaObj);
             String cleanSemVer = ver.trim().replaceFirst("^[vV]", "");
             rawList.add(new RawMod(id, uniqueId, name, ver, cleanSemVer, src, reqFw, minApiVer, reqDeps, nxId, wsFileId, userOn));
         }
@@ -2251,8 +2254,43 @@ public final class SteaMuxCatalogAndStore {
         }
     }
 
+    private boolean resolveModUserSelected(int appId, String modId, JSONObject metaOrNull) {
+        String prefKey = "mod_on_" + appId + "_" + modId;
+        if (prefs.contains(prefKey)) {
+            return prefs.getBoolean(prefKey, true);
+        }
+        JSONObject meta = metaOrNull;
+        if (meta == null) {
+            File metaFile = new File(new File(new File(gameRoot(appId), "mods"), new File(modId).getName()), "steamux-mod.json");
+            if (metaFile.isFile()) {
+                try {
+                    meta = new JSONObject(readFileString(metaFile));
+                } catch (Exception ignored) {}
+            }
+        }
+        if (meta != null) {
+            String supCsv = meta.optString("supersedesCsv", "").trim();
+            if (!supCsv.isEmpty()) {
+                for (String rawOld : supCsv.split(",")) {
+                    String oldId = rawOld.trim();
+                    if (oldId.isEmpty()) continue;
+                    String oldKey = "mod_on_" + appId + "_" + oldId;
+                    if (prefs.contains(oldKey)) {
+                        return prefs.getBoolean(oldKey, meta.optBoolean("defaultUserOn", true));
+                    }
+                }
+            }
+            if (meta.has("defaultUserOn")) {
+                return meta.optBoolean("defaultUserOn", true);
+            }
+        }
+        return true;
+    }
+
     public boolean isSingleModSelected(int appId, String modId) {
-        return prefs.getBoolean("mod_on_" + appId + "_" + modId, true);
+        synchronized (modsTxLock) {
+            return resolveModUserSelected(appId, modId, null);
+        }
     }
 
     /**
@@ -2727,11 +2765,12 @@ public final class SteaMuxCatalogAndStore {
                         boolean initialUserOn = true;
                         if (hadExisting) {
                             preserveExistingModUserData(targetDir, unitStage);
+                            initialUserOn = resolveModUserSelected(appId, unitId, null);
                         } else if (priorWsDirs != null && priorWsDirs.size() == 1 && manifestRoots.size() == 1) {
                             File oldWsDir = priorWsDirs.get(0);
                             if (oldWsDir.isDirectory()) {
                                 preserveExistingModUserData(oldWsDir, unitStage);
-                                initialUserOn = prefs.getBoolean("mod_on_" + appId + "_" + oldWsDir.getName(), true);
+                                initialUserOn = resolveModUserSelected(appId, oldWsDir.getName(), null);
                             }
                         }
 
@@ -2749,6 +2788,7 @@ public final class SteaMuxCatalogAndStore {
                         meta.put("requiredFramework", "SMAPI 4.5.2");
                         meta.put("requiredDepsCsv", depCsv.toString());
                         meta.put("batchId", batchId);
+                        meta.put("defaultUserOn", initialUserOn);
                         if (minApi != null && !minApi.isEmpty()) {
                             meta.put("minimumApiVersion", minApi);
                         }
@@ -2925,11 +2965,12 @@ public final class SteaMuxCatalogAndStore {
                     boolean initialUserOn = true;
                     if (hadExisting) {
                         preserveExistingModUserData(targetDir, unitStage);
+                        initialUserOn = resolveModUserSelected(appId, modId, null);
                     } else if (priorWsDirs != null && !priorWsDirs.isEmpty()) {
                         File oldWsDir = priorWsDirs.get(0);
                         if (oldWsDir.isDirectory()) {
                             preserveExistingModUserData(oldWsDir, unitStage);
-                            initialUserOn = prefs.getBoolean("mod_on_" + appId + "_" + oldWsDir.getName(), true);
+                            initialUserOn = resolveModUserSelected(appId, oldWsDir.getName(), null);
                         }
                     }
 
@@ -2950,6 +2991,7 @@ public final class SteaMuxCatalogAndStore {
                     meta.put("requiredFramework", requiredFramework);
                     meta.put("requiredDepsCsv", depCsv.toString());
                     meta.put("batchId", batchId);
+                    meta.put("defaultUserOn", initialUserOn);
                     if (nexusModId > 0) {
                         meta.put("nexusModId", String.valueOf(nexusModId));
                     }
@@ -2970,6 +3012,7 @@ public final class SteaMuxCatalogAndStore {
                     for (int ui = unitsBeforeSpec; ui < stagedUnits.size(); ui++) {
                         newIdsForSpecLower.add(stagedUnits.get(ui).modId.toLowerCase(Locale.US));
                     }
+                    List<String> specSupersededIds = new ArrayList<>();
                     for (File oldDir : priorWsDirs) {
                         String oldId = oldDir.getName();
                         String oldKeyLower = oldId.toLowerCase(Locale.US);
@@ -2985,7 +3028,19 @@ public final class SteaMuxCatalogAndStore {
                                     oldRb,
                                     prefs.contains(oldPrefKey),
                                     prefs.getBoolean(oldPrefKey, true)));
+                            specSupersededIds.add(oldId);
                         }
+                    }
+                    if (!specSupersededIds.isEmpty() && stagedUnits.size() > unitsBeforeSpec) {
+                        StringBuilder supSb = new StringBuilder();
+                        for (int si = 0; si < specSupersededIds.size(); si++) {
+                            if (si > 0) supSb.append(',');
+                            supSb.append(specSupersededIds.get(si));
+                        }
+                        File primaryMeta = new File(stagedUnits.get(unitsBeforeSpec).stagingDir, "steamux-mod.json");
+                        JSONObject metaObj = new JSONObject(readFileString(primaryMeta));
+                        metaObj.put("supersedesCsv", supSb.toString());
+                        writeFileStringAtomically(primaryMeta, metaObj.toString(2));
                     }
                 }
 
@@ -3031,11 +3086,12 @@ public final class SteaMuxCatalogAndStore {
             }
         }
 
-        // Atomic batch commit: record explicit in-flight pending tx, swap all units, then clear pending tx BEFORE deleting .rollback!
+        // Atomic batch commit: record explicit in-flight pending tx (including pre-tx toggle states), swap all units, then clear pending tx BEFORE deleting .rollback!
         File pendingTxFile = new File(modsRoot, ".steamux-pending-tx.txt");
         try {
             StringBuilder createdCsv = new StringBuilder();
             StringBuilder upgradedCsv = new StringBuilder();
+            StringBuilder prefsSnapCsv = new StringBuilder();
             for (StagedModUnit u : stagedUnits) {
                 if (u.hadExisting) {
                     if (upgradedCsv.length() > 0) upgradedCsv.append(',');
@@ -3044,20 +3100,30 @@ public final class SteaMuxCatalogAndStore {
                     if (createdCsv.length() > 0) createdCsv.append(',');
                     createdCsv.append(u.modId);
                 }
+                if (prefsSnapCsv.length() > 0) prefsSnapCsv.append(',');
+                prefsSnapCsv.append(URLEncoder.encode(u.modId, "UTF-8"))
+                        .append(':')
+                        .append(u.prevHadPrefKey ? (u.prevUserOn ? '1' : '0') : '-');
             }
             for (SupersededModUnit sup : supersededUnits) {
                 if (upgradedCsv.length() > 0) upgradedCsv.append(',');
                 upgradedCsv.append(sup.oldModId);
+                if (prefsSnapCsv.length() > 0) prefsSnapCsv.append(',');
+                prefsSnapCsv.append(URLEncoder.encode(sup.oldModId, "UTF-8"))
+                        .append(':')
+                        .append(sup.prevHadPrefKey ? (sup.prevUserOn ? '1' : '0') : '-');
             }
             writeFileStringAtomically(pendingTxFile,
-                    "STATE=PENDING\nBATCH=" + batchId + "\nCREATED=" + createdCsv + "\nUPGRADED=" + upgradedCsv + "\n");
+                    "STATE=PENDING\nAPP=" + appId + "\nBATCH=" + batchId
+                            + "\nCREATED=" + createdCsv
+                            + "\nUPGRADED=" + upgradedCsv
+                            + "\nPREFS=" + prefsSnapCsv + "\n");
 
             for (SupersededModUnit sup : supersededUnits) {
                 if (sup.targetDir.exists()) {
                     moveDirectoryWithStagingFallback(modsRoot, sup.targetDir, sup.rollbackDir);
                     sup.movedLiveToRollback = true;
                 }
-                prefs.edit().remove("mod_on_" + appId + "_" + sup.oldModId).apply();
             }
 
             for (StagedModUnit u : stagedUnits) {
@@ -3070,10 +3136,6 @@ public final class SteaMuxCatalogAndStore {
                 if (!isCompleteModDirectory(u.targetDir)) {
                     throw new java.io.IOException("模组目录落盘校验未通过");
                 }
-                // Preserve user's explicit disabled choice when upgrading/renaming an existing mod; never override MasterEnabled == false!
-                if (!u.hadExisting) {
-                    prefs.edit().putBoolean("mod_on_" + appId + "_" + u.modId, u.initialUserOnForNew).apply();
-                }
             }
 
             if (appId == APP_CARD_SURVIVAL) {
@@ -3082,7 +3144,7 @@ public final class SteaMuxCatalogAndStore {
                 stageDstModOverridesLua();
             }
 
-            // Single atomic commit point: clear explicit pending-tx marker!
+            // Single atomic commit point: clear explicit pending-tx marker BEFORE mutating prefs or deleting .rollback!
             if (pendingTxFile.exists() && !pendingTxFile.delete()) {
                 throw new java.io.IOException("无法完成模组事务提交标记清理");
             }
@@ -3132,9 +3194,13 @@ public final class SteaMuxCatalogAndStore {
         }
 
         for (StagedModUnit u : stagedUnits) {
+            if (!u.hadExisting) {
+                prefs.edit().putBoolean("mod_on_" + appId + "_" + u.modId, u.initialUserOnForNew).apply();
+            }
             deleteRecursive(u.rollbackDir);
         }
         for (SupersededModUnit sup : supersededUnits) {
+            prefs.edit().remove("mod_on_" + appId + "_" + sup.oldModId).apply();
             deleteRecursive(sup.rollbackDir);
         }
 
@@ -3197,22 +3263,92 @@ public final class SteaMuxCatalogAndStore {
             String batchId = "";
             String created = "";
             String upgraded = "";
+            String appStr = "";
+            String prefsSnap = "";
             for (String rawLine : raw.split("\\r?\\n")) {
                 String line = rawLine.trim();
                 if ("STATE=PENDING".equals(line)) {
                     isPending = true;
+                } else if (line.startsWith("APP=")) {
+                    appStr = line.substring("APP=".length()).trim();
                 } else if (line.startsWith("BATCH=")) {
                     batchId = line.substring("BATCH=".length()).trim();
                 } else if (line.startsWith("CREATED=")) {
                     created = line.substring("CREATED=".length()).trim();
                 } else if (line.startsWith("UPGRADED=")) {
                     upgraded = line.substring("UPGRADED=".length()).trim();
+                } else if (line.startsWith("PREFS=")) {
+                    prefsSnap = line.substring("PREFS=".length()).trim();
                 }
             }
-            return (isPending && !batchId.isEmpty()) ? new String[]{batchId, created, upgraded} : null;
+            return (isPending && !batchId.isEmpty()) ? new String[]{batchId, created, upgraded, appStr, prefsSnap} : null;
         } catch (Exception e) {
             return null;
         }
+    }
+
+    private static int resolveAppIdFromModsDir(File modsDir, String fallbackAppStr) {
+        if (fallbackAppStr != null && !fallbackAppStr.isEmpty()) {
+            try { return Integer.parseInt(fallbackAppStr.trim()); } catch (NumberFormatException ignored) {}
+        }
+        if (modsDir != null && modsDir.getParentFile() != null) {
+            try { return Integer.parseInt(modsDir.getParentFile().getName().trim()); } catch (NumberFormatException ignored) {}
+        }
+        return 0;
+    }
+
+    private void restorePendingTxPrefsSnapshot(int appId, String prefsSnap) {
+        if (appId <= 0 || prefsSnap == null || prefsSnap.isEmpty()) return;
+        SharedPreferences.Editor ed = prefs.edit();
+        for (String entry : prefsSnap.split(",")) {
+            String item = entry.trim();
+            int colon = item.lastIndexOf(':');
+            if (colon <= 0 || colon >= item.length() - 1) continue;
+            try {
+                String modId = URLDecoder.decode(item.substring(0, colon), "UTF-8");
+                String flag = item.substring(colon + 1);
+                String prefKey = "mod_on_" + appId + "_" + modId;
+                if ("1".equals(flag)) {
+                    ed.putBoolean(prefKey, true);
+                } else if ("0".equals(flag)) {
+                    ed.putBoolean(prefKey, false);
+                } else if ("-".equals(flag)) {
+                    ed.remove(prefKey);
+                }
+            } catch (Exception ignored) {}
+        }
+        ed.apply();
+    }
+
+    private static File findCommittedSupersedingLiveMod(File modsDir, String oldId) {
+        if (modsDir == null || oldId == null || oldId.isEmpty()) return null;
+        File[] list = modsDir.listFiles();
+        if (list == null) return null;
+        for (File cand : list) {
+            if (!cand.isDirectory() || cand.getName().startsWith(".") || !isCompleteModDirectory(cand)) {
+                continue;
+            }
+            File meta = new File(cand, "steamux-mod.json");
+            try {
+                JSONObject obj = new JSONObject(readFileString(meta));
+                String supCsv = obj.optString("supersedesCsv", "").trim();
+                if (supCsv.isEmpty()) continue;
+                boolean matchesOld = false;
+                for (String rawSup : supCsv.split(",")) {
+                    if (oldId.equalsIgnoreCase(rawSup.trim())) {
+                        matchesOld = true;
+                        break;
+                    }
+                }
+                if (!matchesOld) continue;
+                String bid = obj.optString("batchId", "").trim();
+                String peers = obj.optString("batchPeersCsv", "").trim();
+                if (!bid.isEmpty() && allPeersCompleteWithBatch(modsDir, bid, peers)) {
+                    return cand;
+                }
+            } catch (Exception ignored) {}
+        }
+        return null;
     }
 
     private ModSwapRecoveryStatus recoverInterruptedModSwaps(File modsDir) {
@@ -3249,6 +3385,7 @@ public final class SteaMuxCatalogAndStore {
         if (pendingTx != null) {
             boolean txResolved = true;
             String txBatchId = pendingTx[0];
+            int txAppId = resolveAppIdFromModsDir(modsDir, pendingTx[3]);
             if (!pendingTx[2].isEmpty()) {
                 for (String rawId : pendingTx[2].split(",")) {
                     String safeId = new File(rawId.trim()).getName();
@@ -3283,6 +3420,7 @@ public final class SteaMuxCatalogAndStore {
                     }
                 }
             }
+            restorePendingTxPrefsSnapshot(txAppId, pendingTx[4]);
             if (!txResolved) {
                 return ModSwapRecoveryStatus.WAITING_RECOVERY;
             }
@@ -3297,7 +3435,8 @@ public final class SteaMuxCatalogAndStore {
             }
         }
 
-        // 3. Resolve remaining .steamux-rb-<id>.rollback and legacy <id>.rollback backups with completeness & peer-coherence checks
+        // 3. Resolve remaining .steamux-rb-<id>.rollback and legacy <id>.rollback backups with completeness, peer-coherence & rename-supersede checks
+        int inferredAppId = resolveAppIdFromModsDir(modsDir, null);
         File[] secondPass = modsDir.listFiles();
         if (secondPass == null) return ModSwapRecoveryStatus.READY;
         for (File f : secondPass) {
@@ -3321,7 +3460,23 @@ public final class SteaMuxCatalogAndStore {
                         restoreRollbackDirectory(f, live);
                     }
                 } else {
-                    restoreRollbackDirectory(f, live);
+                    File supersedingLive = findCommittedSupersedingLiveMod(modsDir, liveName);
+                    if (supersedingLive != null) {
+                        // Post-commit crash during Workshop manifest ID rename (Old -> New): New and all its peers committed!
+                        // Carry over Old's toggle if New's wasn't flushed yet, remove Old's stale toggle, and discard Old's .rollback!
+                        if (inferredAppId > 0) {
+                            String oldPrefKey = "mod_on_" + inferredAppId + "_" + liveName;
+                            String newPrefKey = "mod_on_" + inferredAppId + "_" + supersedingLive.getName();
+                            SharedPreferences.Editor ed = prefs.edit();
+                            if (!prefs.contains(newPrefKey) && prefs.contains(oldPrefKey)) {
+                                ed.putBoolean(newPrefKey, prefs.getBoolean(oldPrefKey, true));
+                            }
+                            ed.remove(oldPrefKey).apply();
+                        }
+                        deleteRecursive(f);
+                    } else {
+                        restoreRollbackDirectory(f, live);
+                    }
                 }
             } else if (!nm.startsWith(".") && nm.endsWith(".rollback") && f.isDirectory()) {
                 String liveName = nm.substring(0, nm.length() - ".rollback".length());

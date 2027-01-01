@@ -3178,39 +3178,57 @@ public sealed partial class SteaMuxHall : Control
         _sheetContent.AddChild(keepCard);
 
         bool nexusBusy = false;
-        _sheetContent.AddChild(MakeSheetPrimaryButton("使用 SteaMux 标识网页授权", () =>
-        {
-            if (nexusBusy) return;
-            nexusBusy = true;
-            setKeepEditable(false);
-            statusLbl.Visible = true;
-            statusLbl.AddThemeColorOverride("font_color", Cyan);
-            statusLbl.Text = "正在启动 SteaMux 授权页面...";
-            UpdateSheetKeyboardLayout(force: true);
-            _launcher.HallAuthorizeNexusSsoAsync(msg =>
-            {
-                bool isErr = msg.Contains("未") || msg.Contains("失败") || msg.Contains("断开") || msg.Contains("旧账号");
-                if (isErr)
-                {
-                    nexusBusy = false;
-                    setKeepEditable(true);
-                }
-                if (GodotObject.IsInstanceValid(statusLbl))
-                {
-                    statusLbl.Visible = true;
-                    statusLbl.AddThemeColorOverride("font_color", isErr ? Amber : Cyan);
-                    statusLbl.Text = msg;
-                    UpdateSheetKeyboardLayout(force: true);
-                }
-            }, keepSignedIn: keepNexusSignedIn).FireAndForget("Nexus SSO");
-        }));
-
         var keyEdit = new LineEdit
         {
             PlaceholderText = "个人自测可选：粘贴本人 Personal API Key",
             Secret = true,
             CustomMinimumSize = new Vector2(0, 108),
         };
+
+        void RunNexusSso()
+        {
+            if (nexusBusy) return;
+            nexusBusy = true;
+            keyEdit.Editable = false;
+            setKeepEditable(false);
+            statusLbl.Visible = true;
+            statusLbl.AddThemeColorOverride("font_color", Cyan);
+            statusLbl.Text = "正在启动 SteaMux 授权页面...";
+            UpdateSheetKeyboardLayout(force: true);
+
+            async Task ExecuteSsoAsync()
+            {
+                bool attemptDone = false;
+                try
+                {
+                    await _launcher.HallAuthorizeNexusSsoAsync((msg, isTerminal) =>
+                    {
+                        if (attemptDone && !isTerminal) return;
+                        if (isTerminal) attemptDone = true;
+                        if (GodotObject.IsInstanceValid(statusLbl))
+                        {
+                            statusLbl.Visible = true;
+                            statusLbl.AddThemeColorOverride("font_color", isTerminal ? Amber : Cyan);
+                            statusLbl.Text = msg;
+                            UpdateSheetKeyboardLayout(force: true);
+                        }
+                    }, keepSignedIn: keepNexusSignedIn);
+                }
+                finally
+                {
+                    attemptDone = true;
+                    // Unconditionally unlock modal controls on every terminal outcome (5xx, 4xx, timeout, cancel, or early return),
+                    // never relying on error message keyword matching!
+                    nexusBusy = false;
+                    if (GodotObject.IsInstanceValid(keyEdit))
+                        keyEdit.Editable = true;
+                    setKeepEditable(true);
+                }
+            }
+            ExecuteSsoAsync().FireAndForget("Nexus SSO");
+        }
+
+        _sheetContent.AddChild(MakeSheetPrimaryButton("使用 SteaMux 标识网页授权", RunNexusSso));
         void SubmitNexusKey()
         {
             if (nexusBusy) return;
