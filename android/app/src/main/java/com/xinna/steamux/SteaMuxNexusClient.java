@@ -143,17 +143,30 @@ public final class SteaMuxNexusClient {
         public final boolean isPremium;
         public final int authState;
         public final boolean persistenceFallback;
+        public final boolean oldAuthSurvived;
 
         public AccountStatus(boolean authorized, String userName, boolean isPremium) {
-            this(authorized, userName, isPremium, authorized ? AUTH_SAVED_PERSISTENT : AUTH_SIGNED_OUT, false);
+            this(authorized, userName, isPremium, authorized ? AUTH_SAVED_PERSISTENT : AUTH_SIGNED_OUT, false, false);
         }
 
         public AccountStatus(boolean authorized, String userName, boolean isPremium, int authState, boolean persistenceFallback) {
+            this(authorized, userName, isPremium, authState, persistenceFallback, false);
+        }
+
+        public AccountStatus(
+                boolean authorized,
+                String userName,
+                boolean isPremium,
+                int authState,
+                boolean persistenceFallback,
+                boolean oldAuthSurvived
+        ) {
             this.authorized = authorized;
             this.userName = userName;
             this.isPremium = isPremium;
             this.authState = authState;
             this.persistenceFallback = persistenceFallback;
+            this.oldAuthSurvived = oldAuthSurvived;
         }
     }
 
@@ -305,13 +318,23 @@ public final class SteaMuxNexusClient {
             vault.removeSecret(AUTH_RECORD_KEY);
             vault.removeSecret(LEGACY_API_KEY);
             prefs.edit().remove("nexus_user_name").remove("nexus_is_premium").commit();
+            if (hasSurvivingPersistedAuth()) {
+                synchronized (SESSION_LOCK) {
+                    sessionOnlyApiKey = null;
+                    sessionOnlyUserName = null;
+                    sessionOnlyIsPremium = false;
+                    persistenceFallbackWarning = false;
+                }
+                AccountStatus surviving = getAccountStatus();
+                return new AccountStatus(surviving.authorized, surviving.userName, surviving.isPremium, surviving.authState, false, true);
+            }
             synchronized (SESSION_LOCK) {
                 sessionOnlyApiKey = key;
                 sessionOnlyUserName = cleanUser;
                 sessionOnlyIsPremium = isPremium;
                 persistenceFallbackWarning = false;
             }
-            return new AccountStatus(true, cleanUser, isPremium, AUTH_SESSION_ONLY, false);
+            return new AccountStatus(true, cleanUser, isPremium, AUTH_SESSION_ONLY, false, false);
         }
 
         String recordJson = encodeAuthRecordJson(key, cleanUser, isPremium);
@@ -337,7 +360,7 @@ public final class SteaMuxNexusClient {
                     persistenceFallbackWarning = true;
                 }
                 AccountStatus surviving = getAccountStatus();
-                return new AccountStatus(surviving.authorized, surviving.userName, surviving.isPremium, surviving.authState, true);
+                return new AccountStatus(surviving.authorized, surviving.userName, surviving.isPremium, surviving.authState, true, true);
             }
             synchronized (SESSION_LOCK) {
                 sessionOnlyApiKey = key;
@@ -345,7 +368,7 @@ public final class SteaMuxNexusClient {
                 sessionOnlyIsPremium = isPremium;
                 persistenceFallbackWarning = true;
             }
-            return new AccountStatus(true, cleanUser, isPremium, AUTH_SESSION_ONLY, true);
+            return new AccountStatus(true, cleanUser, isPremium, AUTH_SESSION_ONLY, true, false);
         }
 
         vault.removeSecret(LEGACY_API_KEY);

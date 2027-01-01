@@ -3187,7 +3187,7 @@ public sealed partial class SteaMuxHall : Control
             UpdateSheetKeyboardLayout(force: true);
             _launcher.HallAuthorizeNexusSsoAsync(msg =>
             {
-                bool isErr = msg.Contains("未") || msg.Contains("失败") || msg.Contains("断开");
+                bool isErr = msg.Contains("未") || msg.Contains("失败") || msg.Contains("断开") || msg.Contains("旧账号");
                 if (isErr)
                 {
                     nexusBusy = false;

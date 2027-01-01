@@ -1672,8 +1672,190 @@ public class AndroidFullRegressionRunner {
                     || !Integer.valueOf(1).equals(wsStates.get("3429150220"))) {
                 throw new AssertionError("RC2 Android Workshop downloader topological install failed: " + installedWs + " states=" + wsStates);
             }
+
+            // RC3-A: Disabling prerequisite BaseLib (3428910011) MUST mark dependent Minty Spire 2 (3429150220) as state 2 (missing/disabled prerequisite)!
+            store.setSingleModEnabled(SteaMuxCatalogAndStore.APP_STS2, "BaseLib", false);
+            Map<String, Integer> wsAfterBaseOff = store.getAllWorkshopModStates(SteaMuxCatalogAndStore.APP_STS2);
+            if (!Integer.valueOf(3).equals(wsAfterBaseOff.get("3428910011"))
+                    || !Integer.valueOf(2).equals(wsAfterBaseOff.get("3429150220"))) {
+                throw new AssertionError("RC3 disabling prerequisite did not mark root state=2: " + wsAfterBaseOff);
+            }
+
+            // RC3-B: Explicit Master OFF + BaseLib OFF MUST stay preserved after reinstalling Workshop graph!
+            store.setModsMasterEnabled(SteaMuxCatalogAndStore.APP_STS2, false);
+            SteaMuxAndroidWorkshopDownloader.downloadAndInstallWorkshopMod(
+                    ctx, store, SteaMuxCatalogAndStore.APP_STS2, "3429150220", null);
+            if (store.isModsMasterEnabled(SteaMuxCatalogAndStore.APP_STS2)
+                    || store.isSingleModSelected(SteaMuxCatalogAndStore.APP_STS2, "BaseLib")) {
+                throw new AssertionError("RC3 Workshop reinstall overrode user Master OFF or BaseLib OFF!");
+            }
+            store.setModsMasterEnabled(SteaMuxCatalogAndStore.APP_STS2, true);
+            store.setSingleModEnabled(SteaMuxCatalogAndStore.APP_STS2, "BaseLib", true);
         } finally {
             SteaMuxAndroidWorkshopDownloader.setTestTransportFactory(null);
+        }
+
+        // RC3-C: Multi-item Workshop atomic rollback (2000 v1 + 1000 v1 -> upgrade to v2 where 1000 fails transfer -> BOTH stay v1 + config kept),
+        // pre-download ownership check (0 prerequisites committed on depot rejection), cycle rejection, and plain-text payload rejection!
+        Context wsAtomicCtx = new Context(new File(base, "rc3_ws_atomic"));
+        SteaMuxCatalogAndStore wsAtomicStore = new SteaMuxCatalogAndStore(wsAtomicCtx);
+        wsAtomicStore.saveAuthenticatedSteamSession("76561198011111111", "SampleSteamA", freshMintedAccess, validRefresh, true);
+        final Map<String, SteaMuxAndroidWorkshopDownloader.ResolvedItemMeta> mockMeta = new LinkedHashMap<>();
+        final Map<String, byte[]> mockUgc = new HashMap<>();
+        final String[] failId = new String[]{""};
+        final boolean[] denyDepot = new boolean[]{false};
+        final List<String> wsCalls = new ArrayList<>();
+        SteaMuxAndroidWorkshopDownloader.setTestTransportFactory((c, sid, acct, accTok, refTok) ->
+                new SteaMuxAndroidWorkshopDownloader.WorkshopTransport() {
+                    @Override
+                    public List<SteaMuxAndroidWorkshopDownloader.ResolvedItemMeta> fetchPublishedDetails(int aId, List<String> ids) {
+                        List<SteaMuxAndroidWorkshopDownloader.ResolvedItemMeta> out = new ArrayList<>();
+                        for (String id : ids) {
+                            SteaMuxAndroidWorkshopDownloader.ResolvedItemMeta m = mockMeta.get(id);
+                            if (m != null) out.add(m);
+                        }
+                        return out;
+                    }
+                    @Override
+                    public byte[] downloadDirectUgcUrl(String fileUrl) throws Exception {
+                        String id = fileUrl.substring(fileUrl.lastIndexOf('/') + 1);
+                        wsCalls.add(id);
+                        if (id.equals(failId[0])) throw new IOException("interrupted");
+                        return mockUgc.get(id);
+                    }
+                    @Override
+                    public byte[] requestDepotDecryptionKey(int aId, int dId, String title) throws Exception {
+                        wsCalls.add("auth");
+                        if (denyDepot[0]) throw new SteaMuxAndroidWorkshopDownloader.WorkshopOwnershipException("denied");
+                        return depotKey;
+                    }
+                    @Override public List<SteaMuxAndroidWorkshopDownloader.CdnServerCandidate> fetchSteamPipeServers(Integer cell) { return Collections.emptyList(); }
+                    @Override public long requestManifestCode(int a, int d, long m, String b) { return 0L; }
+                    @Override public String requestCdnAuthToken(int a, int d, String h) { return ""; }
+                    @Override public byte[] downloadCdnBytes(String u) { return new byte[0]; }
+                    @Override public void close() {}
+                });
+        try {
+            // 1) Prerequisite 2000 + depot root 1000 with ownership denial -> 0 items installed & 0 UGC downloads!
+            ByteArrayOutputStream b1 = new ByteArrayOutputStream();
+            try (ZipOutputStream z = new ZipOutputStream(b1)) {
+                z.putNextEntry(new ZipEntry("mod_manifest.json"));
+                z.write("{\\"id\\":\\"QA.base\\",\\"name\\":\\"base\\",\\"version\\":\\"1\\"}".getBytes(StandardCharsets.UTF_8));
+                z.closeEntry();
+                z.putNextEntry(new ZipEntry("payload.txt"));
+                z.write("1".getBytes(StandardCharsets.UTF_8));
+                z.closeEntry();
+            }
+            mockUgc.put("2000", b1.toByteArray());
+            mockMeta.put("2000", new SteaMuxAndroidWorkshopDownloader.ResolvedItemMeta("2000", SteaMuxCatalogAndStore.APP_STS2, "base", "https://qa.steamcontent.com/ugc/2000", 0L, Collections.<String>emptyList()));
+            mockMeta.put("1000", new SteaMuxAndroidWorkshopDownloader.ResolvedItemMeta("1000", SteaMuxCatalogAndStore.APP_STS2, "root", "", 77L, Collections.singletonList("2000")));
+            denyDepot[0] = true;
+            boolean ownDenied = false;
+            try {
+                SteaMuxAndroidWorkshopDownloader.downloadAndInstallWorkshopMod(wsAtomicCtx, wsAtomicStore, SteaMuxCatalogAndStore.APP_STS2, "1000", null);
+            } catch (SteaMuxAndroidWorkshopDownloader.WorkshopOwnershipException expected) {
+                ownDenied = true;
+            }
+            if (!ownDenied || !wsAtomicStore.getAllWorkshopModStates(SteaMuxCatalogAndStore.APP_STS2).isEmpty() || wsCalls.contains("2000")) {
+                throw new AssertionError("RC3 ownership denial left prerequisite installed or downloaded: calls=" + wsCalls + " states=" + wsAtomicStore.getAllWorkshopModStates(SteaMuxCatalogAndStore.APP_STS2));
+            }
+
+            // 2) Install base v1 + root v1, then interrupt root v2 -> BOTH base and root MUST remain v1!
+            denyDepot[0] = false;
+            ByteArrayOutputStream r1 = new ByteArrayOutputStream();
+            try (ZipOutputStream z = new ZipOutputStream(r1)) {
+                z.putNextEntry(new ZipEntry("mod_manifest.json"));
+                z.write("{\\"id\\":\\"QA.root\\",\\"name\\":\\"root\\",\\"version\\":\\"1\\"}".getBytes(StandardCharsets.UTF_8));
+                z.closeEntry();
+                z.putNextEntry(new ZipEntry("payload.txt"));
+                z.write("1".getBytes(StandardCharsets.UTF_8));
+                z.closeEntry();
+            }
+            mockUgc.put("1000", r1.toByteArray());
+            mockMeta.put("1000", new SteaMuxAndroidWorkshopDownloader.ResolvedItemMeta("1000", SteaMuxCatalogAndStore.APP_STS2, "root", "https://qa.steamcontent.com/ugc/1000", 0L, Collections.singletonList("2000")));
+            SteaMuxAndroidWorkshopDownloader.downloadAndInstallWorkshopMod(wsAtomicCtx, wsAtomicStore, SteaMuxCatalogAndStore.APP_STS2, "1000", null);
+            File basePayload = new File(wsAtomicStore.gameRoot(SteaMuxCatalogAndStore.APP_STS2), "mods/QA.base/payload.txt");
+            File baseCfg = new File(wsAtomicStore.gameRoot(SteaMuxCatalogAndStore.APP_STS2), "mods/QA.base/config.json");
+            java.nio.file.Files.write(baseCfg.toPath(), "player-choice".getBytes(StandardCharsets.UTF_8));
+
+            ByteArrayOutputStream b2 = new ByteArrayOutputStream();
+            try (ZipOutputStream z = new ZipOutputStream(b2)) {
+                z.putNextEntry(new ZipEntry("mod_manifest.json"));
+                z.write("{\\"id\\":\\"QA.base\\",\\"name\\":\\"base\\",\\"version\\":\\"2\\"}".getBytes(StandardCharsets.UTF_8));
+                z.closeEntry();
+                z.putNextEntry(new ZipEntry("payload.txt"));
+                z.write("2".getBytes(StandardCharsets.UTF_8));
+                z.closeEntry();
+            }
+            mockUgc.put("2000", b2.toByteArray());
+            failId[0] = "1000";
+            boolean interruptedCaught = false;
+            try {
+                SteaMuxAndroidWorkshopDownloader.downloadAndInstallWorkshopMod(wsAtomicCtx, wsAtomicStore, SteaMuxCatalogAndStore.APP_STS2, "1000", null);
+            } catch (IOException expected) {
+                interruptedCaught = true;
+            }
+            if (!interruptedCaught
+                    || !"1".equals(new String(java.nio.file.Files.readAllBytes(basePayload.toPath()), StandardCharsets.UTF_8))
+                    || !"player-choice".equals(new String(java.nio.file.Files.readAllBytes(baseCfg.toPath()), StandardCharsets.UTF_8))) {
+                throw new AssertionError("RC3 interrupted Workshop upgrade committed partial prerequisite v2!");
+            }
+
+            // 3) Cycle 3000 <-> 4000 MUST be rejected with 0 downloads!
+            wsCalls.clear();
+            failId[0] = "";
+            mockMeta.put("3000", new SteaMuxAndroidWorkshopDownloader.ResolvedItemMeta("3000", SteaMuxCatalogAndStore.APP_STS2, "cycA", "https://qa.steamcontent.com/ugc/3000", 0L, Collections.singletonList("4000")));
+            mockMeta.put("4000", new SteaMuxAndroidWorkshopDownloader.ResolvedItemMeta("4000", SteaMuxCatalogAndStore.APP_STS2, "cycB", "https://qa.steamcontent.com/ugc/4000", 0L, Collections.singletonList("3000")));
+            boolean cycleBlocked = false;
+            try {
+                SteaMuxAndroidWorkshopDownloader.downloadAndInstallWorkshopMod(wsAtomicCtx, wsAtomicStore, SteaMuxCatalogAndStore.APP_STS2, "3000", null);
+            } catch (IOException expected) {
+                cycleBlocked = true;
+            }
+            if (!cycleBlocked || !wsCalls.isEmpty()) {
+                throw new AssertionError("RC3 Workshop cycle was not rejected before download!");
+            }
+
+            // 4) Arbitrary plain-text direct UGC ("NOT_A_MOD") MUST be rejected!
+            mockMeta.put("5000", new SteaMuxAndroidWorkshopDownloader.ResolvedItemMeta("5000", SteaMuxCatalogAndStore.APP_STS2, "plain", "https://qa.steamcontent.com/ugc/5000", 0L, Collections.<String>emptyList()));
+            mockUgc.put("5000", "NOT_A_MOD".getBytes(StandardCharsets.UTF_8));
+            boolean plainBlocked = false;
+            try {
+                SteaMuxAndroidWorkshopDownloader.downloadAndInstallWorkshopMod(wsAtomicCtx, wsAtomicStore, SteaMuxCatalogAndStore.APP_STS2, "5000", null);
+            } catch (IOException expected) {
+                plainBlocked = true;
+            }
+            if (!plainBlocked || wsAtomicStore.getAllWorkshopModStates(SteaMuxCatalogAndStore.APP_STS2).containsKey("5000")) {
+                throw new AssertionError("RC3 arbitrary plain-text UGC was not rejected!");
+            }
+        } finally {
+            SteaMuxAndroidWorkshopDownloader.setTestTransportFactory(null);
+        }
+
+        // RC3-D: keepSignedIn=false when delete fails MUST keep surviving old account A (never claim SessionOnly B while A survives)!
+        SteaMuxKeystoreVault.resetTestVault();
+        SteaMuxCatalogAndStore.clearSessionStateForTests();
+        SteaMuxNexusClient.clearSessionStateForTests();
+        Context survCtx = new Context(new File(base, "rc3_survive_env"));
+        SteaMuxCatalogAndStore survStore = new SteaMuxCatalogAndStore(survCtx);
+        SteaMuxNexusClient survNx = new SteaMuxNexusClient(survCtx);
+        survStore.saveAuthenticatedSteamSession("76561198011111111", "SteamOldA", freshMintedAccess, validRefresh, true);
+        survNx.saveValidatedCredentials("nxOldKeyA_12345", "NexusOldA", true, true);
+        SteaMuxKeystoreVault.simulateDeleteFail = true;
+        int stSurvMode = survStore.saveAuthenticatedSteamSession("76561198022222222", "SteamNewB", freshMintedAccess, validRefresh, false);
+        SteaMuxNexusClient.AccountStatus nxSurvSt = survNx.saveValidatedCredentials("nxNewKeyB_67890", "NexusNewB", false, false);
+        SteaMuxKeystoreVault.simulateDeleteFail = false;
+        if (stSurvMode != SteaMuxCatalogAndStore.STEAM_AUTH_SAVED_PERSISTENT
+                || !survStore.didSteamOldAuthSurvive()
+                || !"76561198011111111".equals(survStore.getSteamId64())
+                || !"SteamOldA".equals(survStore.getSteamAccountLabel())) {
+            throw new AssertionError("RC3 Steam keepSignedIn=false with deleteFail falsely switched to B while A survived!");
+        }
+        if (nxSurvSt.authState != SteaMuxNexusClient.AUTH_SAVED_PERSISTENT
+                || !nxSurvSt.oldAuthSurvived
+                || !"NexusOldA".equals(survNx.getAccountStatus().userName)
+                || !survNx.getAccountStatus().isPremium) {
+            throw new AssertionError("RC3 Nexus keepSignedIn=false with deleteFail falsely switched to B while A survived!");
         }
         System.out.println("v102_auth_persistence_renewal_and_mod_ux=PASS");
     }
@@ -3274,8 +3456,8 @@ try
         // Same instance MUST recover SavedPersistent automatically after Keychain unlocks!
         z7Ok &= nxLocked.AuthState == SteaMuxNexusAuthState.SavedPersistent && nxLocked.IsSignedIn && nxLocked.UserName == "PersistUser" && nxLocked.IsPremium;
 
-        // v1.0.2 RC2 Z10: 8-mode atomic INexusCredentialVault account switch & delete verification (0 split identities, honest SignOut failure)!
-        foreach (string vmode in new[] { "ok", "throw", "drop", "failRemove", "normalRemove", "temp", "sessionOnly", "readOnlySwitch" })
+        // v1.0.2 RC3 Z10: 10-mode atomic INexusCredentialVault account switch & delete verification (0 split identities, honest SignOut/OldAuth failure)!
+        foreach (string vmode in new[] { "ok", "throw", "drop", "failRemove", "normalRemove", "temp", "sessionOnly", "readOnlySwitch", "onlyOnceDeleteFails", "lockedSwitchOnce" })
         {
             var customVault = new FaultInjectingNexusVault();
             string keyA = "nxKeyA_" + Guid.NewGuid().ToString("N");
@@ -3296,7 +3478,12 @@ try
             }
             else
             {
-                activeClient.SaveCredentials(keyB, "Sample B", false, keepSignedIn: vmode != "sessionOnly");
+                bool keepFlag = vmode is not ("sessionOnly" or "onlyOnceDeleteFails" or "lockedSwitchOnce");
+                activeClient.SaveCredentials(keyB, "Sample B", false, keepSignedIn: keepFlag);
+                if (vmode is "readOnlySwitch" or "onlyOnceDeleteFails" or "lockedSwitchOnce")
+                {
+                    z7Ok &= activeClient.LastSignOutFailed && !activeClient.IsSessionOnly;
+                }
             }
             customVault.Mode = "ok";
             var reported = activeClient.AuthState;
@@ -3305,6 +3492,7 @@ try
             bool consistent = freshClient.AuthState == SteaMuxNexusAuthState.SignedOut
                 ? reported is SteaMuxNexusAuthState.SignedOut or SteaMuxNexusAuthState.SessionOnly
                 : reported == SteaMuxNexusAuthState.SavedPersistent
+                    && activeClient.UserName == freshClient.UserName
                     && ((hasPersistedB && freshClient.UserName == "Sample B" && !freshClient.IsPremium)
                         || (!hasPersistedB && freshClient.UserName == "Sample A" && freshClient.IsPremium));
             z7Ok &= consistent;
@@ -3328,12 +3516,12 @@ sealed class FaultInjectingNexusVault : INexusCredentialVault
         _data.Values.Any(b => Encoding.UTF8.GetString(b).Contains(needle, StringComparison.Ordinal));
     public (KeychainReadStatus Status, byte[]? Data) Read(string account)
     {
-        if (Mode == "temp") return (KeychainReadStatus.TemporarilyLocked, null);
+        if (Mode is "temp" or "lockedSwitchOnce") return (KeychainReadStatus.TemporarilyLocked, null);
         return _data.TryGetValue(account, out var v) ? (KeychainReadStatus.Found, v.ToArray()) : (KeychainReadStatus.NotFound, null);
     }
     public void Write(string account, byte[] data)
     {
-        if (Mode == "readOnlySwitch") throw new InvalidOperationException("read-only");
+        if (Mode is "readOnlySwitch" or "lockedSwitchOnce") throw new InvalidOperationException("read-only");
         if ((account == "user_meta" || account == "nexus_auth_v2") && Mode == "throw" && account == "user_meta")
             throw new InvalidOperationException("meta unavailable");
         if (Mode == "throw" && _data.Count > 0) throw new InvalidOperationException("write unavailable");
@@ -3342,7 +3530,7 @@ sealed class FaultInjectingNexusVault : INexusCredentialVault
     }
     public void Delete(string account)
     {
-        if (Mode is "failRemove" or "readOnlySwitch") throw new InvalidOperationException("delete unavailable");
+        if (Mode is "failRemove" or "readOnlySwitch" or "onlyOnceDeleteFails" or "lockedSwitchOnce") throw new InvalidOperationException("delete unavailable");
         _data.Remove(account);
     }
 }

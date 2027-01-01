@@ -50,6 +50,7 @@ public static class SignInFailure
         SteamTokenUnavailableException { InnerException: null } => $"无法读取本{device}保存的登录凭证，请重新登录。",
         SteamTokenUnavailableException => $"未能解锁本{device}钥匙串凭证，请完成面容或锁屏密码验证后重试。",
         UnauthorizedAccessException => "当前 Steam 账号尚未拥有该游戏，请切换为已购账号。",
+        InvalidOperationException { Message: var m } when m.Contains("旧账号仍在", StringComparison.Ordinal) => m,
         TimeoutException or HttpRequestException => "连不上 Steam，请检查网络后点重试。",
         _ => "连不上 Steam 或登录未完成，请检查网络后重试。",
     };

@@ -330,6 +330,15 @@ public sealed class SteaMuxNexusClient
         if (!keepSignedIn)
         {
             TryDeleteVaultQuietly();
+            if (HasSurvivingVaultCredentials())
+            {
+                _isSessionOnly = false;
+                _loadedPersistentOnce = false;
+                _persistenceFallbackWarning = false;
+                _lastSignOutFailed = true;
+                EnsureLoaded();
+                return AuthState;
+            }
             _cachedApiKey = trimmedKey;
             _cachedUserName = cleanUser;
             _cachedIsPremium = isPremium;
@@ -380,6 +389,7 @@ public sealed class SteaMuxNexusClient
             _isSessionOnly = false;
             _loadedPersistentOnce = false;
             _persistenceFallbackWarning = true;
+            _lastSignOutFailed = true;
             EnsureLoaded();
             return AuthState;
         }
@@ -518,6 +528,8 @@ public sealed class SteaMuxNexusClient
         string name = root.TryGetProperty("name", out var nEl) && nEl.GetString() is { Length: > 0 } s ? s : "Nexus 会员";
         bool isPrem = root.TryGetProperty("is_premium", out var p1) && p1.ValueKind == JsonValueKind.True;
         SaveCredentials(key, name, isPrem, keepSignedIn);
+        if (_lastSignOutFailed || !string.Equals(_cachedApiKey, key, StringComparison.Ordinal))
+            throw new InvalidOperationException("旧账号仍在（系统钥匙串已锁定或无法更新授权），请解锁设备后重试。");
         return (name, isPrem);
     }
 

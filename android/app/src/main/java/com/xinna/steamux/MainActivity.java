@@ -129,6 +129,7 @@ public final class MainActivity extends Activity {
     private boolean workshopLoadingMore = false;
     private boolean workshopNeedsSteamLogin = false;
     private boolean workshopLoadMoreFailed = false;
+    private String workshopLoadMoreErrorReason = null;
     private int workshopSortScrollX = 0;
     private String nexusQuery = "";
     private int nexusSortMode = SteaMuxNexusClient.SORT_ENDORSEMENTS;
@@ -138,6 +139,7 @@ public final class MainActivity extends Activity {
     private boolean nexusLoading = false;
     private boolean nexusLoadingMore = false;
     private boolean nexusLoadMoreFailed = false;
+    private String nexusLoadMoreErrorReason = null;
     private int nexusSortScrollX = 0;
     private String nexusError = null;
     private LinearLayout activeBrowseListCard = null;
@@ -154,6 +156,7 @@ public final class MainActivity extends Activity {
     private WeakReference<View> libraryFeaturedBannerView = new WeakReference<>(null);
     private boolean openedFromFeaturedBanner = false;
     private boolean heroTransitionInFlight = false;
+    private long transitionTouchGuardUntilUptimeMs = 0L;
     private ValueAnimator activeHeroAnimator = null;
     private final Set<Integer> failedDownloadApps = new HashSet<>();
 
@@ -434,6 +437,11 @@ public final class MainActivity extends Activity {
 
     @Override
     public boolean dispatchTouchEvent(MotionEvent ev) {
+        // Block rapid second-tap bleed-through onto newly swapped detail/library action rows while card morph settles!
+        if (heroTransitionInFlight || android.os.SystemClock.uptimeMillis() < transitionTouchGuardUntilUptimeMs) {
+            edgeSwipeTracking = false;
+            return true;
+        }
         // When Android System Gesture Navigation (navigation_mode == 2) is active, Android's own left/right
         // edge back gesture already dispatches onBackPressed / OnBackInvokedCallback once! Running a second
         // custom left-edge swipe detector simultaneously caused 1 swipe to pop 2 levels (e.g. Detail -> Desktop).
@@ -1248,6 +1256,7 @@ public final class MainActivity extends Activity {
             startH = sourceCard.getHeight();
         }
 
+        transitionTouchGuardUntilUptimeMs = android.os.SystemClock.uptimeMillis() + (canAnimate ? 360L : 240L);
         selectedAppId = appId;
         currentScreen = Screen.GAME_DETAIL;
         rebuild();
@@ -1281,6 +1290,7 @@ public final class MainActivity extends Activity {
                 && rootOverlayHost != null
                 && rootOverlayHost.getWidth() > 0;
 
+        transitionTouchGuardUntilUptimeMs = android.os.SystemClock.uptimeMillis() + (canAnimate ? 300L : 200L);
         currentScreen = Screen.LIBRARY;
         rebuild();
 
@@ -1380,6 +1390,7 @@ public final class MainActivity extends Activity {
         final float[] currentRadiusPx = new float[]{startRadiusPx};
         final FrameLayout morphLayer = new FrameLayout(this);
         morphLayer.setHapticFeedbackEnabled(false);
+        morphLayer.setClickable(true);
         morphLayer.setBackgroundColor(C_CARD);
         morphLayer.setClipToOutline(true);
         morphLayer.setOutlineProvider(new ViewOutlineProvider() {
@@ -2386,9 +2397,16 @@ public final class MainActivity extends Activity {
     }
 
     private String formatBrowseLoadMoreLabel(int loadedCount, int totalCount, boolean loading, boolean failed) {
+        return formatBrowseLoadMoreLabel(loadedCount, totalCount, loading, failed, null);
+    }
+
+    private String formatBrowseLoadMoreLabel(int loadedCount, int totalCount, boolean loading, boolean failed, String failReason) {
         if (loading) return "正在加载更多模组...";
         if (failed) {
-            return "加载失败，点此重试（已显示 " + loadedCount + " / " + formatCountZh(totalCount) + "）";
+            String prefix = (failReason != null && !failReason.trim().isEmpty())
+                    ? failReason.trim()
+                    : "连不上网络";
+            return prefix + "，点此重试（已显示 " + loadedCount + " / " + formatCountZh(totalCount) + "）";
         }
         return "加载更多模组（已显示 " + loadedCount + " / " + formatCountZh(totalCount) + "）";
     }
@@ -2521,7 +2539,7 @@ public final class MainActivity extends Activity {
                 if (workshopResults.size() < workshopTotalCount) {
                     spacer(body, 12);
                     TextView loadMoreBtn = (TextView) makeSheetBtn(
-                            formatBrowseLoadMoreLabel(workshopResults.size(), workshopTotalCount, workshopLoadingMore, workshopLoadMoreFailed),
+                            formatBrowseLoadMoreLabel(workshopResults.size(), workshopTotalCount, workshopLoadingMore, workshopLoadMoreFailed, workshopLoadMoreErrorReason),
                             C_ELEVATED,
                             workshopLoadMoreFailed ? C_AMBER : C_CYAN_TEXT,
                             this::loadMoreWorkshopMods);
@@ -2654,7 +2672,7 @@ public final class MainActivity extends Activity {
                 if (nexusResults.size() < nexusTotalCount) {
                     spacer(body, 12);
                     TextView loadMoreBtn = (TextView) makeSheetBtn(
-                            formatBrowseLoadMoreLabel(nexusResults.size(), nexusTotalCount, nexusLoadingMore, nexusLoadMoreFailed),
+                            formatBrowseLoadMoreLabel(nexusResults.size(), nexusTotalCount, nexusLoadingMore, nexusLoadMoreFailed, nexusLoadMoreErrorReason),
                             C_ELEVATED,
                             nexusLoadMoreFailed ? C_AMBER : C_CYAN_TEXT,
                             this::loadMoreNexusMods);
@@ -2802,7 +2820,18 @@ public final class MainActivity extends Activity {
                         inFlight[0] = false;
                         if (d.isShowing()) d.dismiss();
                         rebuild();
-                        toast("已安装并启用：" + TextUtils.join("、", installed));
+                        boolean masterOn = store.isModsMasterEnabled(game.appId);
+                        Integer rootState = store.getAllWorkshopModStates(game.appId).get(w.id);
+                        String joinedNames = TextUtils.join("、", installed);
+                        if (!masterOn) {
+                            toast("已安装模组：" + joinedNames + "（当前 Mod 总开关已关闭，开启后生效）");
+                        } else if (Integer.valueOf(2).equals(rootState)) {
+                            toast("已安装模组：" + joinedNames + "（存在未启用或缺失的前置依赖）");
+                        } else if (Integer.valueOf(3).equals(rootState)) {
+                            toast("已更新模组：" + joinedNames + "（保持未启用状态）");
+                        } else {
+                            toast("已安装并启用：" + joinedNames);
+                        }
                     });
                 } catch (final SteaMuxAndroidWorkshopDownloader.WorkshopOwnershipException ownErr) {
                     uiHandler.post(() -> {
@@ -2918,9 +2947,10 @@ public final class MainActivity extends Activity {
         if (nexusLoading || nexusLoadingMore || nexusResults.size() >= nexusTotalCount) return;
         nexusLoadingMore = true;
         nexusLoadMoreFailed = false;
+        nexusLoadMoreErrorReason = null;
         if (activeBrowseLoadMoreBtn != null) {
             activeBrowseLoadMoreBtn.setTextColor(C_CYAN_TEXT);
-            activeBrowseLoadMoreBtn.setText(formatBrowseLoadMoreLabel(nexusResults.size(), nexusTotalCount, true, false));
+            activeBrowseLoadMoreBtn.setText(formatBrowseLoadMoreLabel(nexusResults.size(), nexusTotalCount, true, false, null));
         }
         final int appId = selectedAppId;
         final String q = nexusQuery;
@@ -2962,7 +2992,7 @@ public final class MainActivity extends Activity {
                                     activeBrowseLoadMoreBtn.setVisibility(View.VISIBLE);
                                     activeBrowseLoadMoreBtn.setTextColor(C_CYAN_TEXT);
                                     activeBrowseLoadMoreBtn.setText(
-                                            formatBrowseLoadMoreLabel(nexusResults.size(), nexusTotalCount, false, false));
+                                            formatBrowseLoadMoreLabel(nexusResults.size(), nexusTotalCount, false, false, null));
                                 }
                             }
                         } else {
@@ -2971,14 +3001,18 @@ public final class MainActivity extends Activity {
                     }
                 });
             } catch (Exception e) {
+                final String errHint = !SteaMuxAndroidSteamAuth.hasActiveNetwork(this)
+                        ? "当前未连接网络"
+                        : "连接 Nexus Mods 超时";
                 uiHandler.post(() -> {
                     nexusLoadingMore = false;
                     nexusLoadMoreFailed = true;
-                    toast("连不上 Nexus Mods，请检查网络后点此重试");
+                    nexusLoadMoreErrorReason = errHint;
+                    toast(errHint + "，恢复网络后可点此重试");
                     if (currentScreen == Screen.BROWSE_MODS && browseNexusTab && activeBrowseLoadMoreBtn != null) {
                         activeBrowseLoadMoreBtn.setTextColor(C_AMBER);
                         activeBrowseLoadMoreBtn.setText(
-                                formatBrowseLoadMoreLabel(nexusResults.size(), nexusTotalCount, false, true));
+                                formatBrowseLoadMoreLabel(nexusResults.size(), nexusTotalCount, false, true, nexusLoadMoreErrorReason));
                     }
                 });
             }
@@ -3039,17 +3073,21 @@ public final class MainActivity extends Activity {
                 // Preserve existing items, page & totalCount when offline or unauthenticated instead of truncating to 3/3!
                 if (page.errorMessage != null || (page.items.isEmpty() && page.requiresSignIn)) {
                     workshopLoadMoreFailed = true;
+                    workshopLoadMoreErrorReason = page.requiresSignIn
+                            ? "需先登录 Steam"
+                            : (!SteaMuxAndroidSteamAuth.hasActiveNetwork(this) ? "当前未连接网络" : "连接创意工坊超时");
                     toast(page.errorMessage != null ? page.errorMessage : "请先登录 Steam 或检查网络后重试");
                     if (currentScreen == Screen.BROWSE_MODS && !browseNexusTab && activeBrowseLoadMoreBtn != null) {
                         activeBrowseLoadMoreBtn.setTextColor(C_AMBER);
                         activeBrowseLoadMoreBtn.setText(
-                                formatBrowseLoadMoreLabel(workshopResults.size(), workshopTotalCount, false, true));
+                                formatBrowseLoadMoreLabel(workshopResults.size(), workshopTotalCount, false, true, workshopLoadMoreErrorReason));
                     }
                     if (tokenExpired) {
                         showSteamLoginCardSheet(false, false);
                     }
                     return;
                 }
+                workshopLoadMoreErrorReason = null;
 
                 List<SteaMuxCatalogAndStore.WorkshopEntry> added = new ArrayList<>();
                 if (!page.items.isEmpty()) {
@@ -4056,12 +4094,13 @@ public final class MainActivity extends Activity {
     private void showSteamLoginCardSheet(final boolean clearExistingSession, final boolean forceOfflinePreview) {
         final String previousSteamId = store.getSteamId64();
         if (clearExistingSession) {
-            store.signOutSteam();
-            workshopResults.clear();
-            try {
-                CookieManager.getInstance().removeAllCookies(null);
-                CookieManager.getInstance().flush();
-            } catch (Throwable ignored) {}
+            if (store.signOutSteam()) {
+                workshopResults.clear();
+                try {
+                    CookieManager.getInstance().removeAllCookies(null);
+                    CookieManager.getInstance().flush();
+                } catch (Throwable ignored) {}
+            }
             rebuild();
         }
 
@@ -4283,13 +4322,27 @@ public final class MainActivity extends Activity {
                                 outcome.accessToken,
                                 outcome.refreshToken,
                                 rememberChoice);
+                        if (store.didSteamOldAuthSurvive() || !outcome.steamId64.equals(store.getSteamId64())) {
+                            pendingGuardState[0] = null;
+                            setCredInputsEditableTrue.run();
+                            guardInput.setEnabled(true);
+                            guardInput.setText("");
+                            guardWrap.setVisibility(View.GONE);
+                            String keepOldMsg = "旧账号仍在（系统密钥库暂无法更新登录凭证），请解锁手机屏幕后重试";
+                            noticeTv.setText(keepOldMsg);
+                            noticeBar.setVisibility(View.VISIBLE);
+                            submitBtn.setText("登录");
+                            rebuild();
+                            toast(keepOldMsg);
+                            return;
+                        }
                         if (previousSteamId != null && !previousSteamId.equals(outcome.steamId64)) {
                             workshopResults.clear();
                         }
                         d.dismiss();
                         rebuild();
                         if (store.didSteamPersistenceFallback()) {
-                            toast("已登录 Steam（系统密钥库暂不可写，本次仅当前会话有效）");
+                            toast("已登录 Steam：" + store.getSteamAccountLabel() + "（系统密钥库暂不可写，本次仅当前会话有效）");
                         } else if (savedMode == SteaMuxCatalogAndStore.STEAM_AUTH_SESSION_ONLY) {
                             toast("已登录 Steam：" + store.getSteamAccountLabel() + "（仅本次有效）");
                         } else {
@@ -4380,6 +4433,12 @@ public final class MainActivity extends Activity {
             openSteamStore(game.appId);
         }), new LinearLayout.LayoutParams(0, dp(46), 1f));
         View sw = makeSheetBtn("切换账号", C_EMERALD, C_EMERALD_INK, () -> {
+            if (!store.signOutSteam()) {
+                rebuild();
+                toast("旧账号仍在（系统密钥库暂无法清除旧凭证），请解锁手机屏幕后重试");
+                return;
+            }
+            workshopResults.clear();
             d.dismiss();
             showSteamLoginCardSheet(true, false);
         });
@@ -4407,6 +4466,12 @@ public final class MainActivity extends Activity {
         LinearLayout btns = new LinearLayout(this);
         btns.setOrientation(LinearLayout.HORIZONTAL);
         btns.addView(makeSheetBtn("切换账号", C_ELEVATED, C_CYAN_TEXT, () -> {
+            if (!store.signOutSteam()) {
+                rebuild();
+                toast("旧账号仍在（系统密钥库暂无法清除旧凭证），请解锁手机屏幕后重试");
+                return;
+            }
+            workshopResults.clear();
             d.dismiss();
             showSteamLoginCardSheet(true, false);
         }), new LinearLayout.LayoutParams(0, dp(46), 1f));
@@ -4525,10 +4590,25 @@ public final class MainActivity extends Activity {
                     try {
                         final SteaMuxNexusClient.AccountStatus ok = nexusClient.validateAndSaveApiKey(raw, rememberChoice);
                         uiHandler.post(() -> {
+                            if (ok.oldAuthSurvived) {
+                                if (d.isShowing()) {
+                                    keyInput.setEnabled(true);
+                                    keyInput.setAlpha(1.0f);
+                                    keepNexusCard.setEnabled(true);
+                                    keepNexusCard.setAlpha(1.0f);
+                                    bindBtn.setEnabled(true);
+                                    bindBtn.setText("验证并绑定");
+                                    errTv.setText("旧账号仍在（系统密钥库暂无法更新绑定），请解锁手机屏幕后重试");
+                                    errTv.setVisibility(View.VISIBLE);
+                                }
+                                rebuild();
+                                toast("旧账号仍在，请解锁手机屏幕后重试");
+                                return;
+                            }
                             if (d.isShowing()) d.dismiss();
                             rebuild();
                             if (ok.persistenceFallback) {
-                                toast("已授权 Nexus（系统密钥库暂不可写，本次仅当前会话有效）");
+                                toast("已授权 Nexus：" + ok.userName + "（系统密钥库暂不可写，本次仅当前会话有效）");
                             } else if (ok.authState == SteaMuxNexusClient.AUTH_SESSION_ONLY) {
                                 toast("已授权 Nexus 账号：" + ok.userName + "（仅本次有效）");
                             } else {

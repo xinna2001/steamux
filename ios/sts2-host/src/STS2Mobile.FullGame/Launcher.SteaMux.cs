@@ -1063,9 +1063,14 @@ public partial class Launcher
         try
         {
             _hall?.SetBusyOverlay("正在退出 Steam 账号...");
-            await _login.SignOutAsync(cts.Token);
+            var signOutRes = await _login.SignOutAsync(cts.Token);
             SyncHallAccountContext(clearTransientCaches: true);
             _hall?.SetBusyOverlay(null);
+            if (!signOutRes.Forgotten)
+            {
+                RefreshHall("旧账号仍在（系统钥匙串暂无法清除旧登录态），请解锁设备后重试", isError: true);
+                return;
+            }
             _hall?.CloseSheet();
             RefreshHall("已退出当前 Steam 账号（各账号本地存档已独立保留）");
         }
@@ -2665,6 +2670,7 @@ public partial class Launcher
         catch (Exception error)
         {
             onStatus?.Invoke(error.Message);
+            Callable.From(() => _hall?.ShowBannerToast(error.Message, isError: true)).CallDeferred();
         }
         finally
         {
@@ -2693,6 +2699,7 @@ public partial class Launcher
         catch (Exception error)
         {
             onError?.Invoke(error.Message);
+            _hall?.ShowBannerToast(error.Message, isError: true);
         }
         finally
         {

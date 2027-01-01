@@ -407,13 +407,33 @@ public final class SteaMuxAndroidWorkshopDownloader {
             if (progress != null) progress.onProgress(5, "正在解析创意工坊模组与前置依赖...");
             List<ResolvedItemMeta> orderedChain = resolveTopologicalChain(transport, appId, cleanTargetId);
 
-            List<String> installedNames = new ArrayList<>();
+            boolean anyDepotItem = false;
+            for (ResolvedItemMeta item : orderedChain) {
+                if (!item.fileUrl.isEmpty()) {
+                    if (!isAllowedDirectUgcUrl(item.fileUrl)) {
+                        throw new IOException("拒绝从非 Steam 官方域名下载模组文件");
+                    }
+                } else if (item.manifestId != 0L) {
+                    anyDepotItem = true;
+                } else {
+                    throw new IOException("Steam 未提供《" + item.title + "》的下载文件清单，请确认当前账号已拥有游戏");
+                }
+            }
+
             byte[] cachedDepotKey = null;
             List<CdnServerCandidate> cachedServers = null;
+            if (anyDepotItem) {
+                cachedDepotKey = transport.requestDepotDecryptionKey(appId, appId, game.titleZh);
+                cachedServers = selectUsableServersWithCellFallback(transport, appId);
+            }
+
+            List<SteaMuxCatalogAndStore.WorkshopBatchItem> stagedBatch = new ArrayList<>();
+            int chainCount = Math.max(1, orderedChain.size());
 
             for (int idx = 0; idx < orderedChain.size(); idx++) {
                 ResolvedItemMeta item = orderedChain.get(idx);
-                int basePct = 10 + (idx * 80) / Math.max(1, orderedChain.size());
+                int basePct = 10 + (idx * 80) / chainCount;
+                int spanPct = Math.max(1, 80 / chainCount);
                 String prefix = orderedChain.size() > 1
                         ? ("(" + (idx + 1) + "/" + orderedChain.size() + ") " + item.title)
                         : item.title;
@@ -421,9 +441,6 @@ public final class SteaMuxAndroidWorkshopDownloader {
 
                 File itemZip = new File(tempRoot, "ws_" + item.publishedFileId + ".zip");
                 if (!item.fileUrl.isEmpty()) {
-                    if (!isAllowedDirectUgcUrl(item.fileUrl)) {
-                        throw new IOException("拒绝从非 Steam 官方域名下载模组文件");
-                    }
                     byte[] rawUgc = transport.downloadDirectUgcUrl(item.fileUrl);
                     if (rawUgc == null || rawUgc.length == 0) {
                         throw new IOException("Steam 未返回模组文件内容：" + item.title);
@@ -432,13 +449,9 @@ public final class SteaMuxAndroidWorkshopDownloader {
                         throw new IOException("模组体积超过 1 GB 安全上限");
                     }
                     packageDirectUgcPayloadToZip(rawUgc, item.publishedFileId, item.title, itemZip);
-                } else if (item.manifestId != 0L) {
-                    if (cachedDepotKey == null) {
-                        cachedDepotKey = transport.requestDepotDecryptionKey(appId, appId, game.titleZh);
-                    }
-                    if (cachedServers == null || cachedServers.isEmpty()) {
-                        cachedServers = selectUsableServersWithCellFallback(transport, appId);
-                    }
+                } else {
+                    final int itemBasePct = basePct;
+                    final int itemSpanPct = spanPct;
                     downloadDepotManifestItemToZip(
                             transport,
                             appId,
@@ -450,22 +463,20 @@ public final class SteaMuxAndroidWorkshopDownloader {
                             itemZip,
                             (subPct, msg) -> {
                                 if (progress != null) {
-                                    int mapped = basePct + (subPct * (80 / Math.max(1, orderedChain.size()))) / 100;
-                                    progress.onProgress(Math.min(94, mapped), msg);
+                                    int mapped = itemBasePct + (Math.max(0, Math.min(100, subPct)) * itemSpanPct) / 100;
+                                    progress.onProgress(Math.min(92, mapped), msg);
                                 }
                             });
-                } else {
-                    throw new IOException("Steam 未提供《" + item.title + "》的下载文件清单，请确认当前账号已拥有游戏");
                 }
-
-                if (progress != null) progress.onProgress(95, "正在校验并启用 " + item.title + "...");
-                String installedLabel = store.importWorkshopZipFile(appId, itemZip, item.publishedFileId, item.title);
-                installedNames.add(installedLabel);
+                stagedBatch.add(new SteaMuxCatalogAndStore.WorkshopBatchItem(
+                        itemZip,
+                        item.publishedFileId,
+                        item.title,
+                        item.requiredChildIds));
             }
 
-            if (!store.isModsMasterEnabled(appId)) {
-                store.setModsMasterEnabled(appId, true);
-            }
+            if (progress != null) progress.onProgress(95, "正在原子校验并提交模组文件...");
+            List<String> installedNames = store.importWorkshopZipBatch(appId, stagedBatch);
             if (progress != null) progress.onProgress(100, "安装完成");
             return installedNames;
         } finally {
@@ -513,24 +524,35 @@ public final class SteaMuxAndroidWorkshopDownloader {
         }
 
         List<ResolvedItemMeta> ordered = new ArrayList<>();
-        Set<String> placed = new HashSet<>();
-        placeTopological(rootId, found, placed, ordered);
+        Map<String, Integer> visitState = new HashMap<>();
+        placeTopological(rootId, found, visitState, ordered);
         return ordered;
     }
 
     private static void placeTopological(
             String id,
             Map<String, ResolvedItemMeta> found,
-            Set<String> placed,
+            Map<String, Integer> visitState,
             List<ResolvedItemMeta> ordered
-    ) {
-        if (!placed.add(id)) return;
-        ResolvedItemMeta item = found.get(id);
-        if (item == null) return;
-        for (String child : item.requiredChildIds) {
-            placeTopological(child, found, placed, ordered);
+    ) throws IOException {
+        Integer state = visitState.get(id);
+        if (state != null) {
+            if (state == 1) {
+                throw new IOException("检测到创意工坊模组存在循环前置依赖，已中止下载");
+            }
+            return;
         }
-        ordered.add(item);
+        visitState.put(id, 1);
+        ResolvedItemMeta item = found.get(id);
+        if (item != null) {
+            for (String child : item.requiredChildIds) {
+                if (child != null && !child.isEmpty()) {
+                    placeTopological(child, found, visitState, ordered);
+                }
+            }
+            ordered.add(item);
+        }
+        visitState.put(id, 2);
     }
 
     public static List<CdnServerCandidate> selectUsableServersWithCellFallback(
@@ -609,9 +631,10 @@ public final class SteaMuxAndroidWorkshopDownloader {
             }
             return;
         }
-        String entryName = (raw.length >= 4 && raw[0] == 'G' && raw[1] == 'D' && raw[2] == 'P' && raw[3] == 'C')
-                ? ("workshop_" + itemId + ".pck")
-                : ("workshop_" + itemId + ".dat");
+        if (raw.length < 108 || raw[0] != 'G' || raw[1] != 'D' || raw[2] != 'P' || raw[3] != 'C') {
+            throw new IOException("创意工坊模组文件不是有效的压缩包或资源包");
+        }
+        String entryName = "workshop_" + itemId + ".pck";
         try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(outZip))) {
             zos.putNextEntry(new ZipEntry(entryName));
             zos.write(raw);

@@ -277,7 +277,11 @@ public sealed class SteamLoginSession : IDisposable
         ClearEphemeralState();
         if (!keepSignedIn)
         {
-            _credentials.Delete();
+            if (!_credentials.Delete())
+            {
+                _credentials.Load();
+                throw new InvalidOperationException("旧账号仍在（系统钥匙串已锁定或无法清除旧登录态），请解锁设备后重试。");
+            }
             _ephemeralAccountName = accountName;
             _ephemeralRefreshToken = refreshToken;
             return;
@@ -288,6 +292,11 @@ public sealed class SteamLoginSession : IDisposable
         bool? lockOverride = _credentials.HasExplicitLockPreference ? null : false;
         if (!_credentials.Save(accountName, refreshToken, lockOverride))
         {
+            if (!_credentials.Delete())
+            {
+                _credentials.Load();
+                throw new InvalidOperationException("旧账号仍在（系统钥匙串已锁定或无法更新登录态），请解锁设备后重试。");
+            }
             _ephemeralAccountName = accountName;
             _ephemeralRefreshToken = refreshToken;
             _persistenceFallbackWarning = true;
@@ -534,9 +543,10 @@ public sealed class SteamLoginSession : IDisposable
                 _logger.Warn("SignOut", "Steam did not confirm revoking the sign-in", error);
             }
         }
-        bool hadEphemeral = _ephemeralRefreshToken != null;
         ClearEphemeralState();
-        bool forgotten = _credentials.Delete() || hadEphemeral;
+        bool forgotten = _credentials.Delete();
+        if (!forgotten)
+            _credentials.Load();
         _logger.Info("SignOut", $"Signed out (revoked={revoked}, forgotten={forgotten})");
         return new SignOutResult(revoked, forgotten);
     }
