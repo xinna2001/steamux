@@ -37,12 +37,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup .NET 8 & .NET 9 SDKs
+      - name: Setup .NET 8, .NET 9 & .NET 10 SDKs
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: |
             8.0.x
             9.0.x
+            10.0.x
 
       - name: Setup JDK 21 for Android Store & Restore Regression Suite
         uses: actions/setup-java@v4
@@ -54,7 +55,11 @@ jobs:
         run: python3 -m unittest discover -s tests -v
 
       - name: Run iOS Host Steam, Depot, Workshop & Auth xUnit Suite
-        run: dotnet test ios/sts2-host/tests/STS2Mobile.Steam.Tests/STS2Mobile.Steam.Tests.csproj -c Release --nologo
+        run: |
+          mkdir -p ios/sts2-host/.tools
+          printf '# preflight\n' > ios/sts2-host/.tools/game-references.txt
+          dotnet test ios/sts2-host/tests/STS2Mobile.Steam.Tests/STS2Mobile.Steam.Tests.csproj -f net10.0 -c Release --nologo
+          rm -rf ios/sts2-host/.tools
 
   build-steamux-android:
     name: Build Signed SteaMux Android APK (arm64 / Multi-Process)
