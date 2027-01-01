@@ -47,14 +47,15 @@ public static class SteamNetworkPolicy
     [
         // Alibaba Cloud OSS (Singapore and Hong Kong, transfer acceleration)
         "steamcloud-sgp.oss-accelerate.aliyuncs.com",
-        "steamcloud-hkg.oss-accelerate.aliyuncs.com"
+        "steamcloud-hkg.oss-accelerate.aliyuncs.com",
+        // Akamai Steam Cloud UGC storage
+        "steamusercontent-a.akamaihd.net"
     ];
 
-    // Read-only Steam UGC / Workshop preview image CDN hosts (permitted strictly for GET downloads,
+    // Read-only Steam Workshop preview image CDN hosts (permitted strictly for GET downloads,
     // never for CloudStorageAccess.Upload PUT/POST requests).
     private static readonly string[] WorkshopPreviewExactHosts =
     [
-        "steamusercontent-a.akamaihd.net",
         "steamuserimages-a.akamaihd.net",
         "images.steamusercontent.com",
         "images.akamai.steamusercontent.com"
