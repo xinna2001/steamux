@@ -168,7 +168,7 @@ extern "C" __attribute__((used, visibility("default"))) void sts2_updater_check_
 		@autoreleasepool {
 			NSDictionary *info = NSBundle.mainBundle.infoDictionary;
 			NSInteger currentBuild = [info[@"CFBundleVersion"] integerValue];
-			NSString *currentVer = info[@"CFBundleShortVersionString"] ?: @"1.0.1";
+			NSString *currentVer = info[@"CFBundleShortVersionString"] ?: @"1.0.2";
 
 			// 1. Discover latest release tag via GitHub Releases API or jsDelivr CDN tag index (instant in mainland China!)
 			NSMutableArray<NSString *> *candidateTags = [NSMutableArray array];

@@ -48,8 +48,11 @@ public static class SteamNetworkPolicy
         // Alibaba Cloud OSS (Singapore and Hong Kong, transfer acceleration)
         "steamcloud-sgp.oss-accelerate.aliyuncs.com",
         "steamcloud-hkg.oss-accelerate.aliyuncs.com",
-        // Akamai
-        "steamusercontent-a.akamaihd.net"
+        // Akamai & Steam UGC Workshop preview images (GET-only via ForCloudDownloads)
+        "steamusercontent-a.akamaihd.net",
+        "steamuserimages-a.akamaihd.net",
+        "images.steamusercontent.com",
+        "images.akamai.steamusercontent.com"
     ];
 
     public static bool IsAllowedHost(string? host)
@@ -101,9 +104,13 @@ public static class SteamNetworkPolicy
             string.IsNullOrEmpty(uri.UserInfo) && string.IsNullOrEmpty(uri.Fragment) && IsCloudStorageHost(uri.IdnHost);
     }
 
-    public static bool IsCloudStorageHost(string host) =>
-        CloudStorageExactHosts.Contains(host, StringComparer.Ordinal) ||
-        CloudStorageHosts.Any(pattern => pattern.IsMatch(host));
+    public static bool IsCloudStorageHost(string host)
+    {
+        if (string.IsNullOrWhiteSpace(host)) return false;
+        string normalized = host.ToLowerInvariant();
+        return CloudStorageExactHosts.Contains(normalized, StringComparer.Ordinal) ||
+               CloudStorageHosts.Any(pattern => pattern.IsMatch(normalized));
+    }
 
     /// <summary>
     /// Formats scheme, host and port only for diagnostics (never path, query or signed tokens).

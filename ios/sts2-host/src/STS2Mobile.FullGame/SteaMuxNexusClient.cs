@@ -16,19 +16,54 @@ using STS2Mobile.Platform;
 
 namespace STS2Mobile.FullGame;
 
+public enum SteaMuxNexusAuthState
+{
+    SignedOut = 0,
+    SavedPersistent = 1,
+    SessionOnly = 2,
+    TemporarilyLocked = 3,
+}
+
+public enum NexusBrowseSort
+{
+    Endorsements = 0,
+    Downloads = 1,
+    Newest = 2,
+    LastUpdated = 3,
+}
+
+public interface INexusCredentialVault
+{
+    (KeychainReadStatus Status, byte[]? Data) Read(string account);
+    void Write(string account, byte[] data);
+    void Delete(string account);
+}
+
+internal sealed class AppleKeychainNexusVault(string service) : INexusCredentialVault
+{
+    public (KeychainReadStatus Status, byte[]? Data) Read(string account) => new AppleKeychain(service).TryReadStatus(account);
+    public void Write(string account, byte[] data) => new AppleKeychain(service).Write(account, data);
+    public void Delete(string account) => new AppleKeychain(service).Delete(account);
+}
+
 public sealed record SteaMuxNexusModEntry(
     int ModId,
     string Name,
     string Summary,
     string Version,
     long Downloads,
-    long Endorsements);
+    long Endorsements,
+    string PictureUrl = "",
+    string Author = "",
+    long UpdatedEpochSeconds = 0);
 
 /// <summary>
 /// Real Nexus Mods GraphQL v2 + REST v1 + SSO WebSocket + In-App WKWebView One-Tap Installer for SteaMux.
 /// Keeps Steam credentials strictly isolated: uses its own dedicated HttpClient restricted to Nexus Mods domains,
-/// stores Nexus API keys in iOS Keychain (<see cref="AppleKeychain"/>), browses/searches live mods with zero auth barrier,
-/// and downloads + extracts + auto-enables SMAPI mods in one tap (direct CDN for Premium, or in-app embedded nxm/ZIP capture for Free).
+/// stores Nexus API keys in iOS Keychain (<see cref="AppleKeychain"/>) with explicit ARMux-grade state separation
+/// (<see cref="SteaMuxNexusAuthState.SavedPersistent"/>, <see cref="SteaMuxNexusAuthState.SessionOnly"/>,
+/// <see cref="SteaMuxNexusAuthState.TemporarilyLocked"/>), never swallows write errors silently, and recovers
+/// automatically on the same instance once the device unlocks.
 /// </summary>
 public sealed class SteaMuxNexusClient
 {
@@ -43,20 +78,41 @@ public sealed class SteaMuxNexusClient
         @"^nxm://(?<domain>[a-z0-9_-]+)/mods/(?<modId>\d+)/files/(?<fileId>\d+)(?:\?(?<query>[^\s#]+))?\z",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
+    private readonly INexusCredentialVault _vault;
     private string? _cachedApiKey;
     private string? _cachedUserName;
     private bool _cachedIsPremium;
-    private bool _loadedFromStore;
+    private bool _loadedPersistentOnce;
+    private bool _isSessionOnly;
+    private bool _temporarilyLocked;
+    private bool _persistenceFallbackWarning;
     private string? _tourSandboxFolder;
 
-    public bool IsSignedIn
+    public SteaMuxNexusClient() : this(null) { }
+
+    public SteaMuxNexusClient(INexusCredentialVault? vault)
+    {
+        _vault = vault ?? new AppleKeychainNexusVault(KeychainService);
+    }
+
+    public SteaMuxNexusAuthState AuthState
     {
         get
         {
             EnsureLoaded();
-            return !string.IsNullOrWhiteSpace(_cachedApiKey);
+            if (!string.IsNullOrWhiteSpace(_cachedApiKey))
+                return _isSessionOnly ? SteaMuxNexusAuthState.SessionOnly : SteaMuxNexusAuthState.SavedPersistent;
+            return _temporarilyLocked ? SteaMuxNexusAuthState.TemporarilyLocked : SteaMuxNexusAuthState.SignedOut;
         }
     }
+
+    public bool IsSignedIn => AuthState is SteaMuxNexusAuthState.SavedPersistent or SteaMuxNexusAuthState.SessionOnly;
+
+    public bool IsTemporarilyLocked => AuthState == SteaMuxNexusAuthState.TemporarilyLocked;
+
+    public bool IsSessionOnly => AuthState == SteaMuxNexusAuthState.SessionOnly;
+
+    public bool DidPersistenceFallbackToSessionOnly => _persistenceFallbackWarning;
 
     public string? UserName
     {
@@ -81,64 +137,160 @@ public sealed class SteaMuxNexusClient
         _tourSandboxFolder = sandboxFolder;
         if (sandboxFolder != null)
         {
-            _loadedFromStore = true;
+            _loadedPersistentOnce = true;
+            _isSessionOnly = false;
+            _temporarilyLocked = false;
+            _persistenceFallbackWarning = false;
             _cachedApiKey = tourUser != null ? "tour-sandbox-key" : null;
             _cachedUserName = tourUser;
             _cachedIsPremium = isPremium;
         }
         else
         {
-            _loadedFromStore = false;
+            _loadedPersistentOnce = false;
+            _isSessionOnly = false;
+            _temporarilyLocked = false;
+            _persistenceFallbackWarning = false;
             EnsureLoaded();
         }
     }
 
     private void EnsureLoaded()
     {
-        if (_loadedFromStore) return;
-        _loadedFromStore = true;
+        if (_tourSandboxFolder != null || _isSessionOnly || _loadedPersistentOnce) return;
         try
         {
-            var kc = new AppleKeychain(KeychainService);
-            byte[]? keyBytes = kc.Read(AccountApiKey);
-            if (keyBytes is { Length: > 4 })
+            var (keyStatus, keyBytes) = _vault.Read(AccountApiKey);
+            if (keyStatus == KeychainReadStatus.TemporarilyLocked)
             {
-                _cachedApiKey = Encoding.UTF8.GetString(keyBytes).Trim();
-                byte[]? metaBytes = kc.Read(AccountUserMeta);
-                if (metaBytes is { Length: > 2 })
-                {
-                    using var doc = JsonDocument.Parse(metaBytes);
-                    var r = doc.RootElement;
-                    _cachedUserName = r.TryGetProperty("name", out var n) ? n.GetString() : "Nexus 用户";
-                    _cachedIsPremium = r.TryGetProperty("premium", out var p) && p.ValueKind == JsonValueKind.True;
-                }
+                // Device Keychain is locked right now: do NOT mark _loadedPersistentOnce so the next access after unlock recovers!
+                _temporarilyLocked = true;
+                _cachedApiKey = null;
+                return;
             }
+            if (keyStatus == KeychainReadStatus.NotFound || keyBytes is not { Length: > 4 })
+            {
+                _temporarilyLocked = false;
+                _loadedPersistentOnce = true;
+                _cachedApiKey = null;
+                _cachedUserName = null;
+                _cachedIsPremium = false;
+                return;
+            }
+
+            string decodedKey = Encoding.UTF8.GetString(keyBytes).Trim();
+            if (decodedKey.Length == 0)
+            {
+                _temporarilyLocked = false;
+                _loadedPersistentOnce = true;
+                _cachedApiKey = null;
+                return;
+            }
+
+            var (metaStatus, metaBytes) = _vault.Read(AccountUserMeta);
+            if (metaStatus == KeychainReadStatus.TemporarilyLocked)
+            {
+                _temporarilyLocked = true;
+                _cachedApiKey = null;
+                return;
+            }
+
+            string userName = "Nexus 用户";
+            bool isPrem = false;
+            if (metaStatus == KeychainReadStatus.Found && metaBytes is { Length: > 2 })
+            {
+                using var doc = JsonDocument.Parse(metaBytes);
+                var r = doc.RootElement;
+                userName = r.TryGetProperty("name", out var n) && !string.IsNullOrWhiteSpace(n.GetString()) ? n.GetString()! : "Nexus 用户";
+                isPrem = r.TryGetProperty("premium", out var p) && p.ValueKind == JsonValueKind.True;
+            }
+
+            _cachedApiKey = decodedKey;
+            _cachedUserName = userName;
+            _cachedIsPremium = isPrem;
+            _temporarilyLocked = false;
+            _loadedPersistentOnce = true;
+        }
+        catch (KeychainLockedException)
+        {
+            _temporarilyLocked = true;
+            _cachedApiKey = null;
         }
         catch
         {
+            _temporarilyLocked = false;
+            _loadedPersistentOnce = true;
             _cachedApiKey = null;
             _cachedUserName = null;
             _cachedIsPremium = false;
         }
     }
 
-    private void SaveCredentials(string apiKey, string userName, bool isPremium)
+    public SteaMuxNexusAuthState SaveCredentials(string apiKey, string userName, bool isPremium, bool keepSignedIn = true)
     {
-        _cachedApiKey = apiKey;
+        string trimmedKey = apiKey.Trim();
+        _cachedApiKey = trimmedKey;
         _cachedUserName = userName;
         _cachedIsPremium = isPremium;
-        _loadedFromStore = true;
-        if (_tourSandboxFolder != null) return;
+        _temporarilyLocked = false;
+        _loadedPersistentOnce = true;
+
+        if (_tourSandboxFolder != null)
+        {
+            _isSessionOnly = !keepSignedIn;
+            _persistenceFallbackWarning = false;
+            return _isSessionOnly ? SteaMuxNexusAuthState.SessionOnly : SteaMuxNexusAuthState.SavedPersistent;
+        }
+
+        if (!keepSignedIn)
+        {
+            TryDeleteVaultQuietly();
+            _isSessionOnly = true;
+            _persistenceFallbackWarning = false;
+            return SteaMuxNexusAuthState.SessionOnly;
+        }
+
         try
         {
-            var kc = new AppleKeychain(KeychainService);
-            kc.Write(AccountApiKey, Encoding.UTF8.GetBytes(apiKey));
+            byte[] keyBytes = Encoding.UTF8.GetBytes(trimmedKey);
+            _vault.Write(AccountApiKey, keyBytes);
             var meta = new JsonObject
             {
                 ["name"] = userName,
                 ["premium"] = isPremium,
             };
-            kc.Write(AccountUserMeta, Encoding.UTF8.GetBytes(meta.ToJsonString()));
+            _vault.Write(AccountUserMeta, Encoding.UTF8.GetBytes(meta.ToJsonString()));
+
+            // Read back to verify Keychain actually persisted the secret (never claim persistent save on silent no-op!).
+            var (verifyStatus, verifyBytes) = _vault.Read(AccountApiKey);
+            if (verifyStatus != KeychainReadStatus.Found ||
+                verifyBytes == null ||
+                !string.Equals(Encoding.UTF8.GetString(verifyBytes).Trim(), trimmedKey, StringComparison.Ordinal))
+            {
+                _isSessionOnly = true;
+                _persistenceFallbackWarning = true;
+                return SteaMuxNexusAuthState.SessionOnly;
+            }
+
+            _isSessionOnly = false;
+            _persistenceFallbackWarning = false;
+            return SteaMuxNexusAuthState.SavedPersistent;
+        }
+        catch
+        {
+            // Never claim persistent binding when Keychain write fails: fall back honestly to SessionOnly with warning flag!
+            _isSessionOnly = true;
+            _persistenceFallbackWarning = true;
+            return SteaMuxNexusAuthState.SessionOnly;
+        }
+    }
+
+    private void TryDeleteVaultQuietly()
+    {
+        try
+        {
+            _vault.Delete(AccountApiKey);
+            _vault.Delete(AccountUserMeta);
         }
         catch { }
     }
@@ -148,14 +300,12 @@ public sealed class SteaMuxNexusClient
         _cachedApiKey = null;
         _cachedUserName = null;
         _cachedIsPremium = false;
+        _isSessionOnly = false;
+        _temporarilyLocked = false;
+        _persistenceFallbackWarning = false;
+        _loadedPersistentOnce = true;
         if (_tourSandboxFolder != null) return;
-        try
-        {
-            var kc = new AppleKeychain(KeychainService);
-            kc.Delete(AccountApiKey);
-            kc.Delete(AccountUserMeta);
-        }
-        catch { }
+        TryDeleteVaultQuietly();
     }
 
     public static (string Domain, int GameId) MapGameDomain(uint appId) => appId switch
@@ -182,15 +332,18 @@ public sealed class SteaMuxNexusClient
             ConnectTimeout = TimeSpan.FromSeconds(8),
         };
         var client = new HttpClient(handler) { Timeout = timeout };
-        client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "SteaMux/1.0.1 (iOS; SpatialObsidian)");
+        client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "SteaMux/1.0.2 (iOS; SpatialObsidian)");
         client.DefaultRequestHeaders.TryAddWithoutValidation("Application-Name", "SteaMux");
-        client.DefaultRequestHeaders.TryAddWithoutValidation("Application-Version", "1.0.1");
+        client.DefaultRequestHeaders.TryAddWithoutValidation("Application-Version", "1.0.2");
         if (!string.IsNullOrWhiteSpace(apiKey))
             client.DefaultRequestHeaders.TryAddWithoutValidation("apikey", apiKey);
         return client;
     }
 
-    public async Task<(string UserName, bool IsPremium)> ValidateAndSaveApiKeyAsync(string rawApiKey, CancellationToken ct)
+    public Task<(string UserName, bool IsPremium)> ValidateAndSaveApiKeyAsync(string rawApiKey, CancellationToken ct) =>
+        ValidateAndSaveApiKeyAsync(rawApiKey, keepSignedIn: true, ct);
+
+    public async Task<(string UserName, bool IsPremium)> ValidateAndSaveApiKeyAsync(string rawApiKey, bool keepSignedIn, CancellationToken ct)
     {
         string key = rawApiKey.Trim();
         if (key.Length < 12)
@@ -207,7 +360,7 @@ public sealed class SteaMuxNexusClient
         var root = doc.RootElement;
         string name = root.TryGetProperty("name", out var nEl) && nEl.GetString() is { Length: > 0 } s ? s : "Nexus 会员";
         bool isPrem = root.TryGetProperty("is_premium", out var p1) && p1.ValueKind == JsonValueKind.True;
-        SaveCredentials(key, name, isPrem);
+        SaveCredentials(key, name, isPrem, keepSignedIn);
         return (name, isPrem);
     }
 
@@ -246,7 +399,8 @@ public sealed class SteaMuxNexusClient
         Func<string, bool>? openWebFlowOverride = null,
         Func<string>? pollWebFlowJsonOverride = null,
         Action? closeWebFlowOverride = null,
-        Func<string, CancellationToken, Task<(string UserName, bool IsPremium)>>? validateApiKeyOverride = null)
+        Func<string, CancellationToken, Task<(string UserName, bool IsPremium)>>? validateApiKeyOverride = null,
+        bool keepSignedIn = true)
     {
         string ssoId = Guid.NewGuid().ToString();
         string authUrl = BuildSsoAuthorizeUrl(ssoId, applicationSlugOverride);
@@ -255,7 +409,7 @@ public sealed class SteaMuxNexusClient
         using var ws = new ClientWebSocket();
         ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(25);
         ws.Options.SetRequestHeader("Application-Name", "SteaMux");
-        ws.Options.SetRequestHeader("Application-Version", "1.0.1");
+        ws.Options.SetRequestHeader("Application-Version", "1.0.2");
 
         onStatus?.Invoke("正在连接 Nexus 官方授权通道...");
         await ws.ConnectAsync(ssoUri, ct).ConfigureAwait(false);
@@ -393,7 +547,7 @@ public sealed class SteaMuxNexusClient
                         onStatus?.Invoke("正在校验并保存 Nexus 授权凭据...");
                         return validateApiKeyOverride != null
                             ? await validateApiKeyOverride(receivedKey, ct).ConfigureAwait(false)
-                            : await ValidateAndSaveApiKeyAsync(receivedKey, ct).ConfigureAwait(false);
+                            : await ValidateAndSaveApiKeyAsync(receivedKey, keepSignedIn, ct).ConfigureAwait(false);
                     }
                 }
             }
@@ -421,12 +575,28 @@ public sealed class SteaMuxNexusClient
 
     public async Task<IReadOnlyList<SteaMuxNexusModEntry>> SearchModsAsync(uint appId, string query, CancellationToken ct)
     {
+        var (_, items) = await SearchModsPageAsync(appId, query, NexusBrowseSort.Endorsements, offset: 0, count: 24, ct).ConfigureAwait(false);
+        return items;
+    }
+
+    public async Task<(int TotalCount, IReadOnlyList<SteaMuxNexusModEntry> Items)> SearchModsPageAsync(
+        uint appId,
+        string query,
+        NexusBrowseSort sort,
+        int offset = 0,
+        int count = 24,
+        CancellationToken ct = default)
+    {
+        EnsureLoaded();
         var (domain, _) = MapGameDomain(appId);
-        string trimmed = query.Trim();
+        string trimmed = (query ?? "").Trim();
+        int safeOffset = Math.Max(0, offset);
+        int safeCount = Math.Clamp(count, 1, 40);
 
         const string gql = """
-            query($filter: ModsFilter, $sort: [ModsSort!], $count: Int) {
-              mods(filter: $filter, sort: $sort, count: $count) {
+            query($filter: ModsFilter, $sort: [ModsSort!], $offset: Int, $count: Int) {
+              mods(filter: $filter, sort: $sort, offset: $offset, count: $count) {
+                totalCount
                 nodes {
                   modId
                   name
@@ -434,6 +604,12 @@ public sealed class SteaMuxNexusClient
                   version
                   downloads
                   endorsements
+                  pictureUrl
+                  thumbnailUrl
+                  updatedAt
+                  uploader {
+                    name
+                  }
                 }
               }
             }
@@ -448,14 +624,23 @@ public sealed class SteaMuxNexusClient
             filterObj["name"] = new JsonObject { ["value"] = trimmed, ["op"] = "WILDCARD" };
         }
 
+        string sortField = sort switch
+        {
+            NexusBrowseSort.Downloads => "downloads",
+            NexusBrowseSort.Newest => "createdAt",
+            NexusBrowseSort.LastUpdated => "updatedAt",
+            _ => "endorsements",
+        };
+
         var payload = new JsonObject
         {
             ["query"] = gql,
             ["variables"] = new JsonObject
             {
                 ["filter"] = filterObj,
-                ["sort"] = new JsonArray { new JsonObject { ["endorsements"] = new JsonObject { ["direction"] = "DESC" } } },
-                ["count"] = 24,
+                ["sort"] = new JsonArray { new JsonObject { [sortField] = new JsonObject { ["direction"] = "DESC" } } },
+                ["offset"] = safeOffset,
+                ["count"] = safeCount,
             }
         };
 
@@ -467,26 +652,42 @@ public sealed class SteaMuxNexusClient
         string raw = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         using var doc = JsonDocument.Parse(raw);
         var list = new List<SteaMuxNexusModEntry>();
+        int totalCount = 0;
         if (doc.RootElement.TryGetProperty("data", out var dataEl) &&
-            dataEl.TryGetProperty("mods", out var modsEl) &&
-            modsEl.TryGetProperty("nodes", out var nodesEl) &&
-            nodesEl.ValueKind == JsonValueKind.Array)
+            dataEl.TryGetProperty("mods", out var modsEl))
         {
-            foreach (var n in nodesEl.EnumerateArray())
+            if (modsEl.TryGetProperty("totalCount", out var tcEl) && tcEl.TryGetInt32(out int tc))
+                totalCount = tc;
+            if (modsEl.TryGetProperty("nodes", out var nodesEl) && nodesEl.ValueKind == JsonValueKind.Array)
             {
-                int mid = n.TryGetProperty("modId", out var idEl) && idEl.TryGetInt32(out int mv) ? mv : 0;
-                if (mid <= 0) continue;
-                // SMAPI (modId 2400) is pre-integrated as the built-in Stardew mod loader base!
-                if (appId == 413150 && mid == 2400) continue;
-                string name = n.TryGetProperty("name", out var nm) ? (nm.GetString() ?? $"Mod #{mid}") : $"Mod #{mid}";
-                string sum = n.TryGetProperty("summary", out var sm) ? (sm.GetString() ?? "") : "";
-                string ver = n.TryGetProperty("version", out var vr) ? (vr.GetString() ?? "1.0") : "1.0";
-                long dls = n.TryGetProperty("downloads", out var dl) && dl.TryGetInt64(out long dv) ? dv : 0;
-                long ends = n.TryGetProperty("endorsements", out var ed) && ed.TryGetInt64(out long ev) ? ev : 0;
-                list.Add(new SteaMuxNexusModEntry(mid, name, sum, ver, dls, ends));
+                foreach (var n in nodesEl.EnumerateArray())
+                {
+                    int mid = n.TryGetProperty("modId", out var idEl) && idEl.TryGetInt32(out int mv) ? mv : 0;
+                    if (mid <= 0) continue;
+                    // SMAPI (modId 2400) is pre-integrated as the built-in Stardew mod loader base!
+                    if (appId == 413150 && mid == 2400) continue;
+                    string name = n.TryGetProperty("name", out var nm) ? (nm.GetString() ?? $"Mod #{mid}") : $"Mod #{mid}";
+                    string sum = n.TryGetProperty("summary", out var sm) ? (sm.GetString() ?? "") : "";
+                    string ver = n.TryGetProperty("version", out var vr) ? (vr.GetString() ?? "1.0") : "1.0";
+                    long dls = n.TryGetProperty("downloads", out var dl) && dl.TryGetInt64(out long dv) ? dv : 0;
+                    long ends = n.TryGetProperty("endorsements", out var ed) && ed.TryGetInt64(out long ev) ? ev : 0;
+                    string thumb = n.TryGetProperty("thumbnailUrl", out var th) && !string.IsNullOrWhiteSpace(th.GetString())
+                        ? th.GetString()!
+                        : (n.TryGetProperty("pictureUrl", out var pic) ? (pic.GetString() ?? "") : "");
+                    string author = n.TryGetProperty("uploader", out var up) && up.ValueKind == JsonValueKind.Object && up.TryGetProperty("name", out var un)
+                        ? (un.GetString() ?? "")
+                        : "";
+                    long updatedEpoch = 0;
+                    if (n.TryGetProperty("updatedAt", out var ua) && ua.ValueKind == JsonValueKind.String &&
+                        DateTimeOffset.TryParse(ua.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var dto))
+                    {
+                        updatedEpoch = dto.ToUnixTimeSeconds();
+                    }
+                    list.Add(new SteaMuxNexusModEntry(mid, name, sum, ver, dls, ends, thumb, author, updatedEpoch));
+                }
             }
         }
-        return list;
+        return (Math.Max(totalCount, safeOffset + list.Count), list);
     }
 
     private async Task<int> ResolvePrimaryFileIdAsync(uint appId, int modId, CancellationToken ct)

@@ -1582,6 +1582,17 @@ public sealed class SteaMuxMultiGameManager
         WaitingRecovery,
     }
 
+    public bool IsModRecoveryPending(uint appId)
+    {
+        lock (_modsTxGate)
+        {
+            string modsDir = GetModsFolder(appId);
+            if (!System.IO.Directory.Exists(modsDir) || _activeModImportDepth > 0)
+                return false;
+            return RecoverInterruptedModsSwap(appId, modsDir) == ModSwapRecoveryStatus.WaitingRecovery;
+        }
+    }
+
     public void DeleteSingleMod(uint appId, string modId)
     {
         lock (_modsTxGate)
@@ -1641,7 +1652,7 @@ public sealed class SteaMuxMultiGameManager
             .ToList();
 
         if (appId == 413150 && manifestCandidates.Count == 0)
-            throw new System.IO.InvalidDataException("无效的星露谷模组压缩包：未找到 SMAPI manifest.json。");
+            throw new System.IO.InvalidDataException("模组包不完整，已保留旧版（缺少 manifest.json）");
 
         var claimedRoots = new List<(ZipArchiveEntry? ManifestEntry, string Prefix)>();
         foreach (var mc in manifestCandidates)
@@ -1701,7 +1712,7 @@ public sealed class SteaMuxMultiGameManager
 
                         string? parsedUid = r.TryGetProperty("UniqueID", out var uid) ? uid.GetString()?.Trim() : null;
                         if (appId == 413150 && string.IsNullOrWhiteSpace(parsedUid))
-                            throw new System.IO.InvalidDataException("无效的星露谷模组压缩包：manifest.json 缺少 UniqueID。");
+                            throw new System.IO.InvalidDataException("模组包不完整，已保留旧版（缺少 UniqueID）");
                         if (!string.IsNullOrWhiteSpace(parsedUid))
                         {
                             rawUniqueId = parsedUid;
@@ -1729,7 +1740,7 @@ public sealed class SteaMuxMultiGameManager
                     }
                     catch (Exception ex) when (appId == 413150)
                     {
-                        throw new System.IO.InvalidDataException("无效的星露谷模组压缩包：manifest.json 格式已损坏。", ex);
+                        throw new System.IO.InvalidDataException("模组包不完整，已保留旧版（manifest.json 损坏）", ex);
                     }
                     catch { }
                 }
@@ -1771,22 +1782,22 @@ public sealed class SteaMuxMultiGameManager
                 if (!string.IsNullOrEmpty(declaredEntryDll))
                 {
                     if (declaredEntryDll.Contains("..", StringComparison.Ordinal) || declaredEntryDll.Contains(':'))
-                        throw new System.IO.InvalidDataException("Mod 入口文件路径不合法。");
+                        throw new System.IO.InvalidDataException("模组包不完整，已保留旧版（入口路径不合法）");
                     string? matchedDll = FindCaseInsensitiveRelativeFile(staging, declaredEntryDll);
                     if (matchedDll == null || new System.IO.FileInfo(matchedDll).Length <= 0)
-                        throw new System.IO.InvalidDataException($"无效的模组压缩包：缺少 manifest.json 声明的入口文件 {declaredEntryDll}。");
+                        throw new System.IO.InvalidDataException($"模组包不完整，已保留旧版（缺少 {declaredEntryDll}）");
                 }
                 else if (appId == 413150)
                 {
                     if (!hasValidContentPackFor)
-                        throw new System.IO.InvalidDataException("无效的星露谷模组压缩包：manifest.json 必须声明 EntryDll 或有效的 ContentPackFor。");
+                        throw new System.IO.InvalidDataException("模组包不完整，已保留旧版（缺少 EntryDll 或 ContentPackFor）");
                     if (substantiveContentFiles <= 0)
-                        throw new System.IO.InvalidDataException("无效的星露谷内容包：缺少非空模组内容文件。");
+                        throw new System.IO.InvalidDataException("模组包不完整，已保留旧版（缺少有效内容文件）");
                     string? contentJsonPath = FindCaseInsensitiveRelativeFile(staging, "content.json");
                     if (contentJsonPath != null)
                     {
                         if (new System.IO.FileInfo(contentJsonPath).Length <= 0)
-                            throw new System.IO.InvalidDataException("无效的星露谷内容包：content.json 为空文件。");
+                            throw new System.IO.InvalidDataException("模组包不完整，已保留旧版（content.json 为空）");
                         try
                         {
                             using var cjDoc = JsonDocument.Parse(System.IO.File.ReadAllText(contentJsonPath), new JsonDocumentOptions
@@ -1795,7 +1806,7 @@ public sealed class SteaMuxMultiGameManager
                                 AllowTrailingCommas = true,
                             });
                             if (cjDoc.RootElement.ValueKind != JsonValueKind.Object)
-                                throw new System.IO.InvalidDataException("无效的星露谷内容包：content.json 必须为 JSON 对象。");
+                                throw new System.IO.InvalidDataException("模组包不完整，已保留旧版（content.json 格式无效）");
                         }
                         catch (System.IO.InvalidDataException)
                         {
@@ -1803,7 +1814,7 @@ public sealed class SteaMuxMultiGameManager
                         }
                         catch (Exception ex)
                         {
-                            throw new System.IO.InvalidDataException("无效的星露谷内容包：content.json 格式已损坏。", ex);
+                            throw new System.IO.InvalidDataException("模组包不完整，已保留旧版（content.json 损坏）", ex);
                         }
                     }
                 }

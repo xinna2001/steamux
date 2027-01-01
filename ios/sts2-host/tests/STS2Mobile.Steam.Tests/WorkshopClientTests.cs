@@ -209,6 +209,45 @@ public sealed class WorkshopClientTests
         depots.Children.Add(new KeyValue("workshopdepot", "2868841"));
         Assert.Equal(2868841u, WorkshopAppInfo.Read(depots, FakeWorkshop.App).Depot);
     }
+
+    [Fact]
+    public async Task BrowsePageSupportsAllSortModesAndMapsPreviewVotesAndTags()
+    {
+        var rich = FakeWorkshop.Item(42, 4200, 10);
+        rich.preview_url = "https://images.steamusercontent.com/ugc/42/preview.webp";
+        rich.file_description = "Full mod description";
+        rich.subscriptions = 12345;
+        rich.vote_data = new PublishedFileDetails.VoteData { score = 0.96f };
+        rich.tags.Add(new PublishedFileDetails.Tag { display_name = "卡牌" });
+        _steam.Listing.Add(rich);
+
+        var trendPage = await Client.BrowsePageAsync("", WorkshopBrowseSort.Trend, page: 1);
+        var trendReq = (CPublishedFile_QueryFiles_Request)_steam.Requests[^1].Request;
+        Assert.Equal(3u, trendReq.query_type);
+        Assert.Equal(7u, trendReq.days);
+        var item = Assert.Single(trendPage.Items);
+        Assert.Equal("https://images.steamusercontent.com/ugc/42/preview.webp", item.PreviewUrl);
+        Assert.Equal(12345u, item.Subscriptions);
+        Assert.Equal(0.96f, item.VoteScore, precision: 3);
+        Assert.Contains("卡牌", item.Tags);
+
+        await Client.BrowsePageAsync("", WorkshopBrowseSort.MostSubscribed, page: 2);
+        var subSortReq = (CPublishedFile_QueryFiles_Request)_steam.Requests[^1].Request;
+        Assert.Equal(9u, subSortReq.query_type);
+        Assert.Equal(2u, subSortReq.page);
+
+        await Client.BrowsePageAsync("", WorkshopBrowseSort.MostRecent, page: 1);
+        Assert.Equal(1u, ((CPublishedFile_QueryFiles_Request)_steam.Requests[^1].Request).query_type);
+
+        await Client.BrowsePageAsync("", WorkshopBrowseSort.LastUpdated, page: 1);
+        Assert.Equal(21u, ((CPublishedFile_QueryFiles_Request)_steam.Requests[^1].Request).query_type);
+
+        await Client.BrowsePageAsync("", WorkshopBrowseSort.TopRated, page: 1);
+        Assert.Equal(0u, ((CPublishedFile_QueryFiles_Request)_steam.Requests[^1].Request).query_type);
+
+        await Client.BrowsePageAsync("", WorkshopBrowseSort.Subscribed, page: 1);
+        Assert.Equal("GetUserFiles", _steam.Requests[^1].Method);
+    }
 }
 
 public sealed class WorkshopDownloadPlanTests

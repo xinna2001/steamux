@@ -185,7 +185,7 @@ public final class SteaMuxAndroidSteamAuth {
                 conn.setInstanceFollowRedirects(false);
                 conn.setConnectTimeout(3200);
                 conn.setReadTimeout(3800);
-                conn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.1");
+                conn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.2");
                 int code = conn.getResponseCode();
                 lastHttpCode = code;
                 if (code == 200) {
@@ -239,7 +239,7 @@ public final class SteaMuxAndroidSteamAuth {
             backupConn.setInstanceFollowRedirects(false);
             backupConn.setConnectTimeout(3200);
             backupConn.setReadTimeout(3800);
-            backupConn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.1");
+            backupConn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.2");
             int backupCode = backupConn.getResponseCode();
             if (backupCode == 200) {
                 String backupBody = readProbeStreamSnippet(backupConn.getInputStream());
@@ -519,10 +519,20 @@ public final class SteaMuxAndroidSteamAuth {
      * Never re-submits password across multiple nodes if auth responds with an error.
      */
     public static AuthOutcome beginSignIn(Context context, String rawAccount, String rawPassword) {
-        return beginSignIn(context, rawAccount, rawPassword, null);
+        return beginSignIn(context, rawAccount, rawPassword, null, true);
     }
 
     public static AuthOutcome beginSignIn(Context context, String rawAccount, String rawPassword, RouteProbe preverifiedProbe) {
+        return beginSignIn(context, rawAccount, rawPassword, preverifiedProbe, true);
+    }
+
+    public static AuthOutcome beginSignIn(
+            Context context,
+            String rawAccount,
+            String rawPassword,
+            RouteProbe preverifiedProbe,
+            boolean rememberLogin
+    ) {
         String account = rawAccount != null ? rawAccount.trim() : "";
         String password = rawPassword != null ? rawPassword : "";
         if (account.isEmpty() || password.isEmpty()) {
@@ -574,9 +584,9 @@ public final class SteaMuxAndroidSteamAuth {
             String form = "account_name=" + URLEncoder.encode(account, "UTF-8")
                     + "&encrypted_password=" + URLEncoder.encode(encryptedB64, "UTF-8")
                     + "&encryption_timestamp=" + URLEncoder.encode(timestamp, "UTF-8")
-                    + "&remember_login=true"
+                    + "&remember_login=" + (rememberLogin ? "true" : "false")
                     + "&platform_type=3"
-                    + "&persistence=1"
+                    + "&persistence=" + (rememberLogin ? "1" : "0")
                     + "&website_id=Mobile";
             HttpResponse beginResp = httpRequest("POST", origin + "/IAuthenticationService/BeginAuthSessionViaCredentials/v1/", form);
             if (beginResp.eresult != 1 && beginResp.eresult > 0) {
@@ -696,19 +706,147 @@ public final class SteaMuxAndroidSteamAuth {
         return AuthOutcome.guardRetryableError("正在等待 Steam 令牌确认，请检查验证码后点击「验证并登录」重试");
     }
 
-    public static String extractSubFromJwt(String jwt) {
+    public static final class TokenRenewalResult {
+        public static final int STATUS_RENEWED = 0;
+        public static final int STATUS_EXPIRED_OR_REVOKED = 1;
+        public static final int STATUS_TRANSIENT_ERROR = 2;
+
+        public final int status;
+        public final String accessToken;
+        public final String message;
+
+        public TokenRenewalResult(int status, String accessToken, String message) {
+            this.status = status;
+            this.accessToken = accessToken;
+            this.message = message;
+        }
+    }
+
+    public interface HttpTransport {
+        HttpResponse execute(String method, String urlStr, String formBody) throws Exception;
+    }
+
+    private static volatile HttpTransport transportOverride = null;
+
+    public static void setTransportOverrideForTests(HttpTransport override) {
+        transportOverride = override;
+    }
+
+    private static String decodeJwtPayloadUtf8(String jwt) {
         if (jwt == null) return null;
-        String[] parts = jwt.split("\\.");
+        String[] parts = jwt.trim().split("\\.");
         if (parts.length < 2) return null;
         try {
-            byte[] decoded = Base64.decode(parts[1], Base64.URL_SAFE | Base64.NO_PADDING | Base64.NO_WRAP);
-            JSONObject obj = new JSONObject(new String(decoded, StandardCharsets.UTF_8));
+            String seg = parts[1].trim();
+            int rem = seg.length() % 4;
+            if (rem == 2) seg += "==";
+            else if (rem == 3) seg += "=";
+            else if (rem == 1) return null;
+            byte[] decoded = java.util.Base64.getUrlDecoder().decode(seg);
+            return new String(decoded, StandardCharsets.UTF_8);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    public static String extractSubFromJwt(String jwt) {
+        String raw = decodeJwtPayloadUtf8(jwt);
+        if (raw == null) return null;
+        try {
+            JSONObject obj = new JSONObject(raw);
             String sub = obj.optString("sub", "").trim();
             if (sub.length() >= 15 && sub.matches("[0-9]+")) {
                 return sub;
             }
         } catch (Throwable ignored) {}
         return null;
+    }
+
+    public static long extractExpEpochSecondsFromJwt(String jwt) {
+        String raw = decodeJwtPayloadUtf8(jwt);
+        if (raw == null) return 0L;
+        try {
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("\"exp\"\\s*:\\s*([0-9]{8,14})")
+                    .matcher(raw);
+            if (m.find()) {
+                return Long.parseLong(m.group(1));
+            }
+        } catch (Throwable ignored) {}
+        return 0L;
+    }
+
+    public static boolean isJwtExpiredOrNearExpiry(String jwt, long leewaySeconds) {
+        return isJwtExpiredOrNearExpiry(jwt, System.currentTimeMillis() / 1000L, leewaySeconds);
+    }
+
+    public static boolean isJwtExpiredOrNearExpiry(String jwt, long nowEpochSeconds, long leewaySeconds) {
+        if (jwt == null || jwt.trim().isEmpty()) return true;
+        long exp = extractExpEpochSecondsFromJwt(jwt);
+        if (exp <= 0L) return true;
+        return (nowEpochSeconds + Math.max(0L, leewaySeconds)) >= exp;
+    }
+
+    /**
+     * Renews short-lived Steam WebAPI AccessToken from stored ~200-day RefreshToken via
+     * official IAuthenticationService/GenerateAccessTokenForApp/v1/ without asking for password again.
+     */
+    public static TokenRenewalResult renewAccessToken(Context context, String refreshToken, String steamId64) {
+        String rt = refreshToken != null ? refreshToken.trim() : "";
+        String sid = steamId64 != null ? steamId64.trim() : "";
+        if (rt.isEmpty()) {
+            return new TokenRenewalResult(TokenRenewalResult.STATUS_EXPIRED_OR_REVOKED, null, "Steam 登录凭证已失效，请重新登录");
+        }
+        long rtExp = extractExpEpochSecondsFromJwt(rt);
+        if (rtExp > 0L && (System.currentTimeMillis() / 1000L) >= rtExp) {
+            return new TokenRenewalResult(TokenRenewalResult.STATUS_EXPIRED_OR_REVOKED, null, "Steam 登录状态已过期，请重新登录");
+        }
+        if (transportOverride == null && !hasActiveNetwork(context)) {
+            return new TokenRenewalResult(TokenRenewalResult.STATUS_TRANSIENT_ERROR, null, "连不上 Steam，请检查网络");
+        }
+        try {
+            StringBuilder form = new StringBuilder();
+            form.append("refresh_token=").append(URLEncoder.encode(rt, "UTF-8"));
+            if (!sid.isEmpty()) {
+                form.append("&steamid=").append(URLEncoder.encode(sid, "UTF-8"));
+            }
+            form.append("&renewal_type=0");
+            HttpResponse resp = httpRequest(
+                    "POST",
+                    OFFICIAL_API_ORIGINS[0] + "/IAuthenticationService/GenerateAccessTokenForApp/v1/",
+                    form.toString());
+            if (resp.code == 200 && (resp.eresult <= 0 || resp.eresult == 1)) {
+                JSONObject root = new JSONObject(resp.body);
+                JSONObject r = root.optJSONObject("response");
+                String nextAccess = r != null ? r.optString("access_token", "").trim() : "";
+                if (nextAccess.isEmpty()) {
+                    java.util.regex.Matcher m = java.util.regex.Pattern
+                            .compile("\"access_token\"\\s*:\\s*\"([^\"]+)\"")
+                            .matcher(resp.body != null ? resp.body : "");
+                    if (m.find()) nextAccess = m.group(1).trim();
+                }
+                if (!nextAccess.isEmpty()) {
+                    return new TokenRenewalResult(TokenRenewalResult.STATUS_RENEWED, nextAccess, "已自动续期 Steam 会话");
+                }
+            }
+            if (resp.code == 401 || resp.code == 403
+                    || resp.eresult == 5 || resp.eresult == 9 || resp.eresult == 15
+                    || resp.eresult == 16 || resp.eresult == 27) {
+                return new TokenRenewalResult(
+                        TokenRenewalResult.STATUS_EXPIRED_OR_REVOKED,
+                        null,
+                        "Steam 登录状态已过期或已在其他设备注销，请重新登录");
+            }
+            return new TokenRenewalResult(
+                    TokenRenewalResult.STATUS_TRANSIENT_ERROR,
+                    null,
+                    "暂时无法刷新 Steam 会话，请检查网络后重试");
+        } catch (Throwable t) {
+            return new TokenRenewalResult(
+                    TokenRenewalResult.STATUS_TRANSIENT_ERROR,
+                    null,
+                    "连不上 Steam，请检查网络");
+        }
     }
 
     private static String describeSteamEResult(int eresult) {
@@ -730,12 +868,12 @@ public final class SteaMuxAndroidSteamAuth {
         }
     }
 
-    private static final class HttpResponse {
-        final int code;
-        final int eresult;
-        final String body;
+    public static final class HttpResponse {
+        public final int code;
+        public final int eresult;
+        public final String body;
 
-        HttpResponse(int code, int eresult, String body) {
+        public HttpResponse(int code, int eresult, String body) {
             this.code = code;
             this.eresult = eresult;
             this.body = body;
@@ -743,13 +881,17 @@ public final class SteaMuxAndroidSteamAuth {
     }
 
     private static HttpResponse httpRequest(String method, String urlStr, String formBody) throws Exception {
+        HttpTransport override = transportOverride;
+        if (override != null) {
+            return override.execute(method, urlStr, formBody);
+        }
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(urlStr).openConnection();
             conn.setRequestMethod(method);
             conn.setConnectTimeout(6000);
             conn.setReadTimeout(9000);
-            conn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.1");
+            conn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.2");
             conn.setRequestProperty("Accept", "application/json");
             if (formBody != null) {
                 conn.setDoOutput(true);

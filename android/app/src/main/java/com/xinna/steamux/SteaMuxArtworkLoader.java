@@ -246,6 +246,170 @@ public final class SteaMuxArtworkLoader {
         });
     }
 
+    public static boolean isAllowedModPreviewUrl(String rawUrl) {
+        if (rawUrl == null) return false;
+        String trimmed = rawUrl.trim();
+        if (!trimmed.regionMatches(true, 0, "https://", 0, 8)) return false;
+        try {
+            URL u = new URL(trimmed);
+            if (!"https".equalsIgnoreCase(u.getProtocol())) return false;
+            int port = u.getPort();
+            if (port != -1 && port != 443) return false;
+            String host = u.getHost() != null ? u.getHost().toLowerCase(java.util.Locale.US) : "";
+            return "steamuserimages-a.akamaihd.net".equals(host)
+                    || "steamusercontent-a.akamaihd.net".equals(host)
+                    || "images.steamusercontent.com".equals(host)
+                    || "images.akamai.steamusercontent.com".equals(host)
+                    || host.endsWith(".steamusercontent.com")
+                    || host.endsWith(".steamstatic.com")
+                    || "nexusmods.com".equals(host)
+                    || host.endsWith(".nexusmods.com")
+                    || host.endsWith(".nexus-cdn.com");
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static String sha256Hex24(String input) {
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] d = md.digest(input.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(24);
+            for (int i = 0; i < 12 && i < d.length; i++) {
+                sb.append(String.format(java.util.Locale.US, "%02x", d[i] & 0xff));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return Integer.toHexString(input.hashCode());
+        }
+    }
+
+    /**
+     * Binds a remote Workshop / Nexus Mod preview thumbnail (PNG / JPG / WebP) into a fixed-size ImageView
+     * with RAM + disk cache and strict HTTPS CDN host verification, updating in-place without layout jumps.
+     */
+    public static void bindRemotePreviewUrl(Context context, String rawUrl, ImageView target) {
+        if (target == null || context == null) return;
+        if (!isAllowedModPreviewUrl(rawUrl)) {
+            target.setTag(null);
+            target.setImageDrawable(null);
+            target.setVisibility(android.view.View.GONE);
+            return;
+        }
+        final String cleanUrl = rawUrl.trim();
+        final String memKey = "modprev_" + sha256Hex24(cleanUrl);
+        target.setTag(memKey);
+
+        Bitmap cached = MEM_CACHE.get(memKey);
+        if (cached != null && !cached.isRecycled()) {
+            target.setImageBitmap(cached);
+            target.setVisibility(android.view.View.VISIBLE);
+            return;
+        }
+
+        synchronized (LOCK) {
+            List<WeakReference<ImageView>> waiters = INFLIGHT.get(memKey);
+            if (waiters != null) {
+                waiters.add(new WeakReference<>(target));
+                return;
+            }
+            waiters = new ArrayList<>();
+            waiters.add(new WeakReference<>(target));
+            INFLIGHT.put(memKey, waiters);
+        }
+
+        final File cacheDir = new File(context.getApplicationContext().getCacheDir(), "steamux_art");
+        if (!cacheDir.exists()) {
+            cacheDir.mkdirs();
+        }
+        final File diskFile = new File(cacheDir, memKey + ".img");
+
+        POOL.execute(() -> {
+            Bitmap decoded = null;
+            try {
+                if (diskFile.isFile() && diskFile.length() > 128) {
+                    decoded = decodeBoundedFile(diskFile.getAbsolutePath(), 256);
+                }
+                if (decoded == null) {
+                    byte[] bytes = fetchPreviewBytesStrict(cleanUrl, 4 * 1024 * 1024);
+                    if (bytes != null && bytes.length > 128) {
+                        decoded = decodeBoundedBytes(bytes, 256);
+                        if (decoded != null) {
+                            File tmp = new File(cacheDir, memKey + "." + Thread.currentThread().getId() + ".tmp");
+                            try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                                fos.write(bytes);
+                            }
+                            if (!tmp.renameTo(diskFile)) {
+                                tmp.delete();
+                            }
+                        }
+                    }
+                }
+                if (decoded != null) {
+                    MEM_CACHE.put(memKey, decoded);
+                }
+            } catch (Exception ignored) {
+            }
+
+            final Bitmap finalBmp = decoded;
+            final List<WeakReference<ImageView>> notifyList;
+            synchronized (LOCK) {
+                notifyList = INFLIGHT.remove(memKey);
+            }
+            if (finalBmp != null && notifyList != null) {
+                MAIN.post(() -> {
+                    for (WeakReference<ImageView> ref : notifyList) {
+                        ImageView iv = ref.get();
+                        if (iv != null && memKey.equals(iv.getTag())) {
+                            iv.setImageBitmap(finalBmp);
+                            iv.setVisibility(android.view.View.VISIBLE);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    private static byte[] fetchPreviewBytesStrict(String startUrl, int maxBytes) {
+        String current = startUrl;
+        for (int hop = 0; hop < 4; hop++) {
+            if (!isAllowedModPreviewUrl(current)) return null;
+            HttpURLConnection conn = null;
+            try {
+                conn = (HttpURLConnection) new URL(current).openConnection();
+                conn.setInstanceFollowRedirects(false);
+                conn.setConnectTimeout(7000);
+                conn.setReadTimeout(9000);
+                conn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.2");
+                int code = conn.getResponseCode();
+                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                    String loc = conn.getHeaderField("Location");
+                    if (loc == null || loc.isEmpty()) return null;
+                    current = new URL(new URL(current), loc).toString();
+                    continue;
+                }
+                if (code != 200) return null;
+                try (InputStream in = conn.getInputStream();
+                     ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+                    byte[] buf = new byte[16384];
+                    int total = 0;
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        total += n;
+                        if (total > maxBytes) return null;
+                        out.write(buf, 0, n);
+                    }
+                    return out.toByteArray();
+                }
+            } catch (Exception e) {
+                return null;
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }
+        return null;
+    }
+
     private static Bitmap decodeBoundedFile(String path, int maxDim) {
         BitmapFactory.Options bounds = new BitmapFactory.Options();
         bounds.inJustDecodeBounds = true;

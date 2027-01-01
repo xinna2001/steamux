@@ -7,10 +7,10 @@ name: Build and Release SteaMux (iOS & Android Dual-Origin)
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version number without leading v (e.g. 1.0.1)'
+        description: 'Version number without leading v (e.g. 1.0.2)'
         required: false
         type: string
-        default: '1.0.1'
+        default: '1.0.2'
       publish_release:
         description: 'Publish verified artifacts to CNB Domestic Mirror & GitHub Releases'
         required: false
@@ -37,10 +37,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup .NET 8 SDK
+      - name: Setup .NET 8 & .NET 9 SDKs
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '8.0.x'
+          dotnet-version: |
+            8.0.x
+            9.0.x
 
       - name: Setup JDK 21 for Android Store & Restore Regression Suite
         uses: actions/setup-java@v4
@@ -50,6 +52,9 @@ jobs:
 
       - name: Run Full Cross-Language Verification Suite
         run: python3 -m unittest discover -s tests -v
+
+      - name: Run iOS Host Steam, Depot, Workshop & Auth xUnit Suite
+        run: dotnet test ios/sts2-host/tests/STS2Mobile.Steam.Tests/STS2Mobile.Steam.Tests.csproj -c Release --nologo
 
   build-steamux-android:
     name: Build Signed SteaMux Android APK (arm64 / Multi-Process)
@@ -76,7 +81,7 @@ jobs:
           STEAMUX_ANDROID_KEYSTORE_PASS: ${{ secrets.STEAMUX_ANDROID_KEYSTORE_PASS }}
           STEAMUX_ANDROID_KEY_ALIAS: ${{ secrets.STEAMUX_ANDROID_KEY_ALIAS }}
           STEAMUX_ANDROID_KEY_PASS: ${{ secrets.STEAMUX_ANDROID_KEY_PASS }}
-          REQUESTED_VERSION: ${{ inputs.version || '1.0.1' }}
+          REQUESTED_VERSION: ${{ inputs.version || '1.0.2' }}
         run: |
           set -euo pipefail
           eval "$(python3 - "$REQUESTED_VERSION" <<'PY'
@@ -225,7 +230,7 @@ jobs:
       - name: Build arm64 iOS IPA, Verify lipo Arch & Generate SideStore Sources
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REQUESTED_VERSION: ${{ inputs.version || '1.0.1' }}
+          REQUESTED_VERSION: ${{ inputs.version || '1.0.2' }}
         run: |
           set -euo pipefail
           eval "$(python3 - "$REQUESTED_VERSION" <<'PY'
@@ -444,7 +449,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CNB_TOKEN: ${{ secrets.STEAMUX_CN_MIRROR_TOKEN }}
           STEAMUX_MANIFEST_ED25519_PRIV_B64: ${{ secrets.STEAMUX_MANIFEST_ED25519_PRIV_B64 }}
-          REQUESTED_VERSION: ${{ inputs.version || '1.0.1' }}
+          REQUESTED_VERSION: ${{ inputs.version || '1.0.2' }}
         run: |
           set -euo pipefail
           KEY_FILE="$RUNNER_TEMP/steamux-ed25519.pem"

@@ -221,6 +221,59 @@ public sealed class DepotDownloadTests : IDisposable
         Assert.False(SteamDepot.IsUsable(true, "cache1-tyo3.steamcontent.com", 443, false, false, [8], 7));
         Assert.True(SteamDepot.IsUsable(true, "cache1-tyo3.steamcontent.com", 443, false, false, [7, 8], 7));
     }
+
+    [Fact]
+    public async Task SelectContentServersFallsBackToOfficialApacCellsWhenDefaultCellReturnsHttpOnlyChinaNodes()
+    {
+        var queriedCells = new List<uint?>();
+        var selected = await SteamDepot.SelectContentServersAsync(
+            (cellId, _) =>
+            {
+                queriedCells.Add(cellId);
+                return cellId switch
+                {
+                    null => Task.FromResult<IReadOnlyCollection<Server>>([
+                        ServerRecord.CreateServer("alibaba.cdn.steampipe.steamcontent.com", 80, Server.ConnectionProtocol.HTTP),
+                        ServerRecord.CreateServer("xz.pphimalayanrt.com", 80, Server.ConnectionProtocol.HTTP),
+                    ]),
+                    33u => Task.FromResult<IReadOnlyCollection<Server>>([
+                        ServerRecord.CreateServer("cache1-hkg1.steamcontent.com", 443, Server.ConnectionProtocol.HTTPS),
+                    ]),
+                    32u => Task.FromResult<IReadOnlyCollection<Server>>([
+                        ServerRecord.CreateServer("cache2-tyo1.steamcontent.com", 443, Server.ConnectionProtocol.HTTPS),
+                    ]),
+                    _ => Task.FromResult<IReadOnlyCollection<Server>>([]),
+                };
+            },
+            appId: 2868840u,
+            CancellationToken.None,
+            fallbackCellIds: [33u, 32u]);
+
+        Assert.Equal([null, 33u, 32u], queriedCells);
+        Assert.Equal(["cache1-hkg1.steamcontent.com", "cache2-tyo1.steamcontent.com"], selected.Select(s => s.Host));
+    }
+
+    [Fact]
+    public async Task SelectContentServersDistinguishesEmptyDirectoryFromNoCompatibleHttpsServer()
+    {
+        var emptyErr = await Assert.ThrowsAsync<SteamContentUnavailableException>(() =>
+            SteamDepot.SelectContentServersAsync(
+                (_, _) => Task.FromResult<IReadOnlyCollection<Server>>([]),
+                appId: 2868840u,
+                CancellationToken.None,
+                fallbackCellIds: [33u]));
+        Assert.Equal(SteamContentUnavailableReason.EmptyDirectory, emptyErr.Reason);
+
+        var httpOnlyErr = await Assert.ThrowsAsync<SteamContentUnavailableException>(() =>
+            SteamDepot.SelectContentServersAsync(
+                (_, _) => Task.FromResult<IReadOnlyCollection<Server>>([
+                    ServerRecord.CreateServer("alibaba.cdn.steampipe.steamcontent.com", 80, Server.ConnectionProtocol.HTTP),
+                ]),
+                appId: 2868840u,
+                CancellationToken.None,
+                fallbackCellIds: [33u]));
+        Assert.Equal(SteamContentUnavailableReason.NoCompatibleHttpsServer, httpOnlyErr.Reason);
+    }
 }
 
 public sealed class BranchBuildTests

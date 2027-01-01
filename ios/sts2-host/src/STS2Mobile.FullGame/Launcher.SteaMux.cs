@@ -12,6 +12,7 @@ using STS2Mobile.GamePatcher;
 using STS2Mobile.Launcher;
 using STS2Mobile.Platform;
 using STS2Mobile.Steam;
+using STS2Mobile.Steam.Auth;
 using STS2Mobile.Steam.Cloud;
 using STS2Mobile.Steam.Connection;
 using STS2Mobile.Steam.Depot;
@@ -69,10 +70,13 @@ public partial class Launcher
     private SteaMuxPickMode _hallPickMode = SteaMuxPickMode.None;
     private uint _hallPickingAppId = 2868840;
     private CancellationTokenSource? _hallOp;
+    private CancellationTokenSource? _hallBrowseCts;
+    private CancellationTokenSource? _hallModDetailCts;
     private CancellationTokenSource? _hallAuthCts;
     private int _hallAuthGeneration;
     private TaskCompletionSource<string>? _hallGuardCodeWait;
     private uint? _hallDownloadingAppId;
+    private readonly HashSet<uint> _failedDownloadApps = [];
     private double _hallDownloadFraction;
     private string _hallDownloadTitle = "";
     private string _hallDownloadDetail = "";
@@ -113,6 +117,12 @@ public partial class Launcher
         : GamePreparation.GameFolderOnDisk;
 
     internal bool HallIsSignedIn => _tourSandboxAccountId != null || _login?.HasStoredCredentials == true;
+    internal SteamAuthPersistenceState HallSteamPersistenceState =>
+        _tourSandboxAccountId != null
+            ? SteamAuthPersistenceState.SavedPersistent
+            : (_login?.PersistenceState ?? SteamAuthPersistenceState.SignedOut);
+    internal bool HallIsAuthInFlight => _hallAuthCts != null;
+    internal bool HallDidDownloadFail(uint appId) => _failedDownloadApps.Contains(appId);
     internal string? HallAccountName => _tourSandboxAccountName ?? (_login?.HasStoredCredentials == true ? _login.AccountName : null);
     internal string HallPersonaName => _tourSandboxAccountName ?? (_login?.HasStoredCredentials == true ? _login.PlayerName : "未登录");
     internal bool HallTokenLockEnabled => _login?.HasStoredCredentials == true && _login.LockToken;
@@ -770,8 +780,23 @@ public partial class Launcher
     {
         if (_hallDownloadingAppId != 2868840 || _hallDownloadCanPause || _hallSpireRollbackAvailable)
             _hallOp?.Cancel();
+        try { _hallBrowseCts?.Cancel(); } catch { }
+        try { _hallModDetailCts?.Cancel(); } catch { }
         _attempt?.Cancel();
         HallCancelAuthIfPending();
+    }
+
+    private bool HandleExpiredSteamSessionIfApplicable(Exception error, uint? contextAppId)
+    {
+        bool expired = error is SteamTokenUnavailableException ||
+                       (error is SteamLoginFailedException slf && SteamLoginSession.IsSessionExpiredOrRevoked(slf.Result));
+        if (!expired) return false;
+
+        string? lastAccount = HallAccountName;
+        _hall?.SetBusyOverlay(null);
+        RefreshHall("Steam 登录状态已失效，请重新验证登录", isError: true);
+        _hall?.OpenSteamLoginPromptSheet(contextAppId, prefillAccount: lastAccount);
+        return true;
     }
 
     internal void HallCancelAuthIfPending()
@@ -943,7 +968,7 @@ public partial class Launcher
         catch { }
     }
 
-    internal async Task HallSignInPasswordAsync(string account, string password)
+    internal async Task HallSignInPasswordAsync(string account, string password, bool keepSignedIn = true)
     {
         HallCancelAuthIfPending();
         int authGen = Interlocked.Increment(ref _hallAuthGeneration);
@@ -952,6 +977,7 @@ public partial class Launcher
         try
         {
             _login.DisconnectActiveConnection();
+            _hall?.SetAuthInputsEditable(false);
             _hall?.UpdateAuthSheetStatus("正在优选节点连接 Steam...", spinning: true);
             var guard = new HallGuardBridge(this, cts.Token);
             await _login.SignInWithPasswordGeneralAsync(
@@ -963,22 +989,33 @@ public partial class Launcher
                 {
                     if (!cts.IsCancellationRequested && authGen == Volatile.Read(ref _hallAuthGeneration))
                         _hall?.UpdateAuthSheetStatus(msg, spinning: true);
-                }).CallDeferred());
+                }).CallDeferred(),
+                keepSignedIn: keepSignedIn);
             if (authGen != Volatile.Read(ref _hallAuthGeneration)) return;
+            _failedDownloadApps.Clear();
             SyncHallAccountContext(clearTransientCaches: true);
             _hall?.CloseSheet();
-            RefreshHall($"已登录 Steam：{_login.AccountName}");
+            string loginToast = _login.DidPersistenceFallbackToSessionOnly
+                ? $"已登录 Steam：{_login.AccountName}（钥匙串受限，仅本次可用）"
+                : (!keepSignedIn
+                    ? $"已登录 Steam：{_login.AccountName}（仅本次可用）"
+                    : $"已登录 Steam：{_login.AccountName}");
+            RefreshHall(loginToast);
         }
         catch (OperationCanceledException)
         {
             if (authGen == Volatile.Read(ref _hallAuthGeneration))
+            {
+                _hall?.SetAuthInputsEditable(true);
                 _hall?.UpdateAuthSheetStatus("已取消登录", spinning: false);
+            }
         }
         catch (Exception error)
         {
             if (!ReferenceEquals(_hallAuthCts, cts) || authGen != Volatile.Read(ref _hallAuthGeneration))
                 return;
             _hallGuardCodeWait = null;
+            _hall?.SetAuthInputsEditable(true);
             _hall?.UpdateAuthSheetStatus(
                 SignInFailure.DescribeZh(error, "手机"),
                 spinning: false,
@@ -1061,6 +1098,7 @@ public partial class Launcher
         if (_hallDownloadingAppId != null || _hallOp != null) return "当前已有下载任务进行中";
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
         _hallOp = cts;
+        _failedDownloadApps.Remove(2868840);
         _hallDownloadingAppId = 2868840;
         _hallDownloadCanPause = true;
         _hallSpireRollbackAvailable = false;
@@ -1247,6 +1285,7 @@ public partial class Launcher
             CleanupSpire2RollbackFolder(liveGameFolder);
             swappedWithRollback = false;
             _hallSpireRollbackAvailable = false;
+            _failedDownloadApps.Remove(2868840);
             if (!quietSuccess)
                 RefreshHall("《杀戮尖塔 2》已就绪，存档默认保存在本机");
             if (autoEnterAfter) Play();
@@ -1300,7 +1339,12 @@ public partial class Launcher
                 _noGameReason = null;
             }
             _hallDownloadingAppId = null;
+            if (!HallIsAppInstalled(2868840))
+                _failedDownloadApps.Add(2868840);
             InvalidateHallDiskCaches();
+            if (HandleExpiredSteamSessionIfApplicable(error, 2868840))
+                return "Steam 登录状态已失效";
+
             if (!quietSuccess)
                 RefreshHall("下载中断：" + error.Message, isError: true);
             else
@@ -1417,6 +1461,7 @@ public partial class Launcher
         var entry = SteaMuxCatalog.Find(appId);
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
         _hallOp = cts;
+        _failedDownloadApps.Remove(appId);
         _hallDownloadingAppId = appId;
         _hallDownloadFraction = 0.01;
         _hallDownloadTitle = "正在下载游戏文件";
@@ -1466,6 +1511,11 @@ public partial class Launcher
         catch (Exception error)
         {
             _hallDownloadingAppId = null;
+            if (!MultiGames.IsInstalled(appId))
+                _failedDownloadApps.Add(appId);
+            if (HandleExpiredSteamSessionIfApplicable(error, appId))
+                return "Steam 登录状态已失效";
+
             if (!quietSuccess)
                 RefreshHall("下载未完成：" + error.Message, isError: true);
             else
@@ -1621,6 +1671,8 @@ public partial class Launcher
         catch (Exception error)
         {
             _hall?.SetBusyOverlay(null);
+            if (HandleExpiredSteamSessionIfApplicable(error, 2868840))
+                return;
             RefreshHall("连接 Steam 云失败：" + error.Message, isError: true);
         }
         finally { _hallOp = null; }
@@ -1994,6 +2046,7 @@ public partial class Launcher
             if (appId != 2868840)
             {
                 var (okMulti, msgMulti, _) = await Task.Run(() => MultiGames.ImportLocalGameZip(entry, archivePath, cts.Token), cts.Token);
+                if (okMulti) _failedDownloadApps.Remove(appId);
                 _hall?.SetBusyOverlay(null);
                 InvalidateHallDiskCaches();
                 RefreshHall(msgMulti, isError: !okMulti);
@@ -2008,6 +2061,7 @@ public partial class Launcher
                 RefreshHall(msg, isError: true);
                 return;
             }
+            _failedDownloadApps.Remove(2868840);
 
             cts.Token.ThrowIfCancellationRequested();
             _hall?.SetBusyOverlay("正在完成移动端贴图转码与构建（不可中断，请稍候）...", cancellable: false);
@@ -2228,53 +2282,119 @@ public partial class Launcher
     }
 
     /// <summary>Searches Steam Workshop for Screen 10, bound to (appId, accountKey, requestToken) so stale responses never leak.</summary>
-    internal async Task HallSearchWorkshopAsync(uint appId, string query, bool subscribedOnly, int requestToken = 0)
+    internal Task HallSearchWorkshopAsync(uint appId, string query, bool subscribedOnly, int requestToken = 0) =>
+        HallSearchWorkshopAsync(
+            appId,
+            query,
+            subscribedOnly ? WorkshopBrowseSort.Subscribed : WorkshopBrowseSort.Trend,
+            page: 1,
+            append: false,
+            requestToken: requestToken);
+
+    internal async Task HallSearchWorkshopAsync(
+        uint appId,
+        string query,
+        WorkshopBrowseSort sort,
+        int page = 1,
+        bool append = false,
+        int requestToken = 0)
     {
         string reqAccountKey = HallAccountKey;
         var game = SteaMuxCatalog.Find(appId);
         if (!game.SupportsWorkshop)
         {
-            _hall?.SetWorkshopLoading(appId, reqAccountKey, requestToken, $"《{game.TitleZh}》采用 Nexus Mods 社区生态，请切换到右侧「Nexus Mods」标签页获取模组。");
+            _hall?.SetWorkshopLoading(appId, reqAccountKey, requestToken, $"《{game.TitleZh}》采用 Nexus Mods 社区生态，请切换到「Nexus 模组」获取。");
             return;
         }
         if (!HallIsSignedIn)
         {
-            _hall?.OpenSteamLoginPromptSheet(appId);
+            _hall?.OpenSteamLoginPromptSheet(appId, prefillAccount: HallAccountName);
             return;
         }
-        if (_hallOp != null) return;
+
+        try { _hallBrowseCts?.Cancel(); } catch { }
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
-        _hallOp = cts;
+        _hallBrowseCts = cts;
         try
         {
-            _hall?.SetWorkshopLoading(appId, reqAccountKey, requestToken, $"正在从 Steam 拉取《{game.TitleZh}》创意工坊列表...");
+            if (!append)
+                _hall?.SetWorkshopLoading(appId, reqAccountKey, requestToken, $"正在从 Steam 拉取《{game.TitleZh}》创意工坊列表...");
             await _login.ConnectAndVerifyAppAsync(appId, cts.Token);
             SyncHallAccountContext(clearTransientCaches: false);
             reqAccountKey = HallAccountKey;
 
             var client = new WorkshopClient(_login.Connection, appId);
-            IReadOnlyList<WorkshopItem> items = subscribedOnly
-                ? await OffMainThread(client.GetSubscribedAsync, cts.Token)
-                : await OffMainThread(() => client.SearchAsync(query.Trim()), cts.Token);
             HashSet<ulong> installedSet = appId == 2868840
                 ? WorkshopItemsHere()
                 : MultiGames.ReadMods(appId).WorkshopIds;
-            _hall?.SetWorkshopResults(appId, reqAccountKey, requestToken, items, installedSet);
+
+            string trimmedQuery = (query ?? "").Trim();
+            if (page == 1 && !append && sort != WorkshopBrowseSort.Subscribed && WorkshopClient.ParseId(trimmedQuery) is { } directId)
+            {
+                var chain = await OffMainThread(() => client.GetRichDetailsWithRequiredAsync(directId), cts.Token);
+                var targetItem = chain.Count > 0 ? chain[^1] : null;
+                var list = targetItem != null && targetItem.Problem == null ? new List<WorkshopItem> { targetItem } : new List<WorkshopItem>();
+                _hall?.SetWorkshopPageResults(appId, reqAccountKey, requestToken, list, page: 1, totalCount: list.Count, append: false, installedSet);
+                if (targetItem != null)
+                    _hall?.OpenWorkshopModDetailSheet(appId, targetItem, chain, loadingDetails: false);
+                return;
+            }
+
+            var pageResult = await OffMainThread(() => client.BrowsePageAsync(trimmedQuery, sort, page, WorkshopClient.SearchPageSize), cts.Token);
+            int totalCap = (int)Math.Min(int.MaxValue, pageResult.Total);
+            _hall?.SetWorkshopPageResults(appId, reqAccountKey, requestToken, pageResult.Items, pageResult.Page, totalCap, append, installedSet);
         }
         catch (UnauthorizedAccessException)
         {
-            _hall?.SetWorkshopResults(appId, reqAccountKey, requestToken, [], new HashSet<ulong>());
+            _hall?.SetWorkshopPageResults(appId, reqAccountKey, requestToken, [], page: 1, totalCount: 0, append: false, new HashSet<ulong>());
             _hall?.OpenNotOwnedSheet(appId);
         }
         catch (OperationCanceledException)
         {
-            // Cancelled or superseded by game/account switch.
+            // Cancelled or superseded by newer tab/search/account switch.
         }
         catch (Exception error)
         {
+            if (HandleExpiredSteamSessionIfApplicable(error, appId))
+                return;
             _hall?.SetWorkshopLoading(appId, reqAccountKey, requestToken, "创意工坊加载失败：" + error.Message);
         }
-        finally { _hallOp = null; }
+        finally
+        {
+            if (ReferenceEquals(_hallBrowseCts, cts))
+                _hallBrowseCts = null;
+        }
+    }
+
+    internal async Task HallOpenWorkshopModDetailAsync(uint appId, WorkshopItem previewItem)
+    {
+        _hall?.OpenWorkshopModDetailSheet(appId, previewItem, chain: null, loadingDetails: true);
+        if (!HallIsSignedIn) return;
+
+        try { _hallModDetailCts?.Cancel(); } catch { }
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+        _hallModDetailCts = cts;
+        try
+        {
+            await _login.ConnectAndVerifyAppAsync(appId, cts.Token);
+            var client = new WorkshopClient(_login.Connection, appId);
+            var chain = await OffMainThread(() => client.GetRichDetailsWithRequiredAsync(previewItem.Id), cts.Token);
+            if (!cts.IsCancellationRequested && chain.Count > 0)
+            {
+                _hall?.UpdateWorkshopModDetailSheetIfOpen(appId, previewItem.Id, chain[^1], chain);
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch
+        {
+            if (!cts.IsCancellationRequested)
+                _hall?.UpdateWorkshopModDetailSheetIfOpen(appId, previewItem.Id, previewItem, [previewItem]);
+        }
+        finally
+        {
+            if (ReferenceEquals(_hallModDetailCts, cts))
+                _hallModDetailCts = null;
+        }
     }
 
     internal async Task HallInstallWorkshopItemAsync(uint appId, ulong itemId)
@@ -2397,21 +2517,39 @@ public partial class Launcher
     }
 
     /// <summary>Searches Nexus Mods GraphQL v2 directly inside SteaMux (zero login barrier to browse/search).</summary>
-    internal async Task HallSearchNexusModsAsync(uint appId, string query, int requestToken = 0)
+    internal Task HallSearchNexusModsAsync(uint appId, string query, int requestToken = 0) =>
+        HallSearchNexusModsAsync(appId, query, NexusBrowseSort.Endorsements, offset: 0, append: false, requestToken: requestToken);
+
+    internal async Task HallSearchNexusModsAsync(
+        uint appId,
+        string query,
+        NexusBrowseSort sort,
+        int offset = 0,
+        bool append = false,
+        int requestToken = 0)
     {
         string reqAccountKey = HallAccountKey;
         var game = SteaMuxCatalog.Find(appId);
+        try { _hallBrowseCts?.Cancel(); } catch { }
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+        _hallBrowseCts = cts;
         try
         {
-            _hall?.SetNexusLoading(appId, reqAccountKey, requestToken, $"正在加载《{game.TitleZh}》热门模组...");
-            var items = await _hallNexus.SearchModsAsync(appId, query, _stop.Token);
+            if (!append)
+                _hall?.SetNexusLoading(appId, reqAccountKey, requestToken, $"正在加载《{game.TitleZh}》热门模组...");
+            var (totalCount, items) = await _hallNexus.SearchModsPageAsync(appId, query, sort, offset, count: 24, cts.Token);
             var installedNexus = MultiGames.ReadInstalledNexusIds(appId);
-            Callable.From(() => _hall?.SetNexusResults(appId, reqAccountKey, requestToken, items, installedNexus)).CallDeferred();
+            Callable.From(() => _hall?.SetNexusPageResults(appId, reqAccountKey, requestToken, items, offset, totalCount, append, installedNexus)).CallDeferred();
         }
         catch (OperationCanceledException) { }
         catch (Exception error)
         {
             Callable.From(() => _hall?.SetNexusLoading(appId, reqAccountKey, requestToken, "模组列表加载失败：" + error.Message)).CallDeferred();
+        }
+        finally
+        {
+            if (ReferenceEquals(_hallBrowseCts, cts))
+                _hallBrowseCts = null;
         }
     }
 
@@ -2470,7 +2608,7 @@ public partial class Launcher
         }
     }
 
-    internal async Task HallAuthorizeNexusSsoAsync(Action<string>? onStatus)
+    internal async Task HallAuthorizeNexusSsoAsync(Action<string>? onStatus, bool keepSignedIn = true)
     {
         if (_hallOp != null) return;
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
@@ -2479,9 +2617,13 @@ public partial class Launcher
         {
             var (userName, _) = await _hallNexus.AuthorizeViaInAppSsoAsync(
                 msg => Callable.From(() => onStatus?.Invoke(msg)).CallDeferred(),
-                cts.Token);
+                cts.Token,
+                keepSignedIn: keepSignedIn);
             _hall?.CloseSheet();
-            RefreshHall($"已绑定 Nexus 账号：{userName}");
+            string toast = _hallNexus.DidPersistenceFallbackToSessionOnly
+                ? $"已绑定 Nexus：{userName}（钥匙串受限，仅本次可用）"
+                : (!keepSignedIn ? $"已绑定 Nexus：{userName}（仅本次可用）" : $"已绑定 Nexus 账号：{userName}");
+            RefreshHall(toast);
         }
         catch (OperationCanceledException)
         {
@@ -2498,16 +2640,22 @@ public partial class Launcher
         }
     }
 
-    internal async Task HallBindNexusApiKeyAsync(string rawKey, Action<string>? onError)
+    internal Task HallBindNexusApiKeyAsync(string rawKey, Action<string>? onError) =>
+        HallBindNexusApiKeyAsync(rawKey, keepSignedIn: true, onError);
+
+    internal async Task HallBindNexusApiKeyAsync(string rawKey, bool keepSignedIn, Action<string>? onError)
     {
         if (_hallOp != null) return;
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
         _hallOp = cts;
         try
         {
-            var (userName, _) = await _hallNexus.ValidateAndSaveApiKeyAsync(rawKey, cts.Token);
+            var (userName, _) = await _hallNexus.ValidateAndSaveApiKeyAsync(rawKey, keepSignedIn, cts.Token);
             _hall?.CloseSheet();
-            RefreshHall($"已绑定 Nexus 账号：{userName}");
+            string toast = _hallNexus.DidPersistenceFallbackToSessionOnly
+                ? $"已绑定 Nexus：{userName}（钥匙串受限，仅本次可用）"
+                : (!keepSignedIn ? $"已绑定 Nexus：{userName}（仅本次可用）" : $"已绑定 Nexus 账号：{userName}");
+            RefreshHall(toast);
         }
         catch (Exception error)
         {
@@ -2532,7 +2680,7 @@ public partial class Launcher
         if (!HallIsAppInstalled(appId))
         {
             var game = SteaMuxCatalog.Find(appId);
-            string ctaHint = game.InProcessNativeReady ? "开始游戏" : "下载游戏文件";
+            string ctaHint = game.InProcessNativeReady ? "下载游戏" : "下载游戏文件";
             RefreshHall($"当前游戏尚未安装，点按「{ctaHint}」即可下载", isError: false);
             return;
         }
@@ -2602,6 +2750,8 @@ public partial class Launcher
         catch (Exception error)
         {
             _hall?.SetBusyOverlay(null);
+            if (HandleExpiredSteamSessionIfApplicable(error, appId))
+                return;
             RefreshHall("检查更新失败：" + error.Message, isError: true);
             _hall?.OpenQueryFailureRetrySheet(appId, error.Message, () => HallOpenOneTapUpdateSheetAsync(appId).FireAndForget("Retry updates"));
         }

@@ -244,12 +244,17 @@ class SteaMuxCrossPlatformTestSuite(unittest.TestCase):
             "android/net/Uri.java": """
 package android.net;
 import java.io.File;
+import java.util.*;
 public class Uri {
     private final String path;
     private Uri(String path) { this.path = path; }
     public static Uri fromFile(File f) { return new Uri(f.getAbsolutePath()); }
     public String getPath() { return path; }
     public String getLastPathSegment() { return new File(path).getName(); }
+    public String getScheme() { return "file"; }
+    public String getHost() { return ""; }
+    public List<String> getPathSegments() { return Collections.emptyList(); }
+    public String getQueryParameter(String k) { return null; }
 }
 """,
             "android/os/StatFs.java": """
@@ -308,6 +313,7 @@ public class SharedPreferences {
         public Editor putString(String k, String v) { m.put(k, v); return this; }
         public Editor remove(String k) { m.remove(k); return this; }
         public void apply() {}
+        public boolean commit() { return true; }
     }
 }
 """,
@@ -339,6 +345,7 @@ import android.content.pm.PackageManager;
 import java.io.File;
 public class Context {
     public static final int MODE_PRIVATE = 0;
+    public static final String CONNECTIVITY_SERVICE = "connectivity";
     private final File filesDir;
     public final PackageManager pm = new PackageManager();
     public final SharedPreferences prefs = new SharedPreferences();
@@ -346,9 +353,11 @@ public class Context {
     public Context(File filesDir) { this.filesDir = filesDir; filesDir.mkdirs(); }
     public Context getApplicationContext() { return this; }
     public File getFilesDir() { return filesDir; }
+    public File getCacheDir() { File c = new File(filesDir, "cache"); c.mkdirs(); return c; }
     public PackageManager getPackageManager() { return pm; }
     public SharedPreferences getSharedPreferences(String name, int mode) { return prefs; }
     public ContentResolver getContentResolver() { return resolver; }
+    public Object getSystemService(String name) { return null; }
 }
 """,
             "org/json/JSONArray.java": """
@@ -357,9 +366,11 @@ import java.util.*;
 public class JSONArray {
     public final List<JSONObject> items = new ArrayList<>();
     public JSONArray() {}
-    public void put(JSONObject o) { items.add(o); }
+    public JSONArray(String raw) {}
+    public JSONArray put(JSONObject o) { items.add(o); return this; }
     public int length() { return items.size(); }
     public JSONObject getJSONObject(int i) { return items.get(i); }
+    public JSONObject optJSONObject(int i) { return (i >= 0 && i < items.size()) ? items.get(i) : null; }
 }
 """,
             "org/json/JSONObject.java": """
@@ -392,12 +403,27 @@ public class JSONObject {
                 map.put(m.group(1), m.group(2));
             }
         }
+        java.util.regex.Matcher mb = java.util.regex.Pattern.compile("\\"([^\\"]+)\\"\\\\s*:\\\\s*(true|false)").matcher(raw);
+        while (mb.find()) {
+            if (!map.containsKey(mb.group(1))) {
+                map.put(mb.group(1), Boolean.parseBoolean(mb.group(2)));
+            }
+        }
+        java.util.regex.Matcher mn = java.util.regex.Pattern.compile("\\"([^\\"]+)\\"\\\\s*:\\\\s*(-?[0-9]+)").matcher(raw);
+        while (mn.find()) {
+            if (!map.containsKey(mn.group(1))) {
+                try { map.put(mn.group(1), Long.parseLong(mn.group(2))); } catch (NumberFormatException ignored) {}
+            }
+        }
     }
     public JSONObject put(String k, Object v) { map.put(k, v); return this; }
+    public JSONObject optJSONObject(String k) { Object v = map.get(k); return v instanceof JSONObject ? (JSONObject) v : null; }
     public JSONArray optJSONArray(String k) { Object v = map.get(k); return v instanceof JSONArray ? (JSONArray) v : null; }
     public String optString(String k, String d) { Object v = map.get(k); return v != null ? v.toString() : d; }
     public int optInt(String k, int d) { Object v = map.get(k); return v instanceof Number ? ((Number) v).intValue() : d; }
     public long optLong(String k, long d) { Object v = map.get(k); return v instanceof Number ? ((Number) v).longValue() : d; }
+    public double optDouble(String k, double d) { Object v = map.get(k); return v instanceof Number ? ((Number) v).doubleValue() : d; }
+    public boolean optBoolean(String k, boolean d) { Object v = map.get(k); return v instanceof Boolean ? (Boolean) v : d; }
     public String toString(int indent) {
         StringBuilder sb = new StringBuilder("{");
         Object arr = map.get("mergedDlcs");
@@ -427,12 +453,34 @@ package com.xinna.steamux;
 import android.content.Context;
 import java.util.*;
 public class SteaMuxKeystoreVault {
+    public enum ReadStatus { FOUND, NOT_FOUND, LOCKED_OR_ERROR }
+    public static final class ReadResult {
+        public final ReadStatus status;
+        public final String value;
+        public ReadResult(ReadStatus status, String value) { this.status = status; this.value = value; }
+    }
     public static String activeSid = null;
     public static String switchTargetSid = null;
     public static int switchCountdown = -1;
-    private final Map<String, String> extras = new HashMap<>();
+    public static boolean simulateLocked = false;
+    public static boolean simulateWriteFail = false;
+    private static final Map<String, String> extras = new HashMap<>();
+    public static void resetTestVault() {
+        activeSid = null;
+        switchTargetSid = null;
+        switchCountdown = -1;
+        simulateLocked = false;
+        simulateWriteFail = false;
+        extras.clear();
+    }
     public SteaMuxKeystoreVault(Context ctx) {}
+    public ReadResult readSecretWithStatus(String k) {
+        if (simulateLocked) return new ReadResult(ReadStatus.LOCKED_OR_ERROR, null);
+        String v = getSecret(k);
+        return v != null ? new ReadResult(ReadStatus.FOUND, v) : new ReadResult(ReadStatus.NOT_FOUND, null);
+    }
     public String getSecret(String k) {
+        if (simulateLocked) return null;
         if ("steam_id64".equals(k)) {
             if (switchCountdown > 0) {
                 switchCountdown--;
@@ -444,13 +492,45 @@ public class SteaMuxKeystoreVault {
         }
         return extras.get(k);
     }
-    public void putSecret(String k, String v) {
+    public boolean putSecret(String k, String v) {
+        if (simulateWriteFail || simulateLocked) return false;
         if ("steam_id64".equals(k)) activeSid = v;
         else extras.put(k, v);
+        return true;
     }
-    public void removeSecret(String k) {
+    public boolean removeSecret(String k) {
         if ("steam_id64".equals(k)) activeSid = null;
         else extras.remove(k);
+        return true;
+    }
+}
+""",
+            "android/net/ConnectivityManager.java": """
+package android.net;
+public class ConnectivityManager {
+    public Network getActiveNetwork() { return null; }
+    public NetworkCapabilities getNetworkCapabilities(Network n) { return null; }
+}
+""",
+            "android/net/Network.java": """
+package android.net;
+public class Network {}
+""",
+            "android/net/NetworkCapabilities.java": """
+package android.net;
+public class NetworkCapabilities {
+    public static final int NET_CAPABILITY_INTERNET = 12;
+    public boolean hasCapability(int c) { return true; }
+}
+""",
+            "android/util/Base64.java": """
+package android.util;
+public class Base64 {
+    public static final int NO_WRAP = 2;
+    public static final int NO_PADDING = 1;
+    public static final int URL_SAFE = 8;
+    public static String encodeToString(byte[] input, int flags) {
+        return java.util.Base64.getEncoder().encodeToString(input);
     }
 }
 """,
@@ -1293,6 +1373,144 @@ public class AndroidFullRegressionRunner {
         testGuestClaimCollisionAndLegacyBackups(new File(root, "claim_rc4"));
         testConcurrentOverlapChangingProviderAndLargeRoundtrip(new File(root, "conc_rc4"));
         testSmapiDepsWrapperFlattenAndFailureRollback(new File(root, "smapi_rc8"));
+        testV102AuthPersistenceTokenRenewalAndModUx(new File(root, "v102_auth_mod"));
+    }
+
+    static String makeFakeJwt(String sub, long expEpochSeconds) {
+        String hdr = java.util.Base64.getUrlEncoder().withoutPadding()
+                .encodeToString("{\\"alg\\":\\"none\\"}".getBytes(StandardCharsets.UTF_8));
+        String pay = java.util.Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(("{\\"sub\\":\\"" + sub + "\\",\\"exp\\":" + expEpochSeconds + "}").getBytes(StandardCharsets.UTF_8));
+        return hdr + "." + pay + ".sig";
+    }
+
+    static void testV102AuthPersistenceTokenRenewalAndModUx(File base) throws Exception {
+        SteaMuxKeystoreVault.resetTestVault();
+        SteaMuxCatalogAndStore.clearSessionStateForTests();
+        SteaMuxNexusClient.clearSessionStateForTests();
+        Context ctx = new Context(new File(base, "auth_env"));
+        SteaMuxCatalogAndStore store = new SteaMuxCatalogAndStore(ctx);
+        SteaMuxNexusClient nexus = new SteaMuxNexusClient(ctx);
+
+        // 1. keepSignedIn = false -> SessionOnly in memory, cleared across cold restart
+        int modeSession = store.saveAuthenticatedSteamSession("76561198011112222", "alice_steam", "tok_init", "rt_init", false);
+        if (modeSession != SteaMuxCatalogAndStore.STEAM_AUTH_SESSION_ONLY
+                || !store.isSteamSignedIn()
+                || SteaMuxKeystoreVault.activeSid != null) {
+            throw new AssertionError("keepSignedIn=false wrote to persistent vault or wrong state!");
+        }
+        SteaMuxNexusClient.AccountStatus nxSession = nexus.saveValidatedCredentials("nx_session_key_1234", "AliceNexus", true, false);
+        if (nxSession.authState != SteaMuxNexusClient.AUTH_SESSION_ONLY || !nxSession.authorized) {
+            throw new AssertionError("Nexus keepSignedIn=false did not report AUTH_SESSION_ONLY!");
+        }
+        // Simulate cold restart clearing process memory
+        SteaMuxCatalogAndStore.clearSessionStateForTests();
+        SteaMuxNexusClient.clearSessionStateForTests();
+        if (store.isSteamSignedIn() || nexus.getAccountStatus().authorized) {
+            throw new AssertionError("SessionOnly credentials survived simulated cold restart!");
+        }
+
+        // 2. Keystore write failure -> honest fallback to SessionOnly (never silently claims persistent save!)
+        SteaMuxKeystoreVault.simulateWriteFail = true;
+        int fallbackMode = store.saveAuthenticatedSteamSession("76561198011112222", "alice_steam", "tok_fb", "rt_fb", true);
+        SteaMuxNexusClient.AccountStatus nxFallback = nexus.saveValidatedCredentials("nx_fb_key_1234", "AliceNexus", false, true);
+        SteaMuxKeystoreVault.simulateWriteFail = false;
+        if (fallbackMode != SteaMuxCatalogAndStore.STEAM_AUTH_SESSION_ONLY || !store.didSteamPersistenceFallback()
+                || nxFallback.authState != SteaMuxNexusClient.AUTH_SESSION_ONLY || !nxFallback.persistenceFallback) {
+            throw new AssertionError("Vault write failure did not fall back honestly to SessionOnly with warning flag!");
+        }
+        SteaMuxCatalogAndStore.clearSessionStateForTests();
+        SteaMuxNexusClient.clearSessionStateForTests();
+
+        // 3. keepSignedIn = true -> SavedPersistent + TemporarilyLocked same-instance unlock recovery + independent sign-out!
+        long nowSec = System.currentTimeMillis() / 1000L;
+        String expiredAccess = makeFakeJwt("76561198011112222", nowSec - 600L);
+        String validRefresh = makeFakeJwt("76561198011112222", nowSec + 86400L * 180L);
+        int savedMode = store.saveAuthenticatedSteamSession("76561198011112222", "alice_steam", expiredAccess, validRefresh, true);
+        SteaMuxNexusClient.AccountStatus nxSaved = nexus.saveValidatedCredentials("nx_persisted_key_9999", "AliceNexus", true, true);
+        if (savedMode != SteaMuxCatalogAndStore.STEAM_AUTH_SAVED_PERSISTENT || store.didSteamPersistenceFallback()
+                || nxSaved.authState != SteaMuxNexusClient.AUTH_SAVED_PERSISTENT || nxSaved.persistenceFallback) {
+            throw new AssertionError("Normal keepSignedIn=true did not persist cleanly!");
+        }
+
+        // Simulate device Keystore locked -> SAME store & nexus instances report TemporarilyLocked, then recover once unlocked!
+        SteaMuxKeystoreVault.simulateLocked = true;
+        if (store.getSteamAuthState() != SteaMuxCatalogAndStore.STEAM_AUTH_TEMPORARILY_LOCKED
+                || nexus.getAccountStatus().authState != SteaMuxNexusClient.AUTH_TEMPORARILY_LOCKED) {
+            throw new AssertionError("Locked Keystore did not report TEMPORARILY_LOCKED!");
+        }
+        SteaMuxKeystoreVault.simulateLocked = false;
+        if (store.getSteamAuthState() != SteaMuxCatalogAndStore.STEAM_AUTH_SAVED_PERSISTENT
+                || !store.isSteamSignedIn()
+                || nexus.getAccountStatus().authState != SteaMuxNexusClient.AUTH_SAVED_PERSISTENT
+                || !nexus.getAccountStatus().authorized) {
+            throw new AssertionError("Same-instance unlock recovery failed on Android!");
+        }
+
+        // 4. Real AccessToken renewal via GenerateAccessTokenForApp/v1/ + expired RefreshToken re-auth prompt
+        final String freshMintedAccess = makeFakeJwt("76561198011112222", nowSec + 3600L);
+        SteaMuxAndroidSteamAuth.setTransportOverrideForTests((method, urlStr, formBody) -> {
+            if (urlStr.contains("GenerateAccessTokenForApp")) {
+                return new SteaMuxAndroidSteamAuth.HttpResponse(200, 1, "{\\"access_token\\":\\"" + freshMintedAccess + "\\"}");
+            }
+            return new SteaMuxAndroidSteamAuth.HttpResponse(500, 2, "{}");
+        });
+        String renewed = store.ensureFreshSteamAccessToken();
+        if (!freshMintedAccess.equals(renewed)) {
+            throw new AssertionError("Expected renewed AccessToken, got: " + renewed);
+        }
+
+        // Independent sign-out: signing out Nexus must leave Steam signed in!
+        nexus.signOut();
+        if (nexus.getAccountStatus().authorized || !store.isSteamSignedIn()) {
+            throw new AssertionError("Nexus sign-out affected Steam session!");
+        }
+        nexus.saveValidatedCredentials("nx_persisted_key_9999", "AliceNexus", true, true);
+
+        // Expired/revoked RefreshToken (EResult 27 Expired) clears Steam tokens, keeps last account name, and leaves Nexus untouched!
+        String nearExpiredAccess = makeFakeJwt("76561198011112222", nowSec + 10L);
+        store.saveAuthenticatedSteamSession("76561198011112222", "alice_steam", nearExpiredAccess, validRefresh, true);
+        SteaMuxAndroidSteamAuth.setTransportOverrideForTests((method, urlStr, formBody) ->
+                new SteaMuxAndroidSteamAuth.HttpResponse(401, 27, "{}"));
+        String afterRevoke = store.ensureFreshSteamAccessToken();
+        SteaMuxAndroidSteamAuth.setTransportOverrideForTests(null);
+        if (afterRevoke != null || store.isSteamSignedIn() || !store.consumeSteamTokenExpiredFlag()
+                || !"alice_steam".equals(store.getLastSteamAccountName())
+                || !nexus.getAccountStatus().authorized) {
+            throw new AssertionError("Revoked Steam RefreshToken did not trigger clean re-auth or touched Nexus!");
+        }
+
+        // 5. Concise incomplete mod error ("模组包不完整，已保留旧版") & isModRecoveryPending == true while marker unreadable
+        int app = SteaMuxCatalogAndStore.APP_STARDEW;
+        Map<String, byte[]> goodMod = new LinkedHashMap<>();
+        goodMod.put("Good/manifest.json", "{\\"Name\\":\\"Good\\",\\"Version\\":\\"1.0.0\\",\\"UniqueID\\":\\"Good.Mod\\",\\"EntryDll\\":\\"g.dll\\"}".getBytes(StandardCharsets.UTF_8));
+        goodMod.put("Good/g.dll", new byte[]{0x4D, 0x5A, 1});
+        store.importModZipFile(app, makeZip(new File(base, "good.zip"), goodMod), null, 0);
+
+        Map<String, byte[]> badMod = new LinkedHashMap<>();
+        badMod.put("Good/manifest.json", "{\\"Name\\":\\"Good\\",\\"Version\\":\\"2.0.0\\",\\"UniqueID\\":\\"Good.Mod\\",\\"EntryDll\\":\\"missing.dll\\"}".getBytes(StandardCharsets.UTF_8));
+        String errMsg = "";
+        try {
+            store.importModZipFile(app, makeZip(new File(base, "bad_inc.zip"), badMod), null, 0);
+        } catch (IOException ex) {
+            errMsg = ex.getMessage();
+        }
+        if (errMsg == null || !errMsg.startsWith("模组包不完整，已保留旧版")) {
+            throw new AssertionError("Expected concise '模组包不完整，已保留旧版' error, got: " + errMsg);
+        }
+
+        File pendingMarker = new File(new File(store.gameRoot(app), "mods"), ".steamux-pending-tx.txt");
+        Files.writeString(pendingMarker.toPath(), "STATE=PENDING\\nBATCH=b1\\nCREATED=\\nUPGRADED=Good.Mod\\n");
+        if (pendingMarker.setReadable(false, false) && !pendingMarker.canRead()) {
+            try {
+                if (!store.isModRecoveryPending(app)) {
+                    throw new AssertionError("isModRecoveryPending returned false while pending tx marker was unreadable!");
+                }
+            } finally {
+                pendingMarker.setReadable(true, true);
+            }
+        }
+        System.out.println("v102_auth_persistence_renewal_and_mod_ux=PASS");
     }
 
     static void testSmapiDepsWrapperFlattenAndFailureRollback(File base) throws Exception {
@@ -1700,9 +1918,12 @@ public class AndroidFullRegressionRunner {
                 target.write_text(code.strip() + "\n", encoding="utf-8")
                 java_files.append(str(target))
 
-            copied_store = src_dir / "com" / "xinna" / "steamux" / "SteaMuxCatalogAndStore.java"
-            copied_store.write_text(store_src.read_text(encoding="utf-8"), encoding="utf-8")
-            java_files.append(str(copied_store))
+            auth_src = REPO_ROOT / "android" / "app" / "src" / "main" / "java" / "com" / "xinna" / "steamux" / "SteaMuxAndroidSteamAuth.java"
+            nexus_android_src = REPO_ROOT / "android" / "app" / "src" / "main" / "java" / "com" / "xinna" / "steamux" / "SteaMuxNexusClient.java"
+            for extra_src in (store_src, auth_src, nexus_android_src):
+                copied = src_dir / "com" / "xinna" / "steamux" / extra_src.name
+                copied.write_text(extra_src.read_text(encoding="utf-8"), encoding="utf-8")
+                java_files.append(str(copied))
 
             cproc = subprocess.run(
                 [javac_bin, "-encoding", "UTF-8", "-d", str(out_dir), *java_files],
@@ -1729,6 +1950,7 @@ public class AndroidFullRegressionRunner {
             self.assertIn("guest_claim_collision_and_legacy_backup=PASS", proc.stdout)
             self.assertIn("concurrent_provider_and_130m_roundtrip=PASS", proc.stdout)
             self.assertIn("smapi_deps_flatten_and_rollback=PASS", proc.stdout)
+            self.assertIn("v102_auth_persistence_renewal_and_mod_ux=PASS", proc.stdout)
 
     def test_08_ios_scoped_cloud_apply_and_10slot_oldest_restore(self) -> None:
         dotnet = shutil.which("dotnet") or "/home/zhangjiaen.cpfo/miniconda3/envs/mini_tk/bin/dotnet"
@@ -1859,6 +2081,7 @@ public class AndroidFullRegressionRunner {
                 extract_cs_member("public Dictionary<int, (bool Active, bool HasWarning)> ReadNexusModStates(uint appId)"),
                 extract_cs_member("public const string ModRecoveryPendingMessage"),
                 extract_cs_member("private enum ModSwapRecoveryStatus"),
+                extract_cs_member("public bool IsModRecoveryPending(uint appId)"),
                 extract_cs_member("public (bool Ok, string DisplayName) ImportModZip(uint appId, string archivePath)"),
                 extract_cs_member("public (bool Ok, string DisplayName) ImportModZip(uint appId, string archivePath, string? sourceOverride, int? nexusModId = null)"),
                 extract_cs_member("private const string PendingModTxFile"),
@@ -1889,10 +2112,24 @@ public class AndroidFullRegressionRunner {
             nexus_src = (base / "STS2Mobile.FullGame" / "SteaMuxNexusClient.cs").read_text(encoding="utf-8")
             (d / "SteaMuxNexusClient.cs").write_text(nexus_src, encoding="utf-8")
             (d / "NexusTestStubs.cs").write_text(
-                "using System;\n"
+                "using System;\nusing System.Collections.Generic;\n"
                 "namespace Godot { public readonly struct Callable { private readonly Action _a; public Callable(Action a) => _a = a; public static Callable From(Action a) => new(a); public void CallDeferred() => _a?.Invoke(); } }\n"
                 "namespace STS2Mobile.Platform {\n"
-                "    public sealed class AppleKeychain(string s) { private readonly string _s = s; public byte[]? Read(string k) => null; public void Write(string k, byte[] v) {} public void Delete(string k) {} }\n"
+                "    public enum KeychainReadStatus { Found = 0, NotFound = 1, TemporarilyLocked = 2 }\n"
+                "    public sealed class KeychainLockedException(string msg) : InvalidOperationException(msg);\n"
+                "    public sealed class AppleKeychain(string s) {\n"
+                "        private readonly string _s = s;\n"
+                "        public static readonly Dictionary<string, byte[]> Store = new();\n"
+                "        public static bool SimulateLocked;\n"
+                "        public static bool SimulateWriteNoOp;\n"
+                "        public (KeychainReadStatus Status, byte[]? Data) TryReadStatus(string k) {\n"
+                "            if (SimulateLocked) return (KeychainReadStatus.TemporarilyLocked, null);\n"
+                "            return Store.TryGetValue(_s + \":\" + k, out var b) ? (KeychainReadStatus.Found, b) : (KeychainReadStatus.NotFound, null);\n"
+                "        }\n"
+                "        public byte[]? Read(string k) { var r = TryReadStatus(k); if (r.Status == KeychainReadStatus.TemporarilyLocked) throw new KeychainLockedException(\"locked\"); return r.Data; }\n"
+                "        public void Write(string k, byte[] v) { if (SimulateLocked) throw new KeychainLockedException(\"locked\"); if (!SimulateWriteNoOp) Store[_s + \":\" + k] = v; }\n"
+                "        public void Delete(string k) { Store.Remove(_s + \":\" + k); }\n"
+                "    }\n"
                 "    public static class AppAbout { public static bool OpenNexusWebFlow(string u, string t) => false; public static string PollNexusWebFlowJson(bool consumeTerminal = false) => \"{\\\"state\\\":\\\"idle\\\"}\"; public static void CloseNexusWebFlow() {} }\n"
                 "}\n",
                 encoding="utf-8",
@@ -2697,6 +2934,7 @@ try
         }
         using (var exLock = new FileStream(dPending, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
         {
+            z7Ok &= dmgr.IsModRecoveryPending(413150u);
             _ = dmgr.ReadMods(413150u);
             z7Ok &= Directory.Exists(dRb) && File.Exists(Path.Combine(dRb, "config.json")) && File.Exists(dPending);
 
@@ -2760,6 +2998,32 @@ try
         wsHttp.Stop();
         z7Ok &= serverOk && ssoUser == "VerifiedSteaMuxUser" && ssoPrem
             && observedAuthUrl != null && observedAuthUrl.Contains("application=steamux", StringComparison.Ordinal);
+
+        // v1.0.2 Z9: iOS SteaMuxNexusClient KeepSignedIn states (SavedPersistent vs SessionOnly vs Write-NoOp Fallback vs TemporarilyLocked same-instance recovery)
+        AppleKeychain.Store.Clear();
+        AppleKeychain.SimulateLocked = false;
+        AppleKeychain.SimulateWriteNoOp = false;
+        var nxSess = new SteaMuxNexusClient();
+        z7Ok &= nxSess.SaveCredentials("nxKey_session_12345", "SessionUser", false, keepSignedIn: false) == SteaMuxNexusAuthState.SessionOnly
+            && nxSess.IsSignedIn && nxSess.IsSessionOnly && !nxSess.DidPersistenceFallbackToSessionOnly
+            && new SteaMuxNexusClient().AuthState == SteaMuxNexusAuthState.SignedOut;
+
+        AppleKeychain.SimulateWriteNoOp = true;
+        var nxNoOp = new SteaMuxNexusClient();
+        z7Ok &= nxNoOp.SaveCredentials("nxKey_noop_12345", "NoOpUser", false, keepSignedIn: true) == SteaMuxNexusAuthState.SessionOnly
+            && nxNoOp.DidPersistenceFallbackToSessionOnly;
+        AppleKeychain.SimulateWriteNoOp = false;
+
+        var nxPersist = new SteaMuxNexusClient();
+        z7Ok &= nxPersist.SaveCredentials("nxKey_persist_12345", "PersistUser", true, keepSignedIn: true) == SteaMuxNexusAuthState.SavedPersistent
+            && !nxPersist.DidPersistenceFallbackToSessionOnly;
+
+        AppleKeychain.SimulateLocked = true;
+        var nxLocked = new SteaMuxNexusClient();
+        z7Ok &= nxLocked.AuthState == SteaMuxNexusAuthState.TemporarilyLocked && !nxLocked.IsSignedIn;
+        AppleKeychain.SimulateLocked = false;
+        // Same instance MUST recover SavedPersistent automatically after Keychain unlocks!
+        z7Ok &= nxLocked.AuthState == SteaMuxNexusAuthState.SavedPersistent && nxLocked.IsSignedIn && nxLocked.UserName == "PersistUser" && nxLocked.IsPremium;
     }
     Console.WriteLine($"Z7 iOS SMAPI deps, wrapper flatten & failure rollback: {(z7Ok ? "PASS" : "FAIL")}");
     failed |= !z7Ok;
@@ -2915,12 +3179,13 @@ class Launcher {
     readonly GameInstaller _installer;
     readonly string ActiveGameFolder;
     readonly CancellationTokenSource _stop = new();
-    CancellationTokenSource? _attempt = null, _hallOp;
+    CancellationTokenSource? _attempt = null, _hallOp, _hallBrowseCts = null, _hallModDetailCts = null;
+    readonly HashSet<uint> _failedDownloadApps = [];
     uint? _hallDownloadingAppId;
     double _hallDownloadFraction;
     bool _hallDownloadCanPause = true, _hallSpireRollbackAvailable;
     string _hallDownloadTitle = "", _hallDownloadDetail = "", LauncherFolder = "launcher", NoGame = "no game", Damaged = "mount failed", Reopen = "reopen", HallAccountKey = "test";
-    string? _noGameReason, _tourSandboxUserRoot = null;
+    string? _noGameReason, _tourSandboxUserRoot = null, HallAccountName = "test_acct";
     bool _modsPrepared, _gameStarted = false;
     public Ui? _hall = new(); public Ui _view = new(), _warmup = new(), MultiGames = new();
     Ui _install = new(), _login = new();
@@ -2963,6 +3228,7 @@ class Ui {
     public void SetBusyOverlay(string? s) {}
     public void CloseSheet() {}
     public void OpenNotOwnedSheet(uint id) {}
+    public void OpenSteamLoginPromptSheet(uint? forAppId = null, string? prefillAccount = null) {}
     public void OpenInsufficientSpaceSheet(uint id, string t) { SpaceSheetOpened = true; }
     public void OpenQueryFailureRetrySheet(uint id, string t, Action retry, bool incompleteDownloadPending = false) {
         RetryOpened = true;
@@ -2995,6 +3261,9 @@ static class DeviceStorage { public static long Available; public static long Fr
 static class AppStorage { public static string FormatBytes(long n) => n + " bytes"; }
 static class SteamBuildsSeen { public static void Write(string p, Builds builds) {} }
 static class SteamApp { public const uint Id = 2868840; }
+sealed class SteamTokenUnavailableException(Exception? inner = null) : Exception("unavailable", inner);
+sealed class SteamLoginFailedException(object res, string msg) : Exception(msg) { public object Result => res; }
+static class SteamLoginSession { public static bool IsSessionExpiredOrRevoked(object _) => false; }
 class Builds { public BranchBuild? For(string s) => new(s, 100, 42); public BranchBuild? Normal => null; public BranchBuild? Beta => null; }
 public record BranchBuild(string Branch, uint BuildId, ulong ManifestId);
 record SteaMuxUpdatePlan(uint AppId, bool GameHasUpdate, BranchBuild? TargetGameBuild, List<Mod> ModUpdates, long EstimatedGameBytes = 96, bool IsEstimatedSize = true);

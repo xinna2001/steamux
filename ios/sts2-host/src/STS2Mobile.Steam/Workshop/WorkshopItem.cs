@@ -18,21 +18,65 @@ public sealed record WorkshopSnapshot(uint Timestamp, string MinBranch, string M
 /// <param name="Required">The items it needs, which Steam lists as its children.</param>
 /// <param name="Snapshots">Uploads its author marked for game branches; empty when every upload is for every branch.</param>
 /// <param name="Problem">Why it cannot be downloaded, or null.</param>
-public sealed record WorkshopItem(ulong Id, string Title, ulong Creator, string Summary, uint TimeUpdated, ulong Bytes, ulong Manifest,
-    IReadOnlyList<ulong> Required, IReadOnlyList<WorkshopSnapshot> Snapshots, string? Problem)
+public sealed record WorkshopItem(
+    ulong Id,
+    string Title,
+    ulong Creator,
+    string Summary,
+    uint TimeUpdated,
+    ulong Bytes,
+    ulong Manifest,
+    IReadOnlyList<ulong> Required,
+    IReadOnlyList<WorkshopSnapshot> Snapshots,
+    string? Problem,
+    string PreviewUrl = "",
+    string FullDescription = "",
+    uint Subscriptions = 0,
+    float VoteScore = 0f,
+    IReadOnlyList<string>? Tags = null,
+    string AuthorName = "")
 {
     // EWorkshopFileType: a community item, as opposed to a collection, guide, artwork or screenshot.
     private const uint CommunityItem = 0;
 
-    internal static WorkshopItem From(PublishedFileDetails details, uint appId)
+    public IReadOnlyList<string> TagList => Tags ?? [];
+
+    internal static WorkshopItem From(PublishedFileDetails details, uint appId, string authorName = "")
     {
         string title = string.IsNullOrWhiteSpace(details.title) ? "Workshop item " + details.publishedfileid : details.title.Trim();
         var snapshots = details.author_snapshots.Select(snapshot =>
             new WorkshopSnapshot(snapshot.timestamp, snapshot.game_branch_min ?? "", snapshot.game_branch_max ?? "", snapshot.manifestid)).ToList();
         var required = details.children.Where(child => child.file_type == CommunityItem).OrderBy(child => child.sortorder)
             .Select(child => child.publishedfileid).Distinct().ToList();
-        return new WorkshopItem(details.publishedfileid, title, details.creator, details.short_description?.Trim() ?? "", details.time_updated, details.file_size,
-            details.hcontent_file, required, snapshots, ProblemWith(details, title, appId, snapshots));
+        string shortDesc = details.short_description?.Trim() ?? "";
+        string fullDesc = !string.IsNullOrWhiteSpace(details.file_description) ? details.file_description.Trim() : shortDesc;
+        string summary = shortDesc.Length > 0 ? shortDesc : fullDesc;
+        string previewUrl = details.preview_url?.Trim() ?? "";
+        uint subs = details.subscriptions > 0 ? details.subscriptions : details.lifetime_subscriptions;
+        float voteScore = details.vote_data?.score ?? 0f;
+        var tags = details.tags
+            .Select(t => !string.IsNullOrWhiteSpace(t.display_name) ? t.display_name.Trim() : (t.tag?.Trim() ?? ""))
+            .Where(s => s.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        return new WorkshopItem(
+            details.publishedfileid,
+            title,
+            details.creator,
+            summary,
+            details.time_updated,
+            details.file_size,
+            details.hcontent_file,
+            required,
+            snapshots,
+            ProblemWith(details, title, appId, snapshots),
+            PreviewUrl: previewUrl,
+            FullDescription: fullDesc,
+            Subscriptions: subs,
+            VoteScore: voteScore,
+            Tags: tags,
+            AuthorName: authorName);
     }
 
     private static string? ProblemWith(PublishedFileDetails details, string title, uint appId, List<WorkshopSnapshot> snapshots)

@@ -275,6 +275,15 @@ def main() -> int:
         adb_shell("input keyevent 4", check=False)
     time.sleep(0.7)
 
+    # Capture STS2 Workshop Browse with multi-dimensional sort chips, avatars & pagination + Stardew Nexus Mods!
+    adb_shell("am broadcast -n com.xinna.steamux/.SteaMuxAdbTourReceiver --es op open_workshop_preview", check=False, timeout=15.0)
+    time.sleep(1.0)
+    shots.append(screencap(out_dir / "android-10b-sts2-workshop-mods.png"))
+    adb_shell("input keyevent 4", check=False)
+    time.sleep(0.6)
+    adb_shell("input keyevent 4", check=False)
+    time.sleep(0.6)
+
     # Capture Stardew Valley Uninstalled Detail (no 一键更新) + Direct Nexus Mods Search List!
     tap_by_label(["游戏库"], prefer_bottom=True)
     time.sleep(0.9)

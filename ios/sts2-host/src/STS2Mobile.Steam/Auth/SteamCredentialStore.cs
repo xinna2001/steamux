@@ -22,6 +22,7 @@ public sealed class SteamCredentialStore
     private readonly object _tokenGate = new();
     private SteamProfile? _profile;
     private string? _token;
+    private bool _temporarilyLocked;
 
     public SteamCredentialStore(string dataDirectory, ISecureStorage secure, ITokenVault vault, ILogger logger)
         : this(dataDirectory, secure, vault, logger, WriteAtomically)
@@ -39,9 +40,31 @@ public sealed class SteamCredentialStore
         _writeAtomically = writeAtomically;
     }
 
+    private void RetryLoadIfTemporarilyLocked()
+    {
+        if (_temporarilyLocked && _profile == null)
+            Load();
+    }
+
+    public bool IsTemporarilyLocked
+    {
+        get
+        {
+            RetryLoadIfTemporarilyLocked();
+            return _temporarilyLocked && _profile == null;
+        }
+    }
+
     public string? AccountName => HasCredentials ? _profile!.AccountName : null;
 
-    public bool HasCredentials => _profile?.AccountName != null && (_token != null || File.Exists(_tokenPath));
+    public bool HasCredentials
+    {
+        get
+        {
+            RetryLoadIfTemporarilyLocked();
+            return _profile?.AccountName != null && (_token != null || File.Exists(_tokenPath));
+        }
+    }
 
     /// <summary>The account's Steam ID, kept only once Steam has confirmed this sign-in owns the game; null before then.</summary>
     public ulong? SteamId => HasCredentials && _profile!.SteamId is > 0 ? _profile.SteamId : null;
@@ -59,20 +82,43 @@ public sealed class SteamCredentialStore
     public bool OwnershipConfirmed => SteamId != null;
 
     /// <summary>The player's choice that reading the token asks for Face ID, Touch ID or the passcode. On unless they turned it off.</summary>
-    public bool LockToken => _profile?.LockToken ?? true;
+    public bool LockToken
+    {
+        get
+        {
+            RetryLoadIfTemporarilyLocked();
+            return _profile?.LockToken ?? true;
+        }
+    }
 
     /// <summary>Whether reading the stored token does ask: false when the player turned it off or the device has no passcode.</summary>
-    public bool TokenLocked => _profile?.TokenLocked ?? false;
+    public bool TokenLocked
+    {
+        get
+        {
+            RetryLoadIfTemporarilyLocked();
+            return _profile?.TokenLocked ?? false;
+        }
+    }
+
+    public bool HasExplicitLockPreference => _profile?.LockToken != null;
 
     public void Load()
     {
+        _temporarilyLocked = false;
         try
         {
             if (File.Exists(_profilePath)) _profile = ReadProfile();
             else if (File.Exists(_legacyPath)) Migrate();
         }
-        // The Keychain reports its own failures as InvalidOperationException.
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
+        catch (InvalidOperationException error)
+        {
+            // Keychain temporarily locked (e.g. device locked before unlock): keep encrypted files untouched and retry on next access!
+            _logger.Warn(Tag, "Stored credentials temporarily locked in Keychain", error);
+            _profile = null;
+            _temporarilyLocked = File.Exists(_profilePath) || File.Exists(_legacyPath);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
         {
             _logger.Warn(Tag, "Stored credentials could not be read", error);
             _profile = null;
@@ -134,7 +180,12 @@ public sealed class SteamCredentialStore
     {
         lock (_tokenGate)
         {
-            if (!HasCredentials) return null;
+            if (!HasCredentials)
+            {
+                if (_temporarilyLocked)
+                    throw new SteamTokenUnavailableException(new InvalidOperationException("Steam credentials are temporarily locked."));
+                return null;
+            }
             string? token;
             try
             {
@@ -166,16 +217,21 @@ public sealed class SteamCredentialStore
     }
 
     /// <summary>
-    /// Replaces the stored sign-in, keeping the player's choice about locking the token. A new sign-in has not been checked for the game
-    /// yet, so no Steam ID is kept with it. False, with nothing stored, when it could not be encrypted or written.
+    /// Replaces the stored sign-in, keeping the player's choice about locking the token (unless <paramref name="lockTokenOverride"/> is provided).
+    /// A new sign-in has not been checked for the game yet, so no Steam ID is kept with it. False, with nothing stored, when it could not be encrypted or written.
     /// </summary>
-    public bool Save(string accountName, string refreshToken)
+    public bool Save(string accountName, string refreshToken) => Save(accountName, refreshToken, lockTokenOverride: null);
+
+    public bool Save(string accountName, string refreshToken, bool? lockTokenOverride)
     {
-        var profile = new SteamProfile { AccountName = accountName, LockToken = _profile?.LockToken };
+        RetryLoadIfTemporarilyLocked();
+        if (_temporarilyLocked) return false;
+        var profile = new SteamProfile { AccountName = accountName, LockToken = lockTokenOverride ?? _profile?.LockToken };
         if (SealToken(refreshToken, profile) is { } sealedProfile && WriteProfile(sealedProfile))
         {
             File.Delete(_legacyPath);
             _profile = sealedProfile;
+            _temporarilyLocked = false;
             lock (_tokenGate) _token = refreshToken;
             return true;
         }
@@ -244,13 +300,14 @@ public sealed class SteamCredentialStore
     /// Records the authenticated Steam ID of the signed-in account without marking Slay the Spire 2 ownership confirmed,
     /// ensuring other games' per-account save/backup directories stay bound to the stable Steam ID across cold restarts.
     /// </summary>
-    public bool RecordAccountIdentity(ulong steamId)
+    public bool RecordAccountIdentity(ulong steamId, string? personaName = null)
     {
         if (!HasCredentials) throw new InvalidOperationException("No stored sign-in to record identity for.");
         if (steamId == 0) throw new ArgumentException("Authenticated Steam ID required.", nameof(steamId));
         var current = _profile!;
-        if (current.AccountSteamId == steamId) return true;
-        _profile = current with { AccountSteamId = steamId };
+        string? name = !string.IsNullOrWhiteSpace(personaName) ? personaName : current.PersonaName;
+        if (current.AccountSteamId == steamId && current.PersonaName == name) return true;
+        _profile = current with { AccountSteamId = steamId, PersonaName = name };
         return WriteProfile(_profile);
     }
 
@@ -332,6 +389,7 @@ public sealed class SteamCredentialStore
     public bool Delete()
     {
         _profile = null;
+        _temporarilyLocked = false;
         DropRefreshToken();
         bool profileFileGone = TryDelete(_profilePath) & TryDelete(_legacyPath);
         bool tokenFileGone = TryDelete(_tokenPath);

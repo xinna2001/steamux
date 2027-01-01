@@ -1,7 +1,7 @@
 apply plugin: 'com.android.application'
 
-def steamuxVersionName = (System.getenv("STEAMUX_VERSION") ?: "1.0.1").trim()
-def steamuxVersionCode = (System.getenv("STEAMUX_VERSION_CODE") ?: "10001900").trim().toInteger()
+def steamuxVersionName = (System.getenv("STEAMUX_VERSION") ?: "1.0.2").trim()
+def steamuxVersionCode = (System.getenv("STEAMUX_VERSION_CODE") ?: "10002900").trim().toInteger()
 
 android {
     namespace "com.xinna.steamux"

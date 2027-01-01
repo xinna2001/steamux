@@ -34,6 +34,31 @@ public final class SteaMuxNexusClient {
     private static final String GRAPHQL_V2_URL = "https://api.nexusmods.com/v2/graphql";
     private static final String API_V1_BASE = "https://api.nexusmods.com/v1";
 
+    public static final int AUTH_SIGNED_OUT = 0;
+    public static final int AUTH_SAVED_PERSISTENT = 1;
+    public static final int AUTH_SESSION_ONLY = 2;
+    public static final int AUTH_TEMPORARILY_LOCKED = 3;
+
+    public static final int SORT_ENDORSEMENTS = 0;
+    public static final int SORT_DOWNLOADS = 1;
+    public static final int SORT_NEWEST = 2;
+    public static final int SORT_LAST_UPDATED = 3;
+
+    private static final Object SESSION_LOCK = new Object();
+    private static String sessionOnlyApiKey = null;
+    private static String sessionOnlyUserName = null;
+    private static boolean sessionOnlyIsPremium = false;
+    private static boolean persistenceFallbackWarning = false;
+
+    public static void clearSessionStateForTests() {
+        synchronized (SESSION_LOCK) {
+            sessionOnlyApiKey = null;
+            sessionOnlyUserName = null;
+            sessionOnlyIsPremium = false;
+            persistenceFallbackWarning = false;
+        }
+    }
+
     public static final class NexusModEntry {
         public final int modId;
         public final String name;
@@ -41,14 +66,37 @@ public final class SteaMuxNexusClient {
         public final String version;
         public final long downloads;
         public final String domainName;
+        public final long endorsements;
+        public final String pictureUrl;
+        public final String author;
+        public final long updatedEpochSeconds;
 
         public NexusModEntry(int modId, String name, String summary, String version, long downloads, String domainName) {
+            this(modId, name, summary, version, downloads, domainName, 0L, "", "", 0L);
+        }
+
+        public NexusModEntry(
+                int modId,
+                String name,
+                String summary,
+                String version,
+                long downloads,
+                String domainName,
+                long endorsements,
+                String pictureUrl,
+                String author,
+                long updatedEpochSeconds
+        ) {
             this.modId = modId;
             this.name = name;
             this.summary = summary;
             this.version = version;
             this.downloads = downloads;
             this.domainName = domainName;
+            this.endorsements = endorsements;
+            this.pictureUrl = pictureUrl != null ? pictureUrl : "";
+            this.author = author != null ? author : "";
+            this.updatedEpochSeconds = updatedEpochSeconds;
         }
 
         public String pageUrl() {
@@ -56,15 +104,35 @@ public final class SteaMuxNexusClient {
         }
     }
 
+    public static final class NexusSearchPage {
+        public final int totalCount;
+        public final int offset;
+        public final List<NexusModEntry> items;
+
+        public NexusSearchPage(int totalCount, int offset, List<NexusModEntry> items) {
+            this.totalCount = totalCount;
+            this.offset = offset;
+            this.items = items != null ? items : Collections.<NexusModEntry>emptyList();
+        }
+    }
+
     public static final class AccountStatus {
         public final boolean authorized;
         public final String userName;
         public final boolean isPremium;
+        public final int authState;
+        public final boolean persistenceFallback;
 
         public AccountStatus(boolean authorized, String userName, boolean isPremium) {
+            this(authorized, userName, isPremium, authorized ? AUTH_SAVED_PERSISTENT : AUTH_SIGNED_OUT, false);
+        }
+
+        public AccountStatus(boolean authorized, String userName, boolean isPremium, int authState, boolean persistenceFallback) {
             this.authorized = authorized;
             this.userName = userName;
             this.isPremium = isPremium;
+            this.authState = authState;
+            this.persistenceFallback = persistenceFallback;
         }
     }
 
@@ -94,19 +162,101 @@ public final class SteaMuxNexusClient {
     }
 
     public AccountStatus getAccountStatus() {
-        String key = vault.getSecret("nexus_api_key");
+        synchronized (SESSION_LOCK) {
+            if (sessionOnlyApiKey != null && !sessionOnlyApiKey.trim().isEmpty()) {
+                String sUser = (sessionOnlyUserName != null && !sessionOnlyUserName.isEmpty())
+                        ? sessionOnlyUserName
+                        : "Nexus 用户";
+                return new AccountStatus(true, sUser, sessionOnlyIsPremium, AUTH_SESSION_ONLY, persistenceFallbackWarning);
+            }
+        }
+        SteaMuxKeystoreVault.ReadResult res = vault.readSecretWithStatus("nexus_api_key");
         String user = prefs.getString("nexus_user_name", "");
         boolean prem = prefs.getBoolean("nexus_is_premium", false);
-        boolean ok = key != null && !key.trim().isEmpty();
-        return new AccountStatus(ok, (user != null && !user.isEmpty()) ? user : "已绑定", prem);
+        if (res.status == SteaMuxKeystoreVault.ReadStatus.LOCKED_OR_ERROR) {
+            return new AccountStatus(
+                    false,
+                    (user != null && !user.isEmpty()) ? user : "钥匙串待解锁",
+                    prem,
+                    AUTH_TEMPORARILY_LOCKED,
+                    false);
+        }
+        boolean ok = res.status == SteaMuxKeystoreVault.ReadStatus.FOUND
+                && res.value != null && !res.value.trim().isEmpty();
+        return new AccountStatus(
+                ok,
+                (user != null && !user.isEmpty()) ? user : (ok ? "已绑定" : ""),
+                prem,
+                ok ? AUTH_SAVED_PERSISTENT : AUTH_SIGNED_OUT,
+                false);
+    }
+
+    private String getEffectiveApiKey() {
+        synchronized (SESSION_LOCK) {
+            if (sessionOnlyApiKey != null && !sessionOnlyApiKey.trim().isEmpty()) {
+                return sessionOnlyApiKey;
+            }
+        }
+        return vault.getSecret("nexus_api_key");
     }
 
     public void signOut() {
+        synchronized (SESSION_LOCK) {
+            sessionOnlyApiKey = null;
+            sessionOnlyUserName = null;
+            sessionOnlyIsPremium = false;
+            persistenceFallbackWarning = false;
+        }
         vault.removeSecret("nexus_api_key");
-        prefs.edit().remove("nexus_user_name").remove("nexus_is_premium").apply();
+        prefs.edit().remove("nexus_user_name").remove("nexus_is_premium").commit();
+    }
+
+    public AccountStatus saveValidatedCredentials(String rawKey, String userName, boolean isPremium, boolean keepSignedIn) {
+        String key = rawKey != null ? rawKey.trim() : "";
+        String cleanUser = (userName != null && !userName.trim().isEmpty()) ? userName.trim() : "Nexus 用户";
+        if (!keepSignedIn) {
+            vault.removeSecret("nexus_api_key");
+            prefs.edit().remove("nexus_user_name").remove("nexus_is_premium").commit();
+            synchronized (SESSION_LOCK) {
+                sessionOnlyApiKey = key;
+                sessionOnlyUserName = cleanUser;
+                sessionOnlyIsPremium = isPremium;
+                persistenceFallbackWarning = false;
+            }
+            return new AccountStatus(true, cleanUser, isPremium, AUTH_SESSION_ONLY, false);
+        }
+
+        boolean persisted = vault.putSecret("nexus_api_key", key);
+        if (!persisted) {
+            // Never silently claim persistent binding when Keystore write fails: fall back honestly to SessionOnly!
+            vault.removeSecret("nexus_api_key");
+            synchronized (SESSION_LOCK) {
+                sessionOnlyApiKey = key;
+                sessionOnlyUserName = cleanUser;
+                sessionOnlyIsPremium = isPremium;
+                persistenceFallbackWarning = true;
+            }
+            return new AccountStatus(true, cleanUser, isPremium, AUTH_SESSION_ONLY, true);
+        }
+
+        prefs.edit()
+                .putString("nexus_user_name", cleanUser)
+                .putBoolean("nexus_is_premium", isPremium)
+                .commit();
+        synchronized (SESSION_LOCK) {
+            sessionOnlyApiKey = null;
+            sessionOnlyUserName = null;
+            sessionOnlyIsPremium = false;
+            persistenceFallbackWarning = false;
+        }
+        return new AccountStatus(true, cleanUser, isPremium, AUTH_SAVED_PERSISTENT, false);
     }
 
     public AccountStatus validateAndSaveApiKey(String rawKey) throws Exception {
+        return validateAndSaveApiKey(rawKey, true);
+    }
+
+    public AccountStatus validateAndSaveApiKey(String rawKey, boolean keepSignedIn) throws Exception {
         String key = rawKey != null ? rawKey.trim() : "";
         if (key.isEmpty()) {
             throw new java.io.IOException("请输入有效的 Nexus Mods API Key");
@@ -122,8 +272,8 @@ public final class SteaMuxNexusClient {
             conn.setRequestProperty("apikey", key);
             conn.setRequestProperty("Accept", "application/json");
             conn.setRequestProperty("Application-Name", "SteaMux");
-            conn.setRequestProperty("Application-Version", "1.0.1");
-            conn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.1");
+            conn.setRequestProperty("Application-Version", "1.0.2");
+            conn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.2");
             int code = conn.getResponseCode();
             if (code == 401 || code == 403) {
                 throw new java.io.IOException("API Key 无效或已失效，请重新复制");
@@ -134,12 +284,7 @@ public final class SteaMuxNexusClient {
             JSONObject obj = new JSONObject(readUtf8Bounded(conn.getInputStream(), 65536));
             String name = obj.optString("name", "Nexus 用户").trim();
             boolean isPrem = obj.optBoolean("is_premium", false);
-            vault.putSecret("nexus_api_key", key);
-            prefs.edit()
-                    .putString("nexus_user_name", name)
-                    .putBoolean("nexus_is_premium", isPrem)
-                    .apply();
-            return new AccountStatus(true, name, isPrem);
+            return saveValidatedCredentials(key, name, isPrem, keepSignedIn);
         } finally {
             if (conn != null) conn.disconnect();
         }
@@ -150,26 +295,57 @@ public final class SteaMuxNexusClient {
      * Throws IOException with clean Chinese message when offline.
      */
     public List<NexusModEntry> searchMods(int appId, String rawQuery) throws Exception {
+        return searchModsPage(appId, rawQuery, SORT_ENDORSEMENTS, 0, 24).items;
+    }
+
+    public NexusSearchPage searchModsPage(int appId, String rawQuery, int sortMode, int offset, int count) throws Exception {
         if (!SteaMuxAndroidSteamAuth.hasActiveNetwork(appContext)) {
             throw new java.io.IOException("连不上 Nexus Mods，请检查网络");
         }
         String domain = domainForApp(appId);
         String q = rawQuery != null ? rawQuery.trim() : "";
+        int safeOffset = Math.max(0, offset);
+        int safeCount = Math.max(1, Math.min(40, count));
 
         JSONObject filter = new JSONObject();
         JSONArray domArr = new JSONArray();
         domArr.put(new JSONObject().put("value", domain).put("op", "EQUALS"));
-        filter.put(" gameDomainName".trim(), domArr);
+        filter.put("gameDomainName", domArr);
         if (!q.isEmpty()) {
             JSONArray nameArr = new JSONArray();
             nameArr.put(new JSONObject().put("value", q).put("op", "WILDCARD"));
             filter.put("name", nameArr);
         }
 
-        String gql = "query($filter: ModsFilter!) { mods(filter: $filter, sort: [{ downloads: { direction: DESC } }], count: 20) { nodes { modId name summary version downloads } } }";
+        String sortField;
+        switch (sortMode) {
+            case SORT_DOWNLOADS:
+                sortField = "downloads";
+                break;
+            case SORT_NEWEST:
+                sortField = "createdAt";
+                break;
+            case SORT_LAST_UPDATED:
+                sortField = "updatedAt";
+                break;
+            default:
+                sortField = "endorsements";
+                break;
+        }
+        JSONArray sortArr = new JSONArray();
+        sortArr.put(new JSONObject().put(sortField, new JSONObject().put("direction", "DESC")));
+
+        String gql = "query($filter: ModsFilter!, $sort: [ModsSort!], $offset: Int, $count: Int) { "
+                + "mods(filter: $filter, sort: $sort, offset: $offset, count: $count) { "
+                + "totalCount nodes { modId name summary version downloads endorsements pictureUrl thumbnailUrl updatedAt uploader { name } } } }";
+        JSONObject vars = new JSONObject()
+                .put("filter", filter)
+                .put("sort", sortArr)
+                .put("offset", safeOffset)
+                .put("count", safeCount);
         JSONObject payload = new JSONObject();
         payload.put("query", gql);
-        payload.put("variables", new JSONObject().put("filter", filter));
+        payload.put("variables", vars);
 
         HttpURLConnection conn = null;
         try {
@@ -181,8 +357,12 @@ public final class SteaMuxNexusClient {
             conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
             conn.setRequestProperty("Accept", "application/json");
             conn.setRequestProperty("Application-Name", "SteaMux");
-            conn.setRequestProperty("Application-Version", "1.0.1");
-            conn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.1");
+            conn.setRequestProperty("Application-Version", "1.0.2");
+            conn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.2");
+            String apiKey = getEffectiveApiKey();
+            if (apiKey != null && !apiKey.trim().isEmpty()) {
+                conn.setRequestProperty("apikey", apiKey.trim());
+            }
             byte[] bodyBytes = payload.toString().getBytes(StandardCharsets.UTF_8);
             try (OutputStream os = conn.getOutputStream()) {
                 os.write(bodyBytes);
@@ -191,11 +371,12 @@ public final class SteaMuxNexusClient {
             if (code != 200) {
                 throw new java.io.IOException("连不上 Nexus Mods，请检查网络");
             }
-            JSONObject root = new JSONObject(readUtf8Bounded(conn.getInputStream(), 512 * 1024));
+            JSONObject root = new JSONObject(readUtf8Bounded(conn.getInputStream(), 768 * 1024));
             JSONObject data = root.optJSONObject("data");
             JSONObject mods = data != null ? data.optJSONObject("mods") : null;
+            int totalCount = mods != null ? mods.optInt("totalCount", 0) : 0;
             JSONArray nodes = mods != null ? mods.optJSONArray("nodes") : null;
-            if (nodes == null) return Collections.emptyList();
+            if (nodes == null) return new NexusSearchPage(0, safeOffset, Collections.<NexusModEntry>emptyList());
 
             List<NexusModEntry> list = new ArrayList<>();
             for (int i = 0; i < nodes.length(); i++) {
@@ -210,9 +391,19 @@ public final class SteaMuxNexusClient {
                 String sum = n.optString("summary", "").replaceAll("\\s+", " ").trim();
                 String ver = n.optString("version", "1.0.0").trim();
                 long dl = n.optLong("downloads", 0L);
-                list.add(new NexusModEntry(mid, nm, sum, ver, dl, domain));
+                long end = n.optLong("endorsements", 0L);
+                String thumb = n.optString("thumbnailUrl", "").trim();
+                if (thumb.isEmpty()) thumb = n.optString("pictureUrl", "").trim();
+                JSONObject uploader = n.optJSONObject("uploader");
+                String author = uploader != null ? uploader.optString("name", "").trim() : "";
+                long updatedEpoch = 0L;
+                String ua = n.optString("updatedAt", "").trim();
+                if (!ua.isEmpty()) {
+                    try { updatedEpoch = java.time.Instant.parse(ua).getEpochSecond(); } catch (Throwable ignored) {}
+                }
+                list.add(new NexusModEntry(mid, nm, sum, ver, dl, domain, end, thumb, author, updatedEpoch));
             }
-            return list;
+            return new NexusSearchPage(Math.max(totalCount, safeOffset + list.size()), safeOffset, list);
         } finally {
             if (conn != null) conn.disconnect();
         }
@@ -224,7 +415,7 @@ public final class SteaMuxNexusClient {
      * 2) An nxm://<domain>/mods/<modId>/files/<fileId>?key=...&expires=... link was captured!
      */
     public File downloadViaNexusApiIfPossible(int appId, int modId, Uri optionalNxmUri) throws Exception {
-        String apiKey = vault.getSecret("nexus_api_key");
+        String apiKey = getEffectiveApiKey();
         if (apiKey == null || apiKey.trim().isEmpty()) {
             return null;
         }
@@ -292,7 +483,7 @@ public final class SteaMuxNexusClient {
             conn.setInstanceFollowRedirects(false);
             conn.setConnectTimeout(10000);
             conn.setReadTimeout(25000);
-            conn.setRequestProperty("User-Agent", (userAgent != null && !userAgent.isEmpty()) ? userAgent : "SteaMux-Android/1.0.1");
+            conn.setRequestProperty("User-Agent", (userAgent != null && !userAgent.isEmpty()) ? userAgent : "SteaMux-Android/1.0.2");
             if (cookieHeader != null && !cookieHeader.isEmpty()) {
                 conn.setRequestProperty("Cookie", cookieHeader);
             }

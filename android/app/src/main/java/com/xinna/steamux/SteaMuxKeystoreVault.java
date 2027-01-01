@@ -25,16 +25,31 @@ public final class SteaMuxKeystoreVault {
     private static final String PREFS_NAME = "steamux_encrypted_vault_v1";
     private static final int GCM_TAG_BITS = 128;
 
+    public enum ReadStatus {
+        FOUND,
+        NOT_FOUND,
+        LOCKED_OR_ERROR
+    }
+
+    public static final class ReadResult {
+        public final ReadStatus status;
+        public final String value;
+
+        public ReadResult(ReadStatus status, String value) {
+            this.status = status;
+            this.value = value;
+        }
+    }
+
     private final SharedPreferences prefs;
 
     public SteaMuxKeystoreVault(Context context) {
         this.prefs = context.getApplicationContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
     }
 
-    public void putSecret(String key, String plaintext) {
+    public boolean putSecret(String key, String plaintext) {
         if (plaintext == null || plaintext.isEmpty()) {
-            removeSecret(key);
-            return;
+            return removeSecret(key);
         }
         try {
             SecretKey secretKey = getOrCreateSecretKey();
@@ -43,16 +58,24 @@ public final class SteaMuxKeystoreVault {
             byte[] iv = cipher.getIV();
             byte[] ciphertext = cipher.doFinal(plaintext.getBytes(StandardCharsets.UTF_8));
             String encoded = Base64.getEncoder().encodeToString(iv) + ":" + Base64.getEncoder().encodeToString(ciphertext);
-            prefs.edit().putString(key, encoded).apply();
+            if (!prefs.edit().putString(key, encoded).commit()) {
+                return false;
+            }
+            ReadResult verify = readSecretWithStatus(key);
+            return verify.status == ReadStatus.FOUND && plaintext.equals(verify.value);
         } catch (Exception ignored) {
-            // Never fall back to storing unencrypted tokens
+            // Never fall back to storing unencrypted tokens or silently claiming persistent save
+            return false;
         }
     }
 
-    public String getSecret(String key) {
+    public ReadResult readSecretWithStatus(String key) {
         String raw = prefs.getString(key, null);
-        if (raw == null || !raw.contains(":")) {
-            return null;
+        if (raw == null || raw.isEmpty()) {
+            return new ReadResult(ReadStatus.NOT_FOUND, null);
+        }
+        if (!raw.contains(":")) {
+            return new ReadResult(ReadStatus.LOCKED_OR_ERROR, null);
         }
         try {
             String[] parts = raw.split(":", 2);
@@ -62,14 +85,20 @@ public final class SteaMuxKeystoreVault {
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.DECRYPT_MODE, secretKey, new GCMParameterSpec(GCM_TAG_BITS, iv));
             byte[] plain = cipher.doFinal(ciphertext);
-            return new String(plain, StandardCharsets.UTF_8);
+            return new ReadResult(ReadStatus.FOUND, new String(plain, StandardCharsets.UTF_8));
         } catch (Exception e) {
-            return null;
+            // Preserve ciphertext on temporary Keystore lock/error; never delete stored secret on transient lock!
+            return new ReadResult(ReadStatus.LOCKED_OR_ERROR, null);
         }
     }
 
-    public void removeSecret(String key) {
-        prefs.edit().remove(key).apply();
+    public String getSecret(String key) {
+        ReadResult res = readSecretWithStatus(key);
+        return res.status == ReadStatus.FOUND ? res.value : null;
+    }
+
+    public boolean removeSecret(String key) {
+        return prefs.edit().remove(key).commit();
     }
 
     private SecretKey getOrCreateSecretKey() throws Exception {

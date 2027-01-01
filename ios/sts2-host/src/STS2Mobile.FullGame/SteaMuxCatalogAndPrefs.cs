@@ -214,7 +214,7 @@ public sealed class SteaMuxSelfUpdater
 
     public string State { get; private set; } = "idle";
     public bool HasUpdate { get; private set; }
-    public string CurrentVersion { get; private set; } = AppAbout.Version()?.Version ?? "1.0.1";
+    public string CurrentVersion { get; private set; } = AppAbout.Version()?.Version ?? "1.0.2";
     public string LatestVersion { get; private set; } = "";
     public string ReleaseTag { get; private set; } = "";
     public string RouteLabel { get; private set; } = "待检测（优先 CNB 国内源）";
@@ -457,14 +457,185 @@ public sealed class SteaMuxArtCache
                 _inflight.Remove(key);
                 if (bytes != null)
                 {
-                    var img = new Image();
-                    if (img.LoadJpgFromBuffer(bytes) == Error.Ok)
+                    var tex = DecodeTextureFromBytes(bytes, maxDimension: 0);
+                    if (tex != null)
                     {
-                        _memory[key] = ImageTexture.CreateFromImage(img);
+                        _memory[key] = tex;
                         onLoaded();
                     }
                 }
             }).CallDeferred();
+        }
+    }
+
+    public Texture2D? TryGetOrFetchPreviewUrl(string? rawUrl, Action onLoaded)
+    {
+        if (string.IsNullOrWhiteSpace(rawUrl)) return null;
+        string trimmed = rawUrl.Trim();
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) ||
+            uri.Scheme != "https" ||
+            uri.Port != 443 ||
+            !string.IsNullOrEmpty(uri.UserInfo) ||
+            !string.IsNullOrEmpty(uri.Fragment))
+        {
+            return null;
+        }
+
+        bool isSteamAllowed = SteamNetworkPolicy.IsAllowed(uri) || SteamNetworkPolicy.IsCloudStorage(uri);
+        bool isNexusAllowed = !isSteamAllowed && SteaMuxNexusClient.IsAllowedNexusHost(uri.IdnHost);
+        if (!isSteamAllowed && !isNexusAllowed)
+            return null;
+
+        string hashHex = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(trimmed))).ToLowerInvariant();
+        string key = "modprev_" + hashHex[..20];
+        if (_memory.TryGetValue(key, out var cached))
+            return cached;
+
+        string diskPath = System.IO.Path.Combine(_cacheFolder, key + ".img");
+        if (System.IO.File.Exists(diskPath))
+        {
+            try
+            {
+                byte[] diskBytes = System.IO.File.ReadAllBytes(diskPath);
+                var fromDisk = DecodeTextureFromBytes(diskBytes, maxDimension: 384);
+                if (fromDisk != null)
+                {
+                    _memory[key] = fromDisk;
+                    return fromDisk;
+                }
+            }
+            catch { }
+        }
+
+        if (_inflight.Add(key))
+        {
+            FetchPreviewUrlAsync(uri, isSteamAllowed, key, diskPath, onLoaded).FireAndForget("Mod preview " + key);
+        }
+        return null;
+    }
+
+    private async Task FetchPreviewUrlAsync(Uri uri, bool useSteamHandler, string key, string diskPath, Action onLoaded)
+    {
+        const int maxPreviewBytes = 4 * 1024 * 1024;
+        byte[]? bytes = null;
+        try
+        {
+            using var http = useSteamHandler
+                ? SteamHttpClient.CreateForCloudDownloads(TimeSpan.FromSeconds(10))
+                : new System.Net.Http.HttpClient(new System.Net.Http.SocketsHttpHandler
+                {
+                    AllowAutoRedirect = false,
+                    AutomaticDecompression = System.Net.DecompressionMethods.All,
+                    ConnectTimeout = TimeSpan.FromSeconds(6),
+                })
+                {
+                    Timeout = TimeSpan.FromSeconds(10),
+                };
+
+            using var resp = await http.GetAsync(uri, System.Net.Http.HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false);
+            if (resp.IsSuccessStatusCode && resp.Content.Headers.ContentLength is null or <= maxPreviewBytes)
+            {
+                await using var stream = await resp.Content.ReadAsStreamAsync().ConfigureAwait(false);
+                using var ms = new System.IO.MemoryStream();
+                byte[] buf = new byte[16 * 1024];
+                int total = 0;
+                while (true)
+                {
+                    int n = await stream.ReadAsync(buf.AsMemory(0, buf.Length)).ConfigureAwait(false);
+                    if (n <= 0) break;
+                    total += n;
+                    if (total > maxPreviewBytes)
+                    {
+                        total = -1;
+                        break;
+                    }
+                    ms.Write(buf, 0, n);
+                }
+                if (total > 64)
+                    bytes = ms.ToArray();
+            }
+
+            if (bytes != null)
+            {
+                try
+                {
+                    string tmp = diskPath + ".tmp";
+                    await System.IO.File.WriteAllBytesAsync(tmp, bytes).ConfigureAwait(false);
+                    System.IO.File.Move(tmp, diskPath, overwrite: true);
+                }
+                catch { }
+            }
+        }
+        catch
+        {
+            // Ignore transient preview thumbnail network errors silently.
+        }
+        finally
+        {
+            Callable.From(() =>
+            {
+                _inflight.Remove(key);
+                if (bytes != null)
+                {
+                    var tex = DecodeTextureFromBytes(bytes, maxDimension: 384);
+                    if (tex != null)
+                    {
+                        _memory[key] = tex;
+                        onLoaded();
+                    }
+                }
+            }).CallDeferred();
+        }
+    }
+
+    public static Texture2D? DecodeTextureFromBytes(byte[]? bytes, int maxDimension = 0)
+    {
+        if (bytes is not { Length: > 32 }) return null;
+        try
+        {
+            var img = new Image();
+            Error err;
+            if (bytes.Length >= 8 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47)
+            {
+                err = img.LoadPngFromBuffer(bytes);
+            }
+            else if (bytes.Length >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8)
+            {
+                err = img.LoadJpgFromBuffer(bytes);
+            }
+            else if (bytes.Length >= 12 &&
+                     bytes[0] == (byte)'R' && bytes[1] == (byte)'I' && bytes[2] == (byte)'F' && bytes[3] == (byte)'F' &&
+                     bytes[8] == (byte)'W' && bytes[9] == (byte)'E' && bytes[10] == (byte)'B' && bytes[11] == (byte)'P')
+            {
+                err = img.LoadWebpFromBuffer(bytes);
+            }
+            else
+            {
+                err = img.LoadJpgFromBuffer(bytes);
+                if (err != Error.Ok) err = img.LoadPngFromBuffer(bytes);
+                if (err != Error.Ok) err = img.LoadWebpFromBuffer(bytes);
+            }
+
+            if (err != Error.Ok || img.IsEmpty())
+                return null;
+
+            if (maxDimension > 0)
+            {
+                int w = img.GetWidth(), h = img.GetHeight();
+                int largest = Math.Max(w, h);
+                if (largest > maxDimension && w > 0 && h > 0)
+                {
+                    float scale = maxDimension / (float)largest;
+                    int nw = Math.Max(1, (int)MathF.Round(w * scale));
+                    int nh = Math.Max(1, (int)MathF.Round(h * scale));
+                    img.Resize(nw, nh, Image.Interpolation.Bilinear);
+                }
+            }
+            return ImageTexture.CreateFromImage(img);
+        }
+        catch
+        {
+            return null;
         }
     }
 
@@ -473,8 +644,7 @@ public sealed class SteaMuxArtCache
         try
         {
             byte[] bytes = System.IO.File.ReadAllBytes(path);
-            var img = new Image();
-            return img.LoadJpgFromBuffer(bytes) == Error.Ok ? ImageTexture.CreateFromImage(img) : null;
+            return DecodeTextureFromBytes(bytes, maxDimension: 0);
         }
         catch
         {

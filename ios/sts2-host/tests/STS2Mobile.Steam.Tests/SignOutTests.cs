@@ -587,19 +587,77 @@ public sealed class SignOutTests : IDisposable
                 Assert.Contains("saves are still on this iPhone", SignOut.Result(new(revoked, forgotten)).Text);
     }
 
+    [Fact]
+    public void KeepSignedInDistinguishesPersistentSessionOnlyFallbackAndTemporaryKeychainLock()
+    {
+        // 1. keepSignedIn = false -> SessionOnly in memory, leaves zero files on disk across restart
+        using (var ephemeral = new SteamLoginSession(_root, _keychain, _vault, new QuietLogger(), (_, _, _) => Task.CompletedTask))
+        {
+            ephemeral.RetainGeneralCredentials("ephemeral_user", "ephemeral-refresh", keepSignedIn: false);
+            Assert.Equal(SteamAuthPersistenceState.SessionOnly, ephemeral.PersistenceState);
+            Assert.True(ephemeral.HasStoredCredentials);
+            Assert.False(ephemeral.DidPersistenceFallbackToSessionOnly);
+            Assert.False(File.Exists(ProfileFile));
+            Assert.False(File.Exists(TokenFile));
+        }
+        using (var afterRestart = new SteamLoginSession(_root, _keychain, _vault, new QuietLogger(), (_, _, _) => Task.CompletedTask))
+        {
+            Assert.Equal(SteamAuthPersistenceState.SignedOut, afterRestart.PersistenceState);
+            Assert.False(afterRestart.HasStoredCredentials);
+        }
+
+        // 2. keepSignedIn = true when vault write fails -> honest fallback to SessionOnly with warning flag!
+        _vault.FailSeal = true;
+        using (var fallback = new SteamLoginSession(_root, _keychain, _vault, new QuietLogger(), (_, _, _) => Task.CompletedTask))
+        {
+            fallback.RetainGeneralCredentials("fallback_user", "fallback-refresh", keepSignedIn: true);
+            Assert.Equal(SteamAuthPersistenceState.SessionOnly, fallback.PersistenceState);
+            Assert.True(fallback.DidPersistenceFallbackToSessionOnly);
+            Assert.True(fallback.HasStoredCredentials);
+        }
+        _vault.FailSeal = false;
+
+        // 3. keepSignedIn = true succeeds -> SavedPersistent, AND if Keychain is temporarily locked at boot,
+        //    the SAME SteamLoginSession instance recovers SavedPersistent automatically once unlocked!
+        using (var saved = new SteamLoginSession(_root, _keychain, _vault, new QuietLogger(), (_, _, _) => Task.CompletedTask))
+        {
+            saved.RetainGeneralCredentials("persistent_user", "persistent-refresh", keepSignedIn: true);
+            Assert.Equal(SteamAuthPersistenceState.SavedPersistent, saved.PersistenceState);
+            Assert.False(saved.DidPersistenceFallbackToSessionOnly);
+        }
+
+        _keychain.Simulatelocked = true;
+        using var lockedThenUnlocked = new SteamLoginSession(_root, _keychain, _vault, new QuietLogger(), (_, _, _) => Task.CompletedTask);
+        Assert.Equal(SteamAuthPersistenceState.TemporarilyLocked, lockedThenUnlocked.PersistenceState);
+        Assert.True(lockedThenUnlocked.IsTemporarilyLocked);
+        Assert.True(File.Exists(ProfileFile));
+        Assert.True(File.Exists(TokenFile));
+
+        _keychain.Simulatelocked = false;
+        Assert.Equal(SteamAuthPersistenceState.SavedPersistent, lockedThenUnlocked.PersistenceState);
+        Assert.False(lockedThenUnlocked.IsTemporarilyLocked);
+        Assert.Equal("persistent_user", lockedThenUnlocked.AccountName);
+    }
+
     /// <summary>Stands in for the Keychain-backed storage: reversible "encryption" that stops working once the key is deleted.</summary>
     private sealed class FakeKeychain : ISecureStorage
     {
         public bool HasKey { get; private set; }
         public bool FailDelete { get; set; }
+        public bool Simulatelocked { get; set; }
 
         public string? Encrypt(string plaintext)
         {
+            if (Simulatelocked) throw new InvalidOperationException("Keychain temporarily locked (-25308)");
             HasKey = true;
             return Convert.ToBase64String(Encoding.UTF8.GetBytes(plaintext));
         }
 
-        public string? Decrypt(string ciphertext) => HasKey ? Encoding.UTF8.GetString(Convert.FromBase64String(ciphertext)) : null;
+        public string? Decrypt(string ciphertext)
+        {
+            if (Simulatelocked) throw new InvalidOperationException("Keychain temporarily locked (-25308)");
+            return HasKey ? Encoding.UTF8.GetString(Convert.FromBase64String(ciphertext)) : null;
+        }
 
         public void DeleteKey()
         {

@@ -2,7 +2,21 @@ using System.Runtime.InteropServices;
 
 namespace STS2Mobile.Platform;
 
-// All keys are device-local and inaccessible while the device is locked.
+public enum KeychainReadStatus
+{
+    Found = 0,
+    NotFound = 1,
+    TemporarilyLocked = 2,
+}
+
+public sealed class KeychainLockedException(int status)
+    : InvalidOperationException("Keychain item is temporarily locked (" + status + ").")
+{
+    public int Status { get; } = status;
+}
+
+// All keys are device-local (AfterFirstUnlockThisDeviceOnly for persistent seamless background/update continuity,
+// or WhenPasscodeSetThisDeviceOnly + UserPresence when owner biometric lock is explicitly requested).
 public sealed unsafe partial class AppleKeychain
 {
     private const string Security = "/System/Library/Frameworks/Security.framework/Security";
@@ -13,12 +27,16 @@ public sealed unsafe partial class AppleKeychain
     private const int ErrSecAuthFailed = -25293;
     private const int ErrSecDuplicateItem = -25299;
     private const int ErrSecItemNotFound = -25300;
+    private const int ErrSecInteractionNotAllowed = -25308;
     private const int ErrSecDecode = -26275;
     private const nuint SecAccessControlUserPresence = 1;
     private readonly string _service;
     private static readonly nint SecurityHandle = NativeLibrary.Load(Security);
     private static readonly nint CoreHandle = NativeLibrary.Load(CoreFoundation);
     public AppleKeychain(string service) => _service = service;
+
+    public static bool IsTemporarilyLockedStatus(int status) =>
+        status is ErrSecInteractionNotAllowed or ErrSecNotAvailable or ErrSecAuthFailed;
 
     public static string ApplicationIdentifier()
     {
@@ -53,42 +71,74 @@ public sealed unsafe partial class AppleKeychain
         return query;
     }
 
-    public byte[]? Read(string account)
+    public (KeychainReadStatus Status, byte[]? Data) TryReadStatus(string account)
     {
         nint query = Query(account), result = 0;
         try
         {
             CFDictionarySetValue(query, Constant("kSecReturnData"), Marshal.ReadIntPtr(NativeLibrary.GetExport(CoreHandle, "kCFBooleanTrue")));
             int status = SecItemCopyMatching(query, out result);
-            if (status == ErrSecItemNotFound) return null;
+            if (status == ErrSecItemNotFound) return (KeychainReadStatus.NotFound, null);
+            if (IsTemporarilyLockedStatus(status)) return (KeychainReadStatus.TemporarilyLocked, null);
             if (status != 0) throw new InvalidOperationException("Keychain read failed with status " + status);
             int length = checked((int)CFDataGetLength(result));
             var bytes = new byte[length];
             Marshal.Copy(CFDataGetBytePtr(result), bytes, 0, length);
-            return bytes;
+            return (KeychainReadStatus.Found, bytes);
         }
         finally { if (result != 0) CFRelease(result); CFRelease(query); }
     }
 
+    public byte[]? Read(string account)
+    {
+        var (status, data) = TryReadStatus(account);
+        return status switch
+        {
+            KeychainReadStatus.Found => data,
+            KeychainReadStatus.NotFound => null,
+            KeychainReadStatus.TemporarilyLocked => throw new KeychainLockedException(ErrSecInteractionNotAllowed),
+            _ => null,
+        };
+    }
+
     public void Write(string account, byte[] bytes)
     {
-        nint query = Query(account), value = 0, attributes = 0;
+        nint query = Query(account), value = 0, attributes = 0, dataOnly = 0;
         try
         {
             fixed (byte* pointer = bytes) value = CFDataCreate(0, pointer, bytes.Length);
+            nint accessible = Constant("kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly");
             attributes = CFDictionaryCreateMutable(0, 0, NativeLibrary.GetExport(CoreHandle, "kCFTypeDictionaryKeyCallBacks"),
                 NativeLibrary.GetExport(CoreHandle, "kCFTypeDictionaryValueCallBacks"));
             CFDictionarySetValue(attributes, Constant("kSecValueData"), value);
+            CFDictionarySetValue(attributes, Constant("kSecAttrAccessible"), accessible);
             int status = SecItemUpdate(query, attributes);
+            if (status == ErrSecParam)
+            {
+                // ARMux pattern: existing item had an older kSecAttrAccessible attribute; update data atomically without loss!
+                dataOnly = CFDictionaryCreateMutable(0, 0, NativeLibrary.GetExport(CoreHandle, "kCFTypeDictionaryKeyCallBacks"),
+                    NativeLibrary.GetExport(CoreHandle, "kCFTypeDictionaryValueCallBacks"));
+                CFDictionarySetValue(dataOnly, Constant("kSecValueData"), value);
+                status = SecItemUpdate(query, dataOnly);
+            }
             if (status == ErrSecItemNotFound)
             {
                 CFDictionarySetValue(query, Constant("kSecValueData"), value);
-                CFDictionarySetValue(query, Constant("kSecAttrAccessible"), Constant("kSecAttrAccessibleWhenUnlockedThisDeviceOnly"));
+                CFDictionarySetValue(query, Constant("kSecAttrAccessible"), accessible);
                 status = SecItemAdd(query, 0);
             }
-            if (status != 0) throw new InvalidOperationException("Keychain write failed with status " + status);
+            if (IsTemporarilyLockedStatus(status))
+                throw new KeychainLockedException(status);
+            if (status != 0)
+                throw new InvalidOperationException("Keychain write failed with status " + status);
         }
-        finally { if (value != 0) CFRelease(value); if (attributes != 0) CFRelease(attributes); CFRelease(query); }
+        finally
+        {
+            if (value != 0) CFRelease(value);
+            if (attributes != 0) CFRelease(attributes);
+            if (dataOnly != 0) CFRelease(dataOnly);
+            CFRelease(query);
+        }
     }
 
     internal static bool IsPasscodeUnavailable(int status) =>
@@ -172,7 +222,7 @@ public sealed unsafe partial class AppleKeychain
                 if (control == 0) return ErrSecParam;
                 CFDictionarySetValue(query, Constant("kSecAttrAccessControl"), control);
             }
-            else CFDictionarySetValue(query, Constant("kSecAttrAccessible"), Constant("kSecAttrAccessibleWhenUnlockedThisDeviceOnly"));
+            else CFDictionarySetValue(query, Constant("kSecAttrAccessible"), Constant("kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly"));
             return SecItemAdd(query, 0);
         }
         finally { if (control != 0) CFRelease(control); if (error != 0) CFRelease(error); CFRelease(query); }
