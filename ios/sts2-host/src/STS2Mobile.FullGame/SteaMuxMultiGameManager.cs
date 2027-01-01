@@ -321,6 +321,113 @@ public sealed class SteaMuxMultiGameManager
         return (gameMod, saveBak);
     }
 
+    public (long GameBytes, long ModBytes, long SaveBytes) MeasureAppStorageBytes(uint appId)
+    {
+        RecoverInterruptedDepotSwap(appId);
+        string appDir = GetGameRoot(appId);
+        if (!System.IO.Directory.Exists(appDir)) return (0, 0, 0);
+        long gameBytes = SumDirectoryBytes(System.IO.Path.Combine(appDir, "depot"))
+                       + SumDirectoryBytes(System.IO.Path.Combine(appDir, "depot.staging"))
+                       + SumDirectoryBytes(System.IO.Path.Combine(appDir, "depot.rollback"));
+        long modBytes = SumDirectoryBytes(System.IO.Path.Combine(appDir, "mods"));
+        long saveBytes = SumDirectoryBytes(System.IO.Path.Combine(appDir, "accounts"))
+                       + SumDirectoryBytes(System.IO.Path.Combine(appDir, "saves"))
+                       + SumDirectoryBytes(System.IO.Path.Combine(appDir, "backups"));
+        return (gameBytes, modBytes, saveBytes);
+    }
+
+    /// <summary>
+    /// Deletes the downloaded/imported game depot and staging files for <paramref name="appId"/> while keeping
+    /// all local saves, backup snapshots, and installed mods untouched.
+    /// </summary>
+    public long UninstallGameFilesKeepSaves(uint appId)
+    {
+        string gameRoot = GetGameRoot(appId);
+        if (!System.IO.Directory.Exists(gameRoot)) return 0;
+
+        string depot = GetDepotFolder(appId);
+        string staging = depot + ".staging";
+        string rollback = depot + ".rollback";
+        long freed = SumDirectoryBytes(depot) + SumDirectoryBytes(staging) + SumDirectoryBytes(rollback);
+
+        foreach (string dir in new[] { depot, staging, rollback })
+        {
+            if (System.IO.Directory.Exists(dir))
+                System.IO.Directory.Delete(dir, recursive: true);
+        }
+        foreach (string metaFile in new[]
+        {
+            System.IO.Path.Combine(gameRoot, InstalledBuildFile),
+            System.IO.Path.Combine(gameRoot, InstalledMarkerCompatFile),
+            System.IO.Path.Combine(gameRoot, MergedDlcsFile),
+        })
+        {
+            if (System.IO.File.Exists(metaFile))
+                System.IO.File.Delete(metaFile);
+        }
+
+        ApplyBackupPolicyForGame(appId);
+        return freed;
+    }
+
+    /// <summary>
+    /// Removes all installed mods and resets mod state for <paramref name="appId"/> while keeping the game depot and saves intact.
+    /// </summary>
+    public (int RemovedMods, long FreedBytes) ClearAllMods(uint appId)
+    {
+        lock (_modsTxGate)
+        {
+            string modsFolder = GetModsFolder(appId);
+            if (_activeModImportDepth == 0 && System.IO.Directory.Exists(modsFolder) &&
+                RecoverInterruptedModsSwap(appId, modsFolder) == ModSwapRecoveryStatus.WaitingRecovery)
+            {
+                throw new System.IO.IOException(ModRecoveryPendingMessage);
+            }
+
+            int removedCount = 0;
+            long freedBytes = SumDirectoryBytes(modsFolder);
+            if (System.IO.Directory.Exists(modsFolder))
+            {
+                removedCount = System.IO.Directory.EnumerateDirectories(modsFolder)
+                    .Count(d => System.IO.Path.GetFileName(d) is { Length: > 0 } nm && !nm.StartsWith('.'));
+                System.IO.Directory.Delete(modsFolder, recursive: true);
+            }
+            System.IO.Directory.CreateDirectory(modsFolder);
+            DeviceStorage.ExcludeFromBackup(modsFolder);
+
+            var cleanState = new MultiGameModsState { MasterEnabled = false };
+            SaveModsSettings(appId, cleanState);
+            return (removedCount, freedBytes);
+        }
+    }
+
+    /// <summary>
+    /// Deletes local saves and backup snapshots for the currently active account of <paramref name="appId"/> only when explicitly confirmed.
+    /// </summary>
+    public long DeleteLocalSavesForCurrentAccount(uint appId)
+    {
+        string acct = SanitizeAccountKey(_currentAccountKey);
+        string acctRoot = System.IO.Path.Combine(GetGameRoot(appId), "accounts", acct);
+        long freed = SumDirectoryBytes(acctRoot);
+        if (System.IO.Directory.Exists(acctRoot))
+            System.IO.Directory.Delete(acctRoot, recursive: true);
+
+        if (acct == "local")
+        {
+            string legacySaves = System.IO.Path.Combine(GetGameRoot(appId), "saves");
+            string legacyBackups = System.IO.Path.Combine(GetGameRoot(appId), "backups");
+            freed += SumDirectoryBytes(legacySaves) + SumDirectoryBytes(legacyBackups);
+            if (System.IO.Directory.Exists(legacySaves)) System.IO.Directory.Delete(legacySaves, recursive: true);
+            if (System.IO.Directory.Exists(legacyBackups)) System.IO.Directory.Delete(legacyBackups, recursive: true);
+        }
+
+        System.IO.Directory.CreateDirectory(GetSavesFolder(appId, modded: false));
+        System.IO.Directory.CreateDirectory(GetSavesFolder(appId, modded: true));
+        System.IO.Directory.CreateDirectory(GetBackupsFolder(appId));
+        ApplyBackupPolicyForGame(appId);
+        return freed;
+    }
+
     public SteaMuxInstalledGameMeta? ReadInstalledMeta(uint appId)
     {
         string path = System.IO.Path.Combine(GetGameRoot(appId), InstalledBuildFile);
@@ -485,26 +592,27 @@ public sealed class SteaMuxMultiGameManager
             PrepareDepotStaging(depotFolder, stagingFolder, baseFiles.Concat(openedDlcDepots.SelectMany(d => d.Files)), updatingExisting, ct);
 
             long completedPriorBytes = 0;
-            int lastPct = -1;
-
-            void ReportChunkProgress(long currentDepotDone, string titlePrefix, string suffixNote)
-            {
-                long doneAll = Math.Clamp(completedPriorBytes + currentDepotDone, 0L, grandTotal);
-                int pct = (int)(doneAll * 100L / grandTotal);
-                if (Interlocked.Exchange(ref lastPct, pct) == pct && pct is > 0 and < 100) return;
-                double frac = 0.06 + 0.92 * (doneAll / (double)grandTotal);
-                string detail = $"{AppStorage.FormatBytes(doneAll)} / {AppStorage.FormatBytes(grandTotal)}  ·  {suffixNote}";
-                onProgress(frac, titlePrefix, detail);
-            }
+            // Each depot reports its own verified bytes. Keep the base-game and DLC
+            // stages on one scale, even when the callbacks arrive out of order.
+            InstallProgress DepotProgress(string title, string note) => new(
+                post => post(), (done, _) =>
+                {
+                    if (ct.IsCancellationRequested) return;
+                    long doneAll = Math.Clamp(completedPriorBytes + done, 0L, grandTotal);
+                    double frac = 0.06 + 0.92 * (doneAll / (double)grandTotal);
+                    string detail = $"{InstallProgress.FormatBytes(doneAll)} / {InstallProgress.FormatBytes(grandTotal)}  ·  {note}";
+                    onProgress(frac, title, detail);
+                });
 
             string dlcPlanHint = openedDlcDepots.Count > 0
                 ? $"含 {openedDlcDepots.Count} 个正版 DLC 自动合包"
                 : "Steam 官方节点直连";
 
-            await new DepotDownload(
-                baseDepot,
-                baseFiles,
-                (done, _) => ReportChunkProgress(done, updatingExisting ? "正在更新游戏" : "正在下载游戏", dlcPlanHint)).RunAsync(ct).ConfigureAwait(false);
+            using (var progress = DepotProgress(updatingExisting ? "正在更新游戏" : "正在下载游戏", dlcPlanHint))
+            {
+                await new DepotDownload(baseDepot, baseFiles, progress.Report).RunAsync(ct).ConfigureAwait(false);
+                progress.Complete();
+            }
 
             completedPriorBytes += baseBytes;
 
@@ -514,12 +622,11 @@ public sealed class SteaMuxMultiGameManager
             for (int i = 0; i < openedDlcDepots.Count; i++)
             {
                 var (dlcInfo, dlcDepot, dlcFiles, dlcBytes) = openedDlcDepots[i];
-                lastPct = -1;
-                string mergeHint = $"正在自动合并 DLC ({i + 1}/{openedDlcDepots.Count})";
-                await new DepotDownload(
-                    dlcDepot,
-                    dlcFiles,
-                    (done, _) => ReportChunkProgress(done, "正在合并正版 DLC", mergeHint)).RunAsync(ct).ConfigureAwait(false);
+                using (var progress = DepotProgress("正在下载 DLC", $"第 {i + 1} / {openedDlcDepots.Count} 项"))
+                {
+                    await new DepotDownload(dlcDepot, dlcFiles, progress.Report).RunAsync(ct).ConfigureAwait(false);
+                    progress.Complete();
+                }
 
                 completedPriorBytes += dlcBytes;
                 dlcManifestMap[dlcInfo.DepotId] = dlcInfo.ManifestId;

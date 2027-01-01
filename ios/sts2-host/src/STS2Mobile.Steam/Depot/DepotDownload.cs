@@ -34,7 +34,8 @@ public sealed record DepotDownloadResult(long Bytes, int DownloadedChunks, int R
 /// written counts as missing, and it needs no journal to fall out of step with the file. A finished file is renamed into place.
 /// </summary>
 public sealed class DepotDownload(IDepotChunkSource source, IReadOnlyList<DepotFile> files, Action<long, long>? progress = null,
-    int workers = DepotDownload.DefaultWorkers, Func<TimeSpan, CancellationToken, Task>? delay = null)
+    int workers = DepotDownload.DefaultWorkers, Func<TimeSpan, CancellationToken, Task>? delay = null,
+    DepotTransferRate? transferRate = null)
 {
     public const string PartialSuffix = ".partial";
     public const int DefaultWorkers = 8;
@@ -76,6 +77,7 @@ public sealed class DepotDownload(IDepotChunkSource source, IReadOnlyList<DepotF
         {
             var missing = await Task.Run(() => MissingChunks(file, handle, total, cancellationToken), cancellationToken).ConfigureAwait(false);
             RandomAccess.SetLength(handle, (long)file.Source.TotalSize);
+            if (missing.Count != 0) transferRate?.Begin();
             await Parallel.ForEachAsync(missing, new ParallelOptions { MaxDegreeOfParallelism = workers, CancellationToken = cancellationToken }, async (chunk, token) =>
             {
                 byte[] buffer = ArrayPool<byte>.Shared.Rent((int)chunk.UncompressedLength);
@@ -83,6 +85,7 @@ public sealed class DepotDownload(IDepotChunkSource source, IReadOnlyList<DepotF
                 {
                     int length = await ReadVerifiedAsync(chunk, buffer, token).ConfigureAwait(false);
                     await RandomAccess.WriteAsync(handle, buffer.AsMemory(0, length), (long)chunk.Offset, token).ConfigureAwait(false);
+                    transferRate?.Record(chunk.CompressedLength);
                     Interlocked.Increment(ref _downloaded);
                     Advance(length, total);
                 }

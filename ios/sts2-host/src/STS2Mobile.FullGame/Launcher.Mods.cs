@@ -23,11 +23,10 @@ public partial class Launcher
     private bool _modsSwitchChanged;
     private static string ModInputs => ProjectSettings.GlobalizePath("user://" + ModPackageImport.FolderName);
 
-    private const string PreparingModChanges = "Preparing your mod changes...";
-    private string ModChangesReopen => (_entry != null
-        ? "This launch already loaded the game, so your mod changes take effect when the app opens again."
-        : "Mods turn on when the app opens again, because the app gets ready for mods as it starts.")
-        + "\nClose the app and open it again from the Home Screen.";
+    private const string PreparingModChanges = "正在应用模组配置";
+    private string ModChangesReopen => _entry != null
+        ? "本次启动已加载游戏。关闭并重新打开 SteaMux 后，将按新的模组配置启动。"
+        : "本次启动未开启模组运行环境。关闭并重新打开 SteaMux 后，将按新的模组配置启动。";
 
     /// <summary>Changes saved since this launch's preparation, which the game would not have.</summary>
     private bool ModChangesPending => _modsChanged.Count > 0 || _modsSwitchChanged;
@@ -72,11 +71,8 @@ public partial class Launcher
     private async Task<bool> ApplyModChangesAsync()
     {
         if (!ModChangesPending) return true;
-        if (_modsSwitchChanged)
-        {
-            ModLaunchSettings.Capture(LauncherFolder);
-            OS.SetEnvironment("STS2_MODS", ModLaunchSettings.Enabled ? "1" : "0");
-        }
+        ModLaunchSettings.Capture(LauncherFolder);
+        OS.SetEnvironment("STS2_MODS", ModLaunchSettings.Enabled ? "1" : "0");
         _modsChanged.Clear();
         _modsSwitchChanged = false;
         GD.Print($"Mod changes prepared at Play: mods {(ModLaunchSettings.Enabled ? "on" : "off")}; game assembly: {ModLaunchSettings.AssemblyFile}.");

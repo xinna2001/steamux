@@ -1906,7 +1906,7 @@ public final class SteaMuxCatalogAndStore {
                 apiConn = (HttpURLConnection) new URL(apiUrl).openConnection();
                 apiConn.setConnectTimeout(7000);
                 apiConn.setReadTimeout(9000);
-                apiConn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.2");
+                apiConn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.3");
                 if (apiConn.getResponseCode() == 200) {
                     String jsonRaw = readUtf8(apiConn.getInputStream());
                     if (jsonRaw != null && jsonRaw.contains("\"response\"")) {
@@ -2022,7 +2022,7 @@ public final class SteaMuxCatalogAndStore {
             c.setInstanceFollowRedirects(false);
             c.setConnectTimeout(12000);
             c.setReadTimeout(20000);
-            c.setRequestProperty("User-Agent", "SteaMux-Android/1.0.2");
+            c.setRequestProperty("User-Agent", "SteaMux-Android/1.0.3");
             int code = c.getResponseCode();
             if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
                 String loc = c.getHeaderField("Location");
@@ -4264,7 +4264,7 @@ public final class SteaMuxCatalogAndStore {
                 idConn.setConnectTimeout(7000);
                 idConn.setReadTimeout(9000);
                 idConn.setDoOutput(true);
-                idConn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.2");
+                idConn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.3");
                 idConn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8");
                 byte[] post = ("itemcount=1&publishedfileids%5B0%5D=" + URLEncoder.encode(directId, "UTF-8")).getBytes(StandardCharsets.UTF_8);
                 idConn.getOutputStream().write(post);
@@ -4346,7 +4346,7 @@ public final class SteaMuxCatalogAndStore {
                 apiConn = (HttpURLConnection) new URL(apiUrl).openConnection();
                 apiConn.setConnectTimeout(7500);
                 apiConn.setReadTimeout(9500);
-                apiConn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.2");
+                apiConn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.3");
                 if (apiConn.getResponseCode() == 200) {
                     JSONObject root = new JSONObject(readUtf8(apiConn.getInputStream()));
                     JSONObject resp = root.optJSONObject("response");
@@ -5790,6 +5790,132 @@ public final class SteaMuxCatalogAndStore {
     public String getUsedStorageLabel() {
         long used = dirBytesRecursive(new File(appContext.getFilesDir(), "games"));
         return formatBytes(used);
+    }
+
+    public String getUsedGameAndModsStorageLabel() {
+        File gamesDir = new File(appContext.getFilesDir(), "games");
+        File[] appDirs = gamesDir.listFiles();
+        long sum = 0L;
+        if (appDirs != null) {
+            for (File d : appDirs) {
+                if (!d.isDirectory()) continue;
+                try {
+                    int aid = Integer.parseInt(d.getName());
+                    sum += measureGameFilesBytes(aid) + measureModsBytes(aid);
+                } catch (NumberFormatException ignored) {}
+            }
+        }
+        return formatBytes(sum);
+    }
+
+    public String getUsedSavesStorageLabel() {
+        File gamesDir = new File(appContext.getFilesDir(), "games");
+        File[] appDirs = gamesDir.listFiles();
+        long sum = 0L;
+        if (appDirs != null) {
+            for (File d : appDirs) {
+                if (!d.isDirectory()) continue;
+                try {
+                    int aid = Integer.parseInt(d.getName());
+                    sum += measureSavesBytes(aid);
+                } catch (NumberFormatException ignored) {}
+            }
+        }
+        return formatBytes(sum);
+    }
+
+    public long measureGameFilesBytes(int appId) {
+        File root = gameRoot(appId);
+        return dirBytesRecursive(new File(root, "depot"))
+                + dirBytesRecursive(new File(root, "game"))
+                + dirBytesRecursive(new File(root, "dlc_staging"))
+                + dirBytesRecursive(new File(root, "runtime-cache"));
+    }
+
+    public long measureModsBytes(int appId) {
+        return dirBytesRecursive(new File(gameRoot(appId), "mods"));
+    }
+
+    public long measureSavesBytes(int appId) {
+        File root = gameRoot(appId);
+        return dirBytesRecursive(new File(root, "accounts"))
+                + dirBytesRecursive(new File(root, "saves"))
+                + dirBytesRecursive(new File(root, "backups"));
+    }
+
+    /**
+     * Deletes downloaded/imported game depot, DLC packs, and runtime cache for appId while keeping
+     * all account saves, backups, and installed mods untouched.
+     */
+    public long uninstallGameFilesKeepSaves(int appId) {
+        File root = gameRoot(appId);
+        long freed = measureGameFilesBytes(appId);
+        deleteRecursive(new File(root, "depot"));
+        deleteRecursive(new File(root, "game"));
+        deleteRecursive(new File(root, "dlc_staging"));
+        deleteRecursive(new File(root, "runtime-cache"));
+        File dlcManifest = new File(root, MERGED_DLC_MANIFEST_NAME);
+        if (dlcManifest.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            dlcManifest.delete();
+        }
+        return freed;
+    }
+
+    /**
+     * Removes all installed mods and resets per-mod flags for appId while keeping game depot and saves intact.
+     */
+    public long clearAllMods(int appId) {
+        synchronized (modsTxLock) {
+            File modsRoot = new File(gameRoot(appId), "mods");
+            if (activeModImportDepth == 0 && recoverInterruptedModSwaps(modsRoot) == ModSwapRecoveryStatus.WAITING_RECOVERY) {
+                throw new IllegalStateException(MOD_RECOVERY_PENDING_MESSAGE);
+            }
+            long freed = dirBytesRecursive(modsRoot);
+            deleteRecursive(modsRoot);
+            if (prefs != null) {
+                SharedPreferences.Editor ed = prefs.edit();
+                String prefix = "mod_on_" + appId + "_";
+                for (String k : new ArrayList<>(prefs.getAll().keySet())) {
+                    if (k != null && k.startsWith(prefix)) {
+                        ed.remove(k);
+                    }
+                }
+                ed.putBoolean("mods_master_" + appId, false);
+                ed.apply();
+            }
+            if (appId == APP_CARD_SURVIVAL) {
+                syncCsffBepInExPlugins();
+            } else if (appId == APP_DST) {
+                stageDstModOverridesLua();
+            }
+            return freed;
+        }
+    }
+
+    /**
+     * Deletes local saves & backup snapshots for the current account of appId ONLY when explicitly requested.
+     */
+    public long clearCurrentAccountSaves(int appId) {
+        final String lockedAcct = currentAccountKey();
+        synchronized (saveLockFor(appId, lockedAcct)) {
+            File std = savesDirForAccount(appId, lockedAcct, false);
+            File mod = savesDirForAccount(appId, lockedAcct, true);
+            File bak = backupsDirForAccount(appId, lockedAcct);
+            long freed = dirBytesRecursive(std) + dirBytesRecursive(mod) + dirBytesRecursive(bak);
+            deleteRecursive(std);
+            deleteRecursive(mod);
+            deleteRecursive(bak);
+            if ("local".equals(lockedAcct)) {
+                File legSaves = new File(gameRoot(appId), "saves");
+                File legBaks = new File(gameRoot(appId), "backups");
+                freed += dirBytesRecursive(legSaves) + dirBytesRecursive(legBaks);
+                deleteRecursive(legSaves);
+                deleteRecursive(legBaks);
+            }
+            bumpSaveGeneration(appId, lockedAcct);
+            return freed;
+        }
     }
 
     public String getFreeStorageLabel() {

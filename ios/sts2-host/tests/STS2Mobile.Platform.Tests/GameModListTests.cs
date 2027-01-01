@@ -37,4 +37,20 @@ public sealed class GameModListTests : IDisposable
 
     [Fact]
     public void AnAccountWithoutSettingsTurnsNothingOff() => Assert.Empty(GameModList.OffInGame(_root, "2"));
+
+    [Fact]
+    public void EnsureEnabledInGameReenablesChosenModsWithoutTouchingOthers()
+    {
+        WriteSettings("""
+            {"language":"zho","mod_settings": {"mods_enabled": true, "mod_list": [
+              {"id": "TargetMod", "is_enabled": false, "source": "mods_directory"},
+              {"id": "StillOff", "is_enabled": false, "source": "mods_directory"},
+              {"id": "TargetMod", "is_enabled": false, "source": "steam_workshop"}
+            ]}}
+            """);
+
+        Assert.True(GameModList.EnsureEnabledInGame(_root, "1", ["TargetMod"]));
+        Assert.Equal(["StillOff"], GameModList.OffInGame(_root, "1"));
+        Assert.False(GameModList.EnsureEnabledInGame(_root, "1", ["TargetMod"]));
+    }
 }

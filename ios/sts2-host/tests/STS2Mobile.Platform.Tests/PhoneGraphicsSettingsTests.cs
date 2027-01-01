@@ -13,7 +13,13 @@ public sealed class PhoneGraphicsSettingsTests : IDisposable
     private static readonly PhoneGraphicsSettings Off = Defaults.WithPreset(BatteryPreset.Off);
 
     [Fact]
-    public void DefaultsAreTheMaximumPreset() => Assert.Equal(BatteryPreset.Maximum, Defaults.Preset);
+    public void DefaultsAreCrispNativeOffPresetWithSafeAreaAndMutedHaptics()
+    {
+        Assert.Equal(BatteryPreset.Off, Defaults.Preset);
+        Assert.Equal(RenderResolution.Full, Defaults.Resolution);
+        Assert.Equal(ScreenFit.SafeArea, Defaults.ScreenFit);
+        Assert.False(Defaults.HapticsEnabled);
+    }
 
     [Fact]
     public void OffKeepsTheGamesBehaviour()
@@ -81,12 +87,12 @@ public sealed class PhoneGraphicsSettingsTests : IDisposable
     public void PortraitSettingsRoundTripAndKeepBatteryPresetsIndependent()
     {
         var portraitOnly = Defaults.WithPortraitMode(true);
-        Assert.True(portraitOnly is { PortraitMode: true, PortraitDefault: false, StartInPortrait: false, Preset: BatteryPreset.Maximum });
+        Assert.True(portraitOnly is { PortraitMode: true, PortraitDefault: false, StartInPortrait: false, Preset: BatteryPreset.Off });
         portraitOnly.Save(SettingsFile);
         Assert.Equal(portraitOnly, PhoneGraphicsSettings.Load(SettingsFile));
 
         var portraitAtLaunch = portraitOnly.WithPortraitDefault(true);
-        Assert.True(portraitAtLaunch is { PortraitMode: true, PortraitDefault: true, StartInPortrait: true, Preset: BatteryPreset.Maximum });
+        Assert.True(portraitAtLaunch is { PortraitMode: true, PortraitDefault: true, StartInPortrait: true, Preset: BatteryPreset.Off });
         Assert.True(portraitAtLaunch.WithPreset(BatteryPreset.Balanced) is { PortraitMode: true, PortraitDefault: true, Preset: BatteryPreset.Balanced });
         portraitAtLaunch.Save(SettingsFile);
         Assert.Equal(portraitAtLaunch, PhoneGraphicsSettings.Load(SettingsFile));
@@ -99,14 +105,14 @@ public sealed class PhoneGraphicsSettingsTests : IDisposable
     public void PortraitDefaultIsClearedOnLoadWhenPortraitModeIsOff()
     {
         File.WriteAllText(SettingsFile, "{\"resolution\":\"low\",\"portraitMode\":false,\"portraitDefault\":true}");
-        Assert.True(PhoneGraphicsSettings.Load(SettingsFile) is { PortraitMode: false, PortraitDefault: false, StartInPortrait: false, ScreenFit: ScreenFit.FullScreen });
+        Assert.True(PhoneGraphicsSettings.Load(SettingsFile) is { PortraitMode: false, PortraitDefault: false, StartInPortrait: false, ScreenFit: ScreenFit.SafeArea });
     }
 
     [Fact]
     public void ScreenFitRoundTripsAndStaysIndependentOfBatteryPresets()
     {
         var full = Defaults with { ScreenFit = ScreenFit.FullScreen };
-        Assert.Equal(BatteryPreset.Maximum, full.Preset);
+        Assert.Equal(BatteryPreset.Off, full.Preset);
         Assert.Equal(ScreenFit.FullScreen, full.WithPreset(BatteryPreset.Balanced).ScreenFit);
         full.Save(SettingsFile);
         Assert.Equal(full, PhoneGraphicsSettings.Load(SettingsFile));
@@ -123,27 +129,42 @@ public sealed class PhoneGraphicsSettingsTests : IDisposable
     [InlineData("{\"resolution\":\"low\",\"screenFit\":\"bogus\"}")]
     [InlineData("{\"resolution\":\"low\",\"screenFit\":\"99\"}")]
     [InlineData("{\"resolution\":\"low\",\"screenFit\":true}")]
-    public void MissingOrInvalidScreenFitDefaultsToFullScreen(string json)
+    public void MissingOrInvalidScreenFitDefaultsToSafeArea(string json)
     {
         File.WriteAllText(SettingsFile, json);
-        Assert.Equal(ScreenFit.FullScreen, PhoneGraphicsSettings.Load(SettingsFile).ScreenFit);
+        Assert.Equal(ScreenFit.SafeArea, PhoneGraphicsSettings.Load(SettingsFile).ScreenFit);
     }
 
     [Fact]
-    public void HapticsRoundTripAndDefaultOnForLegacyFiles()
+    public void HapticsRoundTripAndDefaultOff()
     {
-        var muted = Defaults with { HapticsEnabled = false };
-        Assert.Equal(BatteryPreset.Maximum, muted.Preset);
-        Assert.False(muted.WithPreset(BatteryPreset.Balanced).HapticsEnabled);
-        muted.Save(SettingsFile);
-        Assert.Equal(muted, PhoneGraphicsSettings.Load(SettingsFile));
-        Assert.False(JsonDocument.Parse(File.ReadAllText(SettingsFile)).RootElement.GetProperty("hapticsEnabled").GetBoolean());
+        var enabled = Defaults with { HapticsEnabled = true };
+        Assert.Equal(BatteryPreset.Off, enabled.Preset);
+        Assert.True(enabled.WithPreset(BatteryPreset.Balanced).HapticsEnabled);
+        enabled.Save(SettingsFile);
+        Assert.Equal(enabled, PhoneGraphicsSettings.Load(SettingsFile));
+        Assert.True(JsonDocument.Parse(File.ReadAllText(SettingsFile)).RootElement.GetProperty("hapticsEnabled").GetBoolean());
 
         File.WriteAllText(SettingsFile, "{\"resolution\":\"low\"}");
-        Assert.True(PhoneGraphicsSettings.Load(SettingsFile).HapticsEnabled);
+        Assert.False(PhoneGraphicsSettings.Load(SettingsFile).HapticsEnabled);
 
-        File.WriteAllText(SettingsFile, "{\"resolution\":\"low\",\"hapticsEnabled\":\"off\"}");
-        Assert.True(PhoneGraphicsSettings.Load(SettingsFile).HapticsEnabled);
+        File.WriteAllText(SettingsFile, "{\"resolution\":\"low\",\"hapticsEnabled\":\"on\"}");
+        Assert.False(PhoneGraphicsSettings.Load(SettingsFile).HapticsEnabled);
+    }
+
+    [Fact]
+    public void LegacyFormat1FileMigratesToCrispSafeAreaAndMutedHaptics()
+    {
+        File.WriteAllText(SettingsFile, """
+            {"format":1,"resolution":"low","renderScale":0.6667,"lowerIdleFrameRate":true,"coolDownWhenHot":true,"msaaCleared":true,"portraitMode":false,"portraitDefault":false,"screenFit":"fullscreen","hapticsEnabled":true}
+            """);
+        var migrated = PhoneGraphicsSettings.Load(SettingsFile);
+        Assert.Equal(RenderResolution.Full, migrated.Resolution);
+        Assert.False(migrated.LowerIdleFrameRate);
+        Assert.False(migrated.CoolDownWhenHot);
+        Assert.Equal(ScreenFit.SafeArea, migrated.ScreenFit);
+        Assert.False(migrated.HapticsEnabled);
+        Assert.True(migrated.MsaaCleared);
     }
 
     [Fact]

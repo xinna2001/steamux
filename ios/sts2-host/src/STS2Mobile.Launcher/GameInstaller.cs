@@ -215,9 +215,10 @@ public sealed class GameInstaller(string gameFolder, IReadOnlyList<GameProfile> 
     /// Downloads the plan, records which build is now in the folder (<see cref="InstalledBuild"/>), and ends the download's record, after
     /// which the folder is a game to prepare.
     /// </summary>
-    public async Task<DepotDownloadResult> DownloadAsync(IReadOnlyList<DepotFile> plan, IDepotChunkSource source, Action<long, long>? progress, CancellationToken cancellationToken)
+    public async Task<DepotDownloadResult> DownloadAsync(IReadOnlyList<DepotFile> plan, IDepotChunkSource source, Action<long, long>? progress,
+        CancellationToken cancellationToken, DepotTransferRate? transferRate = null)
     {
-        var result = await new DepotDownload(source, plan, progress).RunAsync(cancellationToken).ConfigureAwait(false);
+        var result = await new DepotDownload(source, plan, progress, transferRate: transferRate).RunAsync(cancellationToken).ConfigureAwait(false);
         if (Pending is { } pending) Installed(pending).Write(gameFolder);
         File.Delete(RecordPath);
         return result;

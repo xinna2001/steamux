@@ -1,11 +1,12 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace STS2Mobile.Platform;
 
 /// <summary>
 /// The game's own per-mod list from its Settings &gt; Mods screen, kept in <c>steam/&lt;account&gt;/settings.save</c> as
 /// <c>mod_settings.mod_list</c>. The game's loader leaves a mod Disabled when an entry with its id and source says
-/// <c>is_enabled: false</c>; a mod with no entry is on. The launcher only reads it: the game's tickboxes stay the game's.
+/// <c>is_enabled: false</c>; a mod with no entry is on.
 /// </summary>
 public static class GameModList
 {
@@ -33,6 +34,49 @@ public static class GameModList
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
         {
             return new HashSet<string>();
+        }
+    }
+
+    /// <summary>
+    /// Ensures any mod explicitly installed or turned ON in SteaMux Hall is not left muted by an older
+    /// <c>is_enabled: false</c> entry in <c>steam/&lt;account&gt;/settings.save</c>.
+    /// </summary>
+    public static bool EnsureEnabledInGame(string userRoot, string? account, IEnumerable<string> modIds)
+    {
+        if (string.IsNullOrWhiteSpace(account)) return false;
+        var targetSet = modIds?.Where(id => !string.IsNullOrWhiteSpace(id)).ToHashSet(StringComparer.Ordinal);
+        if (targetSet == null || targetSet.Count == 0) return false;
+
+        string path = Path.Combine(userRoot, "steam", account, SettingsFile);
+        try
+        {
+            if (!File.Exists(path)) return false;
+            if (JsonNode.Parse(File.ReadAllText(path)) is not JsonObject root) return false;
+            if (root["mod_settings"] is not JsonObject settings || settings["mod_list"] is not JsonArray list) return false;
+
+            bool changed = false;
+            foreach (JsonNode? item in list)
+            {
+                if (item is not JsonObject entry) continue;
+                string? source = entry["source"] is JsonValue sv && sv.TryGetValue(out string? s) ? s : null;
+                string? id = entry["id"] is JsonValue iv && iv.TryGetValue(out string? i) ? i : null;
+                bool isOff = entry["is_enabled"] is JsonValue ev && ev.TryGetValue(out bool en) && !en;
+                if (source == ModsFolderSource && id != null && isOff && targetSet.Contains(id))
+                {
+                    entry["is_enabled"] = true;
+                    changed = true;
+                }
+            }
+
+            if (!changed) return false;
+            string partial = path + ".partial";
+            File.WriteAllText(partial, root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) + "\n");
+            File.Move(partial, path, overwrite: true);
+            return true;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
+        {
+            return false;
         }
     }
 }

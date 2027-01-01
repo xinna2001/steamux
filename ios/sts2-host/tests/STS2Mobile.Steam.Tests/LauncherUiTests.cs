@@ -129,7 +129,7 @@ public sealed class LauncherUiTests
         Assert.False(startLandscape.PortraitMode);
         Assert.False(startLandscape.PortraitDefault);
         Assert.Contains("black side bars", SettingsScreen.ScreenFitHelp(startLandscape with { ScreenFit = ScreenFit.SafeArea }));
-        Assert.Contains("edge-to-edge", SettingsScreen.ScreenFitHelp(startLandscape));
+        Assert.Contains("edge-to-edge", SettingsScreen.ScreenFitHelp(startLandscape with { ScreenFit = ScreenFit.FullScreen }));
 
         var off = SettingsScreen.WithBatteryPresetIndex(PhoneGraphicsSettings.Default, 0);
         Assert.Equal(BatteryPreset.Off, off.Preset);
@@ -143,11 +143,11 @@ public sealed class LauncherUiTests
         Assert.Equal(3, SettingsScreen.BatteryPresetIndex(custom));
         Assert.Equal(custom, SettingsScreen.WithBatteryPresetIndex(custom, 3));
 
-        Assert.False(SettingsScreen.IsResolutionPending(PhoneGraphicsSettings.Default, 2.0 / 3.0));
-        Assert.True(SettingsScreen.IsResolutionPending(off, 2.0 / 3.0));
-        Assert.Contains("Full screen", SettingsScreen.Summary(LauncherAppearanceMode.System, PhoneGraphicsSettings.Default));
-        Assert.Contains("Haptics On", SettingsScreen.Summary(LauncherAppearanceMode.System, PhoneGraphicsSettings.Default));
-        Assert.Contains("Safe area", SettingsScreen.Summary(LauncherAppearanceMode.Dark, startPortrait with { ScreenFit = ScreenFit.SafeArea }));
-        Assert.Contains("Haptics Off", SettingsScreen.Summary(LauncherAppearanceMode.Dark, startPortrait with { HapticsEnabled = false }));
+        Assert.False(SettingsScreen.IsResolutionPending(PhoneGraphicsSettings.Default, 1.0));
+        Assert.True(SettingsScreen.IsResolutionPending(PhoneGraphicsSettings.Default.WithPreset(BatteryPreset.Maximum), 1.0));
+        Assert.Contains("Safe area", SettingsScreen.Summary(LauncherAppearanceMode.System, PhoneGraphicsSettings.Default));
+        Assert.Contains("Haptics Off", SettingsScreen.Summary(LauncherAppearanceMode.System, PhoneGraphicsSettings.Default));
+        Assert.Contains("Full screen", SettingsScreen.Summary(LauncherAppearanceMode.Dark, startPortrait with { ScreenFit = ScreenFit.FullScreen }));
+        Assert.Contains("Haptics On", SettingsScreen.Summary(LauncherAppearanceMode.Dark, startPortrait with { HapticsEnabled = true }));
     }
 }

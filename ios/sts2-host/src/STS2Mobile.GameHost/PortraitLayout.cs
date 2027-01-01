@@ -105,6 +105,11 @@ internal sealed partial class PortraitLayout
     private readonly PortraitMenuLayout _menus = new();
     private readonly PortraitOverlayLayout _overlays = new();
     internal static PortraitLayout? Current { get; private set; }
+    /// <summary>
+    /// In standard landscape play, keep MegaCrit's official 1920x1080 desktop UI untouched (matching the Android port)
+    /// while SafeAreaCanvas handles notch/Dynamic Island safe-area framing cleanly.
+    /// </summary>
+    internal static bool UseNativeDesktopLandscape => OS.GetEnvironment("STS2_PORTRAIT_PROOF").Length == 0;
     private SceneTree? _tree;
     private FieldInfo? _topBarHideTween;
     // The run's top bar and relic strip, as last laid out in portrait (see KeepRunBarsInPlace).
@@ -276,12 +281,13 @@ internal sealed partial class PortraitLayout
         {
             Window? root = _tree != null && GodotObject.IsInstanceValid(_tree.Root) ? _tree.Root : null;
             if (SafeAreaCanvas.IsPortrait && _between.LayoutOnAdd(added, root)) _needsRestore = true;
-            else if (!SafeAreaCanvas.IsPortrait)
+            else if (!SafeAreaCanvas.IsPortrait && !UseNativeDesktopLandscape)
             {
                 float relicsBottom = _landscapeTopBar.CurrentRelicsBottomY();
                 if (_landscapeBetween.LayoutOnAdd(added, root, relicsBottom)) _landscapeNeedsRestore = true;
             }
         }
+        if (!SafeAreaCanvas.IsPortrait && UseNativeDesktopLandscape) return;
         if (node is NMainMenu or NSettingsScreen || landscapeWatched)
         {
             QueueApply();
@@ -325,6 +331,7 @@ internal sealed partial class PortraitLayout
                 SyncLandscapeCanvas(reattach: _landscapeSettleFrames == LandscapeSettleFrames);
                 _landscapeSettleFrames--;
             }
+            if (UseNativeDesktopLandscape) return;
             float relicsBottom = _landscapeTopBar.CurrentRelicsBottomY();
             _landscapeCombat.OnProcessFrame(_tree, relicsBottom);
             _landscapeMap.OnProcessFrame(_tree.Root, _landscapeTopBar.RightEdgeBottom);
@@ -356,6 +363,8 @@ internal sealed partial class PortraitLayout
     private void OnFramePreDraw()
     {
         if (_tree == null || !GodotObject.IsInstanceValid(_tree.Root))
+            return;
+        if (!SafeAreaCanvas.IsPortrait && UseNativeDesktopLandscape)
             return;
         _blitzMap.Fit();
         if (SafeAreaCanvas.IsPortrait)
@@ -431,7 +440,17 @@ internal sealed partial class PortraitLayout
                 RestoreLandscape(_tree.Root);
                 _needsRestore = false;
             }
-            else if (_landscapeNeedsRestore &&
+            if (UseNativeDesktopLandscape)
+            {
+                if (_landscapeNeedsRestore)
+                {
+                    RestoreLandscapeFromPhone();
+                    _landscapeNeedsRestore = false;
+                }
+                SyncLandscapeCanvas();
+                return;
+            }
+            if (_landscapeNeedsRestore &&
                 (_appliedLandscapeCanvasSize != canvasSize || _appliedLandscapeDesktopSized != landscapeSafe.IsDesktopSized))
             {
                 RestoreLandscapeFromPhone();

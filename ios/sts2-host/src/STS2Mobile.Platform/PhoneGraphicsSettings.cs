@@ -17,18 +17,18 @@ public sealed record PhoneGraphicsSettings(
     bool MsaaCleared,
     bool PortraitMode = false,
     bool PortraitDefault = false,
-    ScreenFit ScreenFit = ScreenFit.FullScreen,
-    bool HapticsEnabled = true)
+    ScreenFit ScreenFit = ScreenFit.SafeArea,
+    bool HapticsEnabled = false)
 {
     public const string FileName = "phone-graphics.json";
-    private const int Format = 1;
+    private const int Format = 2;
 
     /// <summary>
-    /// A new install's choices, the Maximum preset in landscape with Full Screen screen fit: Low resolution, 30 fps when idle,
-    /// cooling down when hot, Portrait Mode off, and in-game haptics on. The first launch still draws at full resolution, since the
-    /// file is written once the game has started and the native code reads it before the next launch's engine starts.
+    /// A new install's choices: crisp 100% native resolution (BatteryPreset.Off), landscape with SafeArea screen fit
+    /// (clearing the Dynamic Island / notch without stretching UI), Portrait Mode off, and in-game haptics off by default
+    /// (can be enabled anytime in-game under Settings &gt; Graphics).
     /// </summary>
-    public static readonly PhoneGraphicsSettings Default = new(RenderResolution.Low, true, true, false, false, false, ScreenFit.FullScreen, true);
+    public static readonly PhoneGraphicsSettings Default = new(RenderResolution.Full, false, false, false, false, false, ScreenFit.SafeArea, false);
 
     /// <summary>True only when Portrait Mode is on and the player chose to enter portrait at game launch.</summary>
     public bool StartInPortrait => PortraitMode && PortraitDefault;
@@ -108,25 +108,51 @@ public sealed record PhoneGraphicsSettings(
         _ => 1,
     };
 
-    /// <summary>Reads the file; a missing or unreadable file gives the defaults.</summary>
+    /// <summary>Reads the file; a missing or unreadable file gives the defaults, and legacy format 1 migrates cleanly.</summary>
     public static PhoneGraphicsSettings Load(string path)
     {
         try
         {
             if (!File.Exists(path) || JsonNode.Parse(File.ReadAllText(path)) is not JsonObject root) return Default;
             bool portraitMode = Flag(root, "portraitMode");
+            bool legacyFormat1 = root["format"] is JsonValue fv && fv.TryGetValue(out int fmt) && fmt < Format;
+            RenderResolution resolution = Enum.TryParse(Text(root, "resolution"), ignoreCase: true, out RenderResolution parsedRes) && Enum.IsDefined(parsedRes)
+                ? parsedRes
+                : Default.Resolution;
+            bool lowerIdle = Flag(root, "lowerIdleFrameRate");
+            bool coolDown = Flag(root, "coolDownWhenHot");
+
+            if (legacyFormat1)
+            {
+                if (resolution == RenderResolution.Low && lowerIdle && coolDown)
+                {
+                    resolution = RenderResolution.Full;
+                    lowerIdle = false;
+                    coolDown = false;
+                }
+                return new PhoneGraphicsSettings(
+                    resolution,
+                    lowerIdle,
+                    coolDown,
+                    Flag(root, "msaaCleared"),
+                    portraitMode,
+                    portraitMode && Flag(root, "portraitDefault"),
+                    ScreenFit.SafeArea,
+                    HapticsEnabled: false);
+            }
+
             ScreenFit screenFit = Enum.TryParse(Text(root, "screenFit"), ignoreCase: true, out ScreenFit parsedFit) && Enum.IsDefined(parsedFit)
                 ? parsedFit
                 : Default.ScreenFit;
             return new PhoneGraphicsSettings(
-                Enum.TryParse(Text(root, "resolution"), ignoreCase: true, out RenderResolution resolution) && Enum.IsDefined(resolution) ? resolution : RenderResolution.Full,
-                Flag(root, "lowerIdleFrameRate"),
-                Flag(root, "coolDownWhenHot"),
+                resolution,
+                lowerIdle,
+                coolDown,
                 Flag(root, "msaaCleared"),
                 portraitMode,
                 portraitMode && Flag(root, "portraitDefault"),
                 screenFit,
-                Flag(root, "hapticsEnabled", defaultValue: true));
+                Flag(root, "hapticsEnabled", defaultValue: Default.HapticsEnabled));
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or FormatException)
         {

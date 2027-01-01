@@ -64,8 +64,8 @@ sts2_install_game_assembly_hook (void)
     int mods = sts2_mods_on (getenv ("HOME"));
     setenv ("STS2_MODS", mods ? "1" : "0", 1);
     // Mods patch the game with hot reload updates, since iOS allows no JIT. Only an assembly marked
-    // updatable takes one, and preparation marks only the mods-on sts2.dll.
-    if (mods)
-        setenv ("DOTNET_MODIFIABLE_ASSEMBLIES", "debug", 1);
+    // updatable takes one (updatable_assembly.c checks STS2_MODS == "1"), so keeping this enabled at
+    // process start lets the player install or toggle mods before Play without reopening the app.
+    setenv ("DOTNET_MODIFIABLE_ASSEMBLIES", "debug", 1);
     mono_install_assembly_preload_hook (sts2_load_game_assembly, NULL);
 }

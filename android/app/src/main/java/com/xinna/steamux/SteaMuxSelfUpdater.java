@@ -47,8 +47,8 @@ import java.util.regex.Pattern;
  */
 public final class SteaMuxSelfUpdater {
 
-    public static final String FALLBACK_VERSION = "1.0.2";
-    public static final int FALLBACK_BUILD_NUMBER = 10002900;
+    public static final String FALLBACK_VERSION = "1.0.3";
+    public static final int FALLBACK_BUILD_NUMBER = 10003900;
 
     public static final String PINNED_ED25519_PUB_HEX =
             "b994000b25e8ccb38370c62287b5b4870acd7d66d99f8d01bb77abca4145febe";

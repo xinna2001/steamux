@@ -56,7 +56,7 @@ class GameAssemblyHookTests(unittest.TestCase):
             }
         ''')
         cls.executable = cls.folder / "hook"
-        compiler = shutil.which("clang")
+        compiler = shutil.which("clang") or shutil.which("gcc")
         if not compiler:
             raise unittest.SkipTest("clang is needed for the native preload hook check")
         subprocess.run([compiler, "-I", str(cls.folder), "-I", str(ROOT / "tools/mono"),
@@ -92,7 +92,7 @@ class GameAssemblyHookTests(unittest.TestCase):
         (self.game / "sts2.unmodded.dll").write_bytes(b"plain")
         result = self.load("0")
         self.assertEqual(result.stdout.strip(), str(self.game / "sts2.unmodded.dll"))
-        self.assertEqual(result.stderr, "mods=0 modifiable=unset")
+        self.assertEqual(result.stderr, "mods=0 modifiable=debug")
 
     def test_off_and_default_map_plain_assembly(self):
         (self.game / "sts2.unmodded.dll").write_bytes(b"plain")
@@ -101,7 +101,7 @@ class GameAssemblyHookTests(unittest.TestCase):
                 result = self.load(mode)
                 self.assertEqual(result.returncode, 0)
                 self.assertEqual(result.stdout.strip(), str(self.game / "sts2.unmodded.dll"))
-                self.assertEqual(result.stderr, "mods=0 modifiable=unset")
+                self.assertEqual(result.stderr, "mods=0 modifiable=debug")
 
     def test_on_maps_woven_assembly(self):
         result = self.load("1")

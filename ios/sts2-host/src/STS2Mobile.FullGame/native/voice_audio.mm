@@ -26,6 +26,7 @@
 // calls come from the game's thread, and only the queue touches the engine and the audio session.
 // The ring buffers each have one writer and one reader (the game thread and an audio thread).
 #import <AVFoundation/AVFoundation.h>
+#import <UIKit/UIKit.h>
 
 #include <atomic>
 #include <cstdint>
@@ -321,11 +322,29 @@ bool UsePlayAndRecord() {
 	return true;
 }
 
-void RestoreSession() {
-	if (!gSessionSaved) {
+void EnsurePlaybackCategoryOnQueue() {
+	if (gCaptureWanted.load() || gSessionSaved) {
 		return;
 	}
-	[[AVAudioSession sharedInstance] setCategory:gSavedCategory mode:gSavedMode options:gSavedOptions error:nil];
+	AVAudioSession *session = [AVAudioSession sharedInstance];
+	NSError *error = nil;
+	[session setCategory:AVAudioSessionCategoryPlayback
+					mode:AVAudioSessionModeDefault
+				 options:0
+				   error:&error];
+	[session setActive:YES error:&error];
+}
+
+void RestoreSession() {
+	if (!gSessionSaved) {
+		EnsurePlaybackCategoryOnQueue();
+		return;
+	}
+	AVAudioSession *session = [AVAudioSession sharedInstance];
+	NSString *cat = gSavedCategory ?: AVAudioSessionCategoryPlayback;
+	NSString *mode = gSavedMode ?: AVAudioSessionModeDefault;
+	[session setCategory:cat mode:mode options:gSavedOptions error:nil];
+	[session setActive:YES error:nil];
 	gSessionSaved = false;
 }
 
@@ -503,4 +522,27 @@ static void *volatile gExports[] = {
 
 __attribute__((constructor)) static void STS2KeepVoiceExports(void) {
 	(void)gExports[0];
+	@autoreleasepool {
+		NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+		void (^ensurePlayback)(NSNotification *) = ^(NSNotification *) {
+			dispatch_async(Queue(), ^{
+				EnsurePlaybackCategoryOnQueue();
+			});
+		};
+		[nc addObserverForName:UIApplicationDidFinishLaunchingNotification object:nil queue:nil usingBlock:ensurePlayback];
+		[nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:ensurePlayback];
+		[nc addObserverForName:AVAudioSessionInterruptionNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+			NSNumber *typeNum = note.userInfo[AVAudioSessionInterruptionTypeKey];
+			if (typeNum && [typeNum unsignedIntegerValue] == AVAudioSessionInterruptionTypeEnded) {
+				dispatch_async(Queue(), ^{
+					EnsurePlaybackCategoryOnQueue();
+				});
+			}
+		}];
+		dispatch_async(dispatch_get_main_queue(), ^{
+			dispatch_async(Queue(), ^{
+				EnsurePlaybackCategoryOnQueue();
+			});
+		});
+	}
 }

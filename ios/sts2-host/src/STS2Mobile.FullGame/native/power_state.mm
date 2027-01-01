@@ -26,7 +26,15 @@ static CGFloat STS2ReadRenderScale(void) {
 		return 1.0;
 	}
 	id root = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-	id value = [root isKindOfClass:[NSDictionary class]] ? root[@"renderScale"] : nil;
+	if (![root isKindOfClass:[NSDictionary class]]) {
+		return 1.0;
+	}
+	// Format 1 defaulted to 0.6667 without an explicit user opt-in; Format 2+ defaults to crisp native 1.0x.
+	id fmt = root[@"format"];
+	if (![fmt isKindOfClass:[NSNumber class]] || [fmt integerValue] < 2) {
+		return 1.0;
+	}
+	id value = root[@"renderScale"];
 	if (![value isKindOfClass:[NSNumber class]]) {
 		return 1.0;
 	}

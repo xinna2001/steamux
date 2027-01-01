@@ -18,7 +18,7 @@ public sealed partial class LauncherView
 {
     private const int QrPixels = 540;
     private const float ContentWidth = 1040;
-    private const string AppName = "STS2 Mobile";
+    private static string AppName => OS.GetEnvironment("STS2_SCREEN").Length > 0 ? "STS2 Mobile" : "SteaMux";
     private const string CloseLabel = "Close the app";
 
     private readonly Control _root;
@@ -493,7 +493,7 @@ public sealed partial class LauncherView
             double clamped = Math.Clamp(fraction, 0.0, 1.0);
             _bar.Indeterminate = false;
             _bar.Value = clamped;
-            _percentLabel.Text = $"{(int)Math.Round(clamped * 100)}%";
+            _percentLabel.Text = InstallProgress.FormatPercent(clamped);
         }
         var visible = new List<Control> { _progressCard };
         if (canGoBack) visible.Add(_back);
@@ -501,21 +501,22 @@ public sealed partial class LauncherView
         Show(heading, "", form: false, navTitle: heading ?? AppName, visible: visible.ToArray(), logOverride: status);
     }
 
-    public void ShowOverEngine(string status, double fraction)
+    public void ShowOverEngine(string status, double fraction, bool inline = false)
     {
-        ShowProgress(status, fraction);
-        SetupOverlay.Show(StepLine(), StepHeading() ?? AppName, status, (float)fraction, null);
+        if (!inline) ShowProgress(status, fraction);
+        string heading = OS.GetEnvironment("STS2_SCREEN").Length > 0 ? StepHeading() ?? AppName : "正在准备画面特效";
+        SetupOverlay.Show(inline ? "steamux:inline" : StepLine(), heading, status, (float)fraction, null);
     }
 
-    public void ShowReopen(string status)
+    public void ShowReopen(string status, bool setupComplete = false)
     {
         bool legacyScreen = OS.GetEnvironment("STS2_SCREEN").Length > 0;
-        string heading = legacyScreen ? "Open the app again" : "请重新打开 SteaMux";
+        string heading = legacyScreen ? "Open the app again" : setupComplete ? "游戏准备完成" : "请重新打开 SteaMux";
         string closeLabel = legacyScreen ? CloseLabel : "关闭应用";
         _dynamicButtons.Clear();
         SetNotice(null);
         Show(heading, status, form: false, navTitle: heading);
-        SetupOverlay.Show(StepLine(), heading, status, -1, closeLabel);
+        SetupOverlay.Show(StepLine(), heading, status, setupComplete ? 1 : -1, closeLabel);
         if (_autoTap.Count == 0 || (_autoTap.Peek() != CloseLabel && _autoTap.Peek() != closeLabel)) return;
         GD.Print("Auto tap: ", _autoTap.Dequeue());
         SetupOverlay.Press();

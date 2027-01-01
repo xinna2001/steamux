@@ -303,6 +303,7 @@ public class SharedPreferences {
     public int getInt(String k, int d) { Object v = map.get(k); return v instanceof Integer ? (Integer) v : d; }
     public long getLong(String k, long d) { Object v = map.get(k); return v instanceof Long ? (Long) v : d; }
     public String getString(String k, String d) { Object v = map.get(k); return v instanceof String ? (String) v : d; }
+    public Map<String, Object> getAll() { return new LinkedHashMap<>(map); }
     public Editor edit() { return new Editor(map); }
     public static class Editor {
         private final Map<String, Object> m;
@@ -2569,6 +2570,54 @@ public class AndroidFullRegressionRunner {
             }
         }
         System.out.println("smapi_deps_flatten_and_rollback=PASS");
+
+        // v1.0.3: Per-game uninstall (keep saves & mods), one-click clear all mods (keep depot & saves), and active-account-only save deletion
+        Context cleanCtx = new Context(new File(base, "v103_cleanup_env"));
+        SteaMuxCatalogAndStore cleanStore = new SteaMuxCatalogAndStore(cleanCtx);
+        int cleanApp = SteaMuxCatalogAndStore.APP_STARDEW;
+        File cleanRoot = cleanStore.gameRoot(cleanApp);
+        File cleanDepot = new File(cleanRoot, "depot");
+        cleanDepot.mkdirs();
+        java.nio.file.Files.write(new File(cleanDepot, "Stardew Valley.dll").toPath(), new byte[4096]);
+        java.nio.file.Files.write(new File(cleanRoot, "steamux-merged-dlcs.json").toPath(), "{\\"dlcs\\":[1]}".getBytes(StandardCharsets.UTF_8));
+        cleanStore.importModZipFile(cleanApp, concV1Zip, null, 0);
+        cleanStore.setModsMasterEnabled(cleanApp, true);
+        try {
+            SteaMuxKeystoreVault.activeSid = "76561198000000011";
+            File aliceSave = new File(cleanStore.savesDir(cleanApp, false), "Alice_111");
+            aliceSave.getParentFile().mkdirs();
+            java.nio.file.Files.write(aliceSave.toPath(), "ALICE_SAVE".getBytes(StandardCharsets.UTF_8));
+            cleanStore.createBackup(cleanApp, true);
+            SteaMuxKeystoreVault.activeSid = "76561198000000022";
+            File bobSave = new File(cleanStore.savesDir(cleanApp, false), "Bob_222");
+            bobSave.getParentFile().mkdirs();
+            java.nio.file.Files.write(bobSave.toPath(), "BOB_SAVE".getBytes(StandardCharsets.UTF_8));
+
+            if (cleanStore.measureGameFilesBytes(cleanApp) < 4096 || cleanStore.measureModsBytes(cleanApp) <= 0 || cleanStore.measureSavesBytes(cleanApp) <= 0) {
+                throw new AssertionError("v1.0.3 storage measurement failed before cleanup");
+            }
+            long freedGame = cleanStore.uninstallGameFilesKeepSaves(cleanApp);
+            if (freedGame < 4096 || cleanDepot.exists() || new File(cleanRoot, "steamux-merged-dlcs.json").exists()
+                    || !aliceSave.isFile() || !bobSave.isFile() || cleanStore.listInstalledMods(cleanApp).size() != 1) {
+                throw new AssertionError("v1.0.3 uninstallGameFilesKeepSaves broke saves or mods!");
+            }
+            // Recreate depot, then clearAllMods -> depot & saves stay, mods & master toggle reset
+            cleanDepot.mkdirs();
+            java.nio.file.Files.write(new File(cleanDepot, "Stardew Valley.dll").toPath(), new byte[2048]);
+            long freedMods = cleanStore.clearAllMods(cleanApp);
+            if (freedMods <= 0 || !cleanStore.listInstalledMods(cleanApp).isEmpty() || cleanStore.isModsMasterEnabled(cleanApp)
+                    || !new File(cleanDepot, "Stardew Valley.dll").isFile() || !aliceSave.isFile() || !bobSave.isFile()) {
+                throw new AssertionError("v1.0.3 clearAllMods broke depot, saves, or master toggle!");
+            }
+            // Clear current account (bob) saves -> bob gone, alice & depot stay intact
+            long freedBob = cleanStore.clearCurrentAccountSaves(cleanApp);
+            if (freedBob <= 0 || bobSave.exists() || !aliceSave.isFile() || !new File(cleanDepot, "Stardew Valley.dll").isFile()) {
+                throw new AssertionError("v1.0.3 clearCurrentAccountSaves touched another account or depot!");
+            }
+        } finally {
+            SteaMuxKeystoreVault.activeSid = null;
+        }
+        System.out.println("v103_android_uninstall_and_cleanup_guards=PASS");
     }
 }
 """,
@@ -2621,6 +2670,7 @@ public class AndroidFullRegressionRunner {
             self.assertIn("concurrent_provider_and_130m_roundtrip=PASS", proc.stdout)
             self.assertIn("smapi_deps_flatten_and_rollback=PASS", proc.stdout)
             self.assertIn("v102_auth_persistence_renewal_and_mod_ux=PASS", proc.stdout)
+            self.assertIn("v103_android_uninstall_and_cleanup_guards=PASS", proc.stdout)
 
     def test_08_ios_scoped_cloud_apply_and_10slot_oldest_restore(self) -> None:
         dotnet = shutil.which("dotnet") or "/home/zhangjiaen.cpfo/miniconda3/envs/mini_tk/bin/dotnet"
@@ -2711,6 +2761,11 @@ public class AndroidFullRegressionRunner {
                 extract_cs_member("public string GetModsFolder(uint appId)"),
                 extract_cs_member("public void EnsureIsolatedFolders(uint appId)"),
                 extract_cs_member("public void ApplyBackupPolicyForGame(uint appId)"),
+                extract_cs_member("public (long GameBytes, long ModBytes, long SaveBytes) MeasureAppStorageBytes(uint appId)"),
+                extract_cs_member("public long UninstallGameFilesKeepSaves(uint appId)"),
+                extract_cs_member("public (int RemovedMods, long FreedBytes) ClearAllMods(uint appId)"),
+                extract_cs_member("public long DeleteLocalSavesForCurrentAccount(uint appId)"),
+                extract_cs_member("private static long SumDirectoryBytes(string path)"),
                 extract_cs_member("public SteaMuxSaveZipInspection InspectSaveZip(uint appId, string archivePath)"),
                 extract_cs_member("public int ImportSaveZip(uint appId, string archivePath, CancellationToken ct = default)"),
                 extract_cs_member("private static readonly HashSet<string> AllowedMultiSaveExtensions"),
@@ -2838,6 +2893,9 @@ public class AndroidFullRegressionRunner {
                 "public sealed class SteaMuxMultiGameManager {\n"
                 "    private sealed record ValidatedMultiSaveEntry(ZipArchiveEntry Entry, string InnerRelative, bool IsModded, bool IsConfigSidecar);\n"
                 "    private sealed record ValidatedMultiSaveArchive(List<ValidatedMultiSaveEntry> Entries, HashSet<string> TopFolders, long TotalBytes, bool HasStandard, bool HasModded, bool HasModSidecarsOnly);\n"
+                "    private const string InstalledBuildFile = \"installed-build.json\";\n"
+                "    private const string InstalledMarkerCompatFile = \".steamux_installed.json\";\n"
+                "    private const string MergedDlcsFile = \"steamux-merged-dlcs.json\";\n"
                 "    private const string ModsSettingsFile = \"mods-settings.json\";\n"
                 "    private const int MaxBackupSlots = 10;\n"
                 "    private const long MaxSaveArchiveBytes = 128L * 1024 * 1024;\n"
@@ -3740,6 +3798,73 @@ try
     Console.WriteLine($"Z7 iOS SMAPI deps, wrapper flatten & failure rollback: {(z7Ok ? "PASS" : "FAIL")}");
     failed |= !z7Ok;
 
+    // v1.0.3 Z8: iOS SteaMuxMultiGameManager UninstallGameFilesKeepSaves, ClearAllMods & DeleteLocalSavesForCurrentAccount
+    bool z8Ok = true;
+    {
+        var cleanRoot = Directory.CreateDirectory(Path.Combine(tmp.FullName, "z8_v103_clean")).FullName;
+        var cleanMgr = new SteaMuxMultiGameManager(cleanRoot);
+        const uint cleanApp = 413150;
+        Directory.CreateDirectory(cleanMgr.GetDepotFolder(cleanApp));
+        File.WriteAllBytes(Path.Combine(cleanMgr.GetDepotFolder(cleanApp), "Stardew Valley.dll"), new byte[4096]);
+        File.WriteAllText(Path.Combine(cleanMgr.GetGameRoot(cleanApp), "installed-build.json"), "{\\"build\\":1}");
+        File.WriteAllText(Path.Combine(cleanMgr.GetGameRoot(cleanApp), "steamux-merged-dlcs.json"), "{\\"dlcs\\":[1]}");
+
+        string modZipZ8 = Path.Combine(cleanRoot, "z8_mod.zip");
+        using (var z = ZipFile.Open(modZipZ8, ZipArchiveMode.Create))
+        {
+            using var w = new StreamWriter(z.CreateEntry("Z8Mod/manifest.json").Open());
+            w.Write("{\\"Name\\":\\"Z8Mod\\",\\"Version\\":\\"1.0.0\\",\\"UniqueID\\":\\"Proof.Z8Mod\\",\\"EntryDll\\":\\"z8.dll\\"}");
+        }
+        using (var z = ZipFile.Open(modZipZ8, ZipArchiveMode.Update))
+        {
+            using var w = new StreamWriter(z.CreateEntry("Z8Mod/z8.dll").Open());
+            w.Write("dll_bytes");
+        }
+        cleanMgr.ImportModZip(cleanApp, modZipZ8);
+        cleanMgr.SetModsMasterEnabled(cleanApp, true);
+
+        cleanMgr.CurrentAccountKey = "76561198000000011";
+        string aliceSave = Path.Combine(cleanMgr.GetSavesFolder(cleanApp, false), "Alice_111");
+        Directory.CreateDirectory(Path.GetDirectoryName(aliceSave)!);
+        File.WriteAllText(aliceSave, "ALICE_SAVE");
+        cleanMgr.CreateBackup(cleanApp, manual: true);
+
+        cleanMgr.CurrentAccountKey = "76561198000000022";
+        string bobSave = Path.Combine(cleanMgr.GetSavesFolder(cleanApp, false), "Bob_222");
+        Directory.CreateDirectory(Path.GetDirectoryName(bobSave)!);
+        File.WriteAllText(bobSave, "BOB_SAVE");
+
+        var (gBytes, mBytes, sBytes) = cleanMgr.MeasureAppStorageBytes(cleanApp);
+        z8Ok &= gBytes >= 4096 && mBytes > 0 && sBytes > 0;
+
+        long freedGame = cleanMgr.UninstallGameFilesKeepSaves(cleanApp);
+        z8Ok &= freedGame >= 4096
+            && !Directory.Exists(cleanMgr.GetDepotFolder(cleanApp))
+            && !File.Exists(Path.Combine(cleanMgr.GetGameRoot(cleanApp), "installed-build.json"))
+            && !File.Exists(Path.Combine(cleanMgr.GetGameRoot(cleanApp), "steamux-merged-dlcs.json"))
+            && File.Exists(aliceSave)
+            && File.Exists(bobSave)
+            && cleanMgr.ReadMods(cleanApp).TotalCount == 1;
+
+        Directory.CreateDirectory(cleanMgr.GetDepotFolder(cleanApp));
+        File.WriteAllBytes(Path.Combine(cleanMgr.GetDepotFolder(cleanApp), "Stardew Valley.dll"), new byte[2048]);
+        var (removedMods, freedMods) = cleanMgr.ClearAllMods(cleanApp);
+        z8Ok &= removedMods == 1 && freedMods > 0
+            && cleanMgr.ReadMods(cleanApp).TotalCount == 0
+            && !cleanMgr.IsModsMasterEnabled(cleanApp)
+            && File.Exists(Path.Combine(cleanMgr.GetDepotFolder(cleanApp), "Stardew Valley.dll"))
+            && File.Exists(aliceSave)
+            && File.Exists(bobSave);
+
+        long freedBob = cleanMgr.DeleteLocalSavesForCurrentAccount(cleanApp);
+        z8Ok &= freedBob > 0
+            && !File.Exists(bobSave)
+            && File.Exists(aliceSave)
+            && File.Exists(Path.Combine(cleanMgr.GetDepotFolder(cleanApp), "Stardew Valley.dll"));
+    }
+    Console.WriteLine($"Z8 iOS v1.0.3 uninstall, clear-mods & per-account save cleanup: {(z8Ok ? "PASS" : "FAIL")}");
+    failed |= !z8Ok;
+
     return failed ? 1 : 0;
 }
 finally
@@ -3789,6 +3914,7 @@ sealed class FaultInjectingNexusVault : INexusCredentialVault
             self.assertIn("S2 N=10 pick=oldest active=SAVE-1 expected=SAVE-1 slotsAfter=10 PASS", proc.stdout)
             self.assertIn("Z5 S5 Mod progress + sidecar preservation: PASS", proc.stdout)
             self.assertIn("Z6 iOS Brotato PCK bounds & nested DLC retention: PASS", proc.stdout)
+            self.assertIn("Z8 iOS v1.0.3 uninstall, clear-mods & per-account save cleanup: PASS", proc.stdout)
 
     def test_09_ios_spire2_update_rollback_low_space_and_prepare_cancel(self) -> None:
         dotnet = shutil.which("dotnet") or "/home/zhangjiaen.cpfo/miniconda3/envs/mini_tk/bin/dotnet"
@@ -3797,7 +3923,13 @@ sealed class FaultInjectingNexusVault : INexusCredentialVault
 
         base = REPO_ROOT / "ios" / "sts2-host" / "src"
         installer_lines = (base / "STS2Mobile.Launcher" / "GameInstaller.cs").read_text(encoding="utf-8").splitlines()
-        installer_cs = "\n".join(installer_lines[0:3] + installer_lines[9:268])
+        installer_cs = "\n".join(installer_lines[0:3] + installer_lines[9:])
+        install_progress_cs = (base / "STS2Mobile.Platform" / "InstallProgress.cs").read_text(encoding="utf-8").replace(
+            "namespace STS2Mobile.Platform;", ""
+        )
+        transfer_rate_cs = (base / "STS2Mobile.Steam" / "Depot" / "DepotTransferRate.cs").read_text(encoding="utf-8").replace(
+            "namespace STS2Mobile.Steam.Depot;", ""
+        )
 
         stea_src = (base / "STS2Mobile.FullGame" / "Launcher.SteaMux.cs").read_text(encoding="utf-8")
         launcher_base_src = (base / "STS2Mobile.FullGame" / "Launcher.cs").read_text(encoding="utf-8")
@@ -3812,11 +3944,12 @@ sealed class FaultInjectingNexusVault : INexusCredentialVault
             slice_between(stea_src, "internal void HallCancelActiveOperation()", "internal void HallCancelAuthIfPending()"),
             slice_between(stea_src, "internal const string CancelledUpdateSentinel", "/// <summary>Runs Stardew Valley (413150)"),
             slice_between(stea_src, "internal async Task HallApplySelectedUpdatesAsync(", "private void CreatePreUpdateBackupFailClosed("),
-            slice_between(launcher_base_src, "private async Task<bool> FinishSetupAsync()", "/// <summary>The screen the player closes the app from.</summary>"),
+            slice_between(launcher_base_src, "private async Task<bool> FinishSetupAsync(", "/// <summary>The screen the player closes the app from.</summary>"),
         ])
         exc_line = "public sealed class SteaMuxInsufficientSpaceException(string message) : System.IO.IOException(message);"
 
         harness_cs = r'''
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -3856,14 +3989,14 @@ foreach (string mode in new[] {
     var step = l._view.Step;
 
     bool modeOk = mode switch {
-        "normal" => !old && !rollback && step == SetupStep.Reopen && installed,
+        "normal" => !old && !rollback && step == SetupStep.Reopen && installed && l._lastCheckedUpdateCountByApp.TryGetValue(2868840, out int rem0) && rem0 == 0,
         "cancel_download" => old && !rollback && stagedPending && step == SetupStep.None && installed && !ui.ToastIsError,
         "download_error" => old && !rollback && stagedPending && step == SetupStep.None && installed && ui.RetryOpened && !ui.RetryIncompleteFlag && ui.Toast.Contains("injected connection drop"),
         "prepare_refused" => old && !rollback && step == SetupStep.None && installed && ui.Toast.Contains("injected preparation failure"),
         "mount_failed" => old && !rollback && step == SetupStep.None && installed && ui.Toast.Contains("挂载校验未通过"),
         "cancel_prepare" => old && !rollback && step == SetupStep.None && installed && !ui.ToastIsError,
         "low_cancel" => old && !rollback && !livePending && step == SetupStep.None && installed && !ui.ToastIsError && !ui.Toast.Contains("待确认覆盖更新"),
-        "low_confirm" => !old && !rollback && !livePending && step == SetupStep.Reopen && installed && !ui.Toast.Contains("待确认覆盖更新"),
+        "low_confirm" => !old && !rollback && !livePending && step == SetupStep.Reopen && installed && !ui.Toast.Contains("待确认覆盖更新") && l._lastCheckedUpdateCountByApp.TryGetValue(2868840, out int rem1) && rem1 == 0,
         "low_confirm_error" => livePending && !installed && step == SetupStep.None && ui.RetryOpened && ui.RetryIncompleteFlag && ui.Toast.Contains("injected connection drop") && !ui.Toast.Contains("待确认覆盖更新"),
         "low_confirm_cancel" => livePending && !installed && step == SetupStep.None && !ui.ToastIsError && ui.Toast.Contains("游戏本体尚未下载完成") && !ui.Toast.Contains("未改动现有可玩版本"),
         "no_space" => old && !rollback && step == SetupStep.None && installed && ui.SpaceSheetOpened,
@@ -3920,6 +4053,9 @@ class Launcher {
     readonly CancellationTokenSource _stop = new();
     CancellationTokenSource? _attempt = null, _hallOp, _hallBrowseCts = null, _hallModDetailCts = null;
     readonly HashSet<uint> _failedDownloadApps = [];
+    public readonly ConcurrentDictionary<uint, int> _lastCheckedUpdateCountByApp = new();
+    DepotTransferRate? _hallTransferRate;
+    const double DownloadStart = 0.06, DownloadEnd = 0.75, TexturesEnd = 0.90, EffectsStart = 0.91;
     uint? _hallDownloadingAppId;
     double _hallDownloadFraction;
     bool _hallDownloadCanPause = true, _hallSpireRollbackAvailable;
@@ -3935,9 +4071,9 @@ class Launcher {
     void UpdateInlineProgress(double fraction, string text, string detail) {}
     void InvalidateHallDiskCaches() {}
     void ShowEntry() => RefreshHall();
-    void ShowReopen(string s, bool openGameNext = false, bool skipWarmup = false) { _view.Step = SetupStep.Reopen; }
+    void ShowReopen(string s, bool openGameNext = false, bool skipWarmup = false, bool setupComplete = false) { _view.Step = SetupStep.Reopen; }
     void AddChild(Ui c) {} void MoveChild(Ui c, int i) {}
-    Task WarmShadersAsync(CancellationToken t) => Task.CompletedTask;
+    Task WarmShadersAsync(CancellationToken t, bool continueDownload = false) => Task.CompletedTask;
     bool ShouldAskBeforeCellular() => State.AskCellular;
     void Play() => State.Played = true;
     void HallPrimaryPlayOrDownload(uint id, bool cellularConfirmed) { if (HallIsAppInstalled(id)) Play(); }
@@ -3964,7 +4100,7 @@ class Ui {
     }
     public void ShowBannerToast(string t, bool isErr) { Toast = t; ToastIsError = isErr; }
     public void OpenCellularConfirmSheet(string a, string b, Action f) { CellularPrompts++; CellularConfirmAction = f; }
-    public void SetBusyOverlay(string? s) {}
+    public void SetBusyOverlay(string? s, bool cancellable = true, string? heading = null, double fraction = -1) {}
     public void CloseSheet() {}
     public void OpenNotOwnedSheet(uint id) {}
     public void OpenSteamLoginPromptSheet(uint? forAppId = null, string? prefillAccount = null) {}
@@ -3984,16 +4120,16 @@ static class ShaderWarmup { public static bool IsNeeded => false; }
 static class GameMount { public static bool MountPrepared() => State.Mode != "mount_failed"; }
 static class GamePreparation {
     public static Task<CodeCheck> CheckCodeAsync(string f) => throw new NotSupportedException();
-    public static Task<Result> RunAsync(Action<int, int> progress) {
+    public static Task<PreparationResult> RunAsync(Action<int, int> progress) {
         if (State.Mode == "cancel_prepare") State.Cancel();
         progress(1, 1);
         return Task.FromResult(State.Mode == "prepare_refused"
-            ? new Result(PreparationStatus.Refused, "injected preparation failure")
-            : new Result(PreparationStatus.Prepared, null));
+            ? new PreparationResult(PreparationStatus.Refused, "injected preparation failure")
+            : new PreparationResult(PreparationStatus.Prepared, null));
     }
 }
 enum PreparationStatus { Prepared, Cached, Refused }
-record Result(PreparationStatus Status, string? Message);
+record PreparationResult(PreparationStatus Status, string? Message);
 static class GD { public static void PushError(string s) {} }
 record Callable(Action Action) { public static Callable From(Action a) => new(a); public void CallDeferred() => Action(); }
 static class DeviceStorage { public static long Available; public static long FreeBytes(string path) => Available; public static void ExcludeFromBackup(string p) {} }
@@ -4034,13 +4170,13 @@ class SteamDepot : IDepotChunkSource, IDisposable {
     public DepotManifest Manifest => new(); public void Dispose() {}
 }
 public record DepotDownloadResult;
-public class DepotDownload(IDepotChunkSource source, IReadOnlyList<DepotFile> files, Action<long, long>? progress = null) {
+public class DepotDownload(IDepotChunkSource source, IReadOnlyList<DepotFile> files, Action<long, long>? progress = null, DepotTransferRate? transferRate = null) {
     public Task<DepotDownloadResult> RunAsync(CancellationToken cancellationToken) {
-        _ = source; string path = files.Single().Path; State.Target = Path.GetFileName(Path.GetDirectoryName(path))!;
-        File.WriteAllBytes(path, new byte[100]); progress?.Invoke(100, 1000);
+        _ = source; transferRate?.Begin(); string path = files.Single().Path; State.Target = Path.GetFileName(Path.GetDirectoryName(path))!;
+        File.WriteAllBytes(path, new byte[100]); transferRate?.Record(100); progress?.Invoke(100, 1000);
         if (State.Mode is "cancel_download" or "low_confirm_cancel") { State.Cancel(); cancellationToken.ThrowIfCancellationRequested(); }
         if (State.Mode.EndsWith("error")) throw new IOException("injected connection drop");
-        File.WriteAllBytes(path, new byte[1000]); progress?.Invoke(1000, 1000); return Task.FromResult(new DepotDownloadResult());
+        File.WriteAllBytes(path, new byte[1000]); transferRate?.Record(900); progress?.Invoke(1000, 1000); return Task.FromResult(new DepotDownloadResult());
     }
 }
 ''' + exc_line
@@ -4049,6 +4185,8 @@ public class DepotDownload(IDepotChunkSource source, IReadOnlyList<DepotFile> fi
             d = pathlib.Path(td)
             (d / "Program.cs").write_text(harness_cs, encoding="utf-8")
             (d / "GameInstaller.cs").write_text(installer_cs, encoding="utf-8")
+            (d / "InstallProgress.cs").write_text(install_progress_cs, encoding="utf-8")
+            (d / "DepotTransferRate.cs").write_text(transfer_rate_cs, encoding="utf-8")
             (d / "SpireUpdateProof.csproj").write_text(
                 '<Project Sdk="Microsoft.NET.Sdk">\n'
                 "  <PropertyGroup>\n"

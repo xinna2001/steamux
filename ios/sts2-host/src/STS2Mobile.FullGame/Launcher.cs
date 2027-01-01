@@ -19,7 +19,7 @@ namespace STS2Mobile.FullGame;
 /// </summary>
 public partial class Launcher : Control
 {
-    private const string Reopen = "游戏首次准备已完成。\n请从主屏幕关闭并重新打开 SteaMux，即可直接进入游戏。";
+    private const string Reopen = "本机资源已准备好。请关闭并重新打开 SteaMux，让游戏加载新配置。";
     private const string ReopenAfterFailure = "请关闭 SteaMux 后重新打开再试。";
     private static string NoGame => EntryScreen.NoGameText(LauncherTheme.DeviceNoun());
     private static string Damaged => $"这台 {LauncherTheme.DeviceNoun()} 上的游戏资源包无法打开，请重新下载游戏。";
@@ -88,7 +88,7 @@ public partial class Launcher : Control
             ShowReopen(ReopenAfterFailure);
             return;
         }
-        _view.ShowWorking("Preparing the game...");
+        _view.ShowWorking("正在准备游戏");
         StartupAsync().FireAndForget("Launcher startup");
     }
 
@@ -243,6 +243,8 @@ public partial class Launcher : Control
             ShowReopen(ModChangesReopen, openGameNext: true);
             return;
         }
+        if (_attempt != null) return;
+        _hall?.ShowGameLaunch(ModChangesPending ? "正在应用模组配置" : "正在检查启动环境");
         RunAsync(_view.Step == null ? null : SetupStep.Play, ModChangesPending ? PreparingModChanges : Starting, _ => Task.CompletedTask, PlayAsync).FireAndForget("Play");
     }
 
@@ -263,7 +265,10 @@ public partial class Launcher : Control
                 GD.Print($"Steam sign-in silent lock attempt before code mods (in use: {locked}).");
             }
         }
+        attempt.ThrowIfCancellationRequested();
+        _hall?.ShowGameLaunch("正在核对游戏授权");
         await _login.PrepareToPlayAsync(attempt);
+        attempt.ThrowIfCancellationRequested();
         await StartGameAsync(attempt);
     }
 
@@ -273,11 +278,15 @@ public partial class Launcher : Control
     /// </summary>
     private async Task<bool> LockForCodeModsAsync(CancellationToken attempt)
     {
-        if (!await _view.AskAsync(ModSignIn.LockQuestion, ModSignIn.LockConfirm, ModSignIn.LockCancel, canGoBack: true, heading: ModSignIn.Heading, cancel: attempt))
+        bool confirmed = _hall != null
+            ? await _hall.ConfirmModLockAsync(attempt)
+            : await _view.AskAsync(ModSignIn.LockQuestion, ModSignIn.LockConfirm, ModSignIn.LockCancel, canGoBack: true, heading: ModSignIn.Heading, cancel: attempt);
+        if (!confirmed)
         {
             ShowEntry();
             return false;
         }
+        _hall?.ShowGameLaunch("正在开启登录保护", cancellable: false);
         _view.ShowWorking(SteamAccount.Working);
         bool done;
         try { done = await _login.SetTokenLockAsync(true, attempt); }
@@ -285,7 +294,7 @@ public partial class Launcher : Control
         if (!done)
         {
             _view.SetNotice(Notice.Failure("Not changed", SteamAccount.NotChanged));
-            ShowEntry();
+            ShowEntry("未能开启登录保护，已取消启动。请重试或停用代码模组。", failed: true);
             return false;
         }
         GD.Print($"Steam sign-in lock turned on to play with code mods (in use: {_login.TokenLocked}).");
@@ -330,7 +339,7 @@ public partial class Launcher : Control
     /// The pack is new, or the warmup did not finish: mounts what preparation made, warms up the shaders, and asks for the one reopen. The warmup runs before the
     /// reopen because the phone's GPU may stop drawing during it until the app starts again; after the reopen it would need a second one.
     /// </summary>
-    private async Task<bool> FinishSetupAsync()
+    private async Task<bool> FinishSetupAsync(bool continueDownload = false)
     {
         if (!GameMount.MountPrepared())
         {
@@ -344,7 +353,7 @@ public partial class Launcher : Control
             if (_warmup.GetParent() == null) AddChild(_warmup);
             // Behind the launcher's own screen, which was there first.
             MoveChild(_warmup, 0);
-            try { await WarmShadersAsync(_stop.Token); }
+            try { await WarmShadersAsync(_stop.Token, continueDownload); }
             catch (OperationCanceledException) { return false; }
             catch (Exception error)
             {
@@ -354,12 +363,12 @@ public partial class Launcher : Control
                 return true;
             }
         }
-        ShowReopen(Reopen, openGameNext: true);
+        ShowReopen(Reopen, openGameNext: true, setupComplete: true);
         return true;
     }
 
     /// <summary>The screen the player closes the app from.</summary>
-    private void ShowReopen(string status, bool openGameNext = false, bool skipWarmup = false)
+    private void ShowReopen(string status, bool openGameNext = false, bool skipWarmup = false, bool setupComplete = false)
     {
         _settled = false;
         _hall?.Hide();
@@ -370,7 +379,7 @@ public partial class Launcher : Control
             try { File.WriteAllText(ProjectSettings.GlobalizePath(OpenGameNext), skipWarmup ? PlayWithoutWarmup : ""); }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException) { GD.PushError("Could not note the next launch: " + error.Message); }
         }
-        _view.ShowReopen(status);
+        _view.ShowReopen(status, setupComplete);
     }
 
     private static string? TakeOpenGameNext()
@@ -558,6 +567,8 @@ public partial class Launcher : Control
         if (!await ApplyModChangesAsync()) return;
         // The assembly loads here rather than at startup, so mod changes made before Play can still replace it. A build it does
         // not load with says so on the first screen, with the way to another version.
+        attempt.ThrowIfCancellationRequested();
+        _hall?.ShowGameLaunch("正在加载游戏资源", cancellable: false);
         _entry ??= LoadGame();
         if (_entry == null)
         {
@@ -606,6 +617,9 @@ public partial class Launcher : Control
         {
             var graphics = PhoneGraphicsSettings.Load(ProjectSettings.GlobalizePath("user://" + PhoneGraphicsSettings.FileName));
             DeviceHaptics.SuppressInLauncher = !graphics.HapticsEnabled;
+            _hall?.ShowGameLaunch("正在进入主菜单", cancellable: false);
+            if (_hall?.Visible == true)
+                await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
             await LauncherOrientation.UseGameAsync(GetWindow(), graphics.StartInPortrait, graphics.ScreenFit);
             await StartEntryAsync();
         }
@@ -638,6 +652,7 @@ public partial class Launcher : Control
     /// </summary>
     private async Task<bool> SignInForMultiplayerAsync(SteamConnection connection, CancellationToken attempt)
     {
+        _hall?.ShowGameLaunch("正在连接 Steam 多人游戏");
         _view.ShowProgress(ModSignIn.SigningIn, -1, canGoBack: true);
         connection.SuspendIdleTimeout();
         try
@@ -678,14 +693,24 @@ public partial class Launcher : Control
     }
 
     /// <summary>Compiles shaders ahead of play. A failure costs smoothness, never the game. The progress is on UIKit's screen, since the engine's may stop drawing.</summary>
-    private Task WarmShadersAsync(CancellationToken attempt)
+    private Task WarmShadersAsync(CancellationToken attempt, bool continueDownload)
     {
+        bool inline = continueDownload && _hallDownloadingAppId == 2868840 && _hall?.CanShowInlineSetup == true;
         return _warmup.RunAsync((done, total) =>
         {
             if (done % 10 == 0 || done == total)
                 GD.Print($"Warmup: {done} of {total} at {DateTime.Now:HH:mm:ss}. Footprint {MemoryFootprint.Read().Current / (1024 * 1024)} MB, thermal state {DevicePower.ThermalState()}.");
-            _view.ShowOverEngine(
-                $"Preparing effects for this {LauncherTheme.DeviceNoun()}: step {done} of {total}.\nThis takes a few minutes. If you leave the app, it carries on when you come back.", done / (double)Math.Max(total, 1));
+            double ratio = done / (double)Math.Max(total, 1);
+            double fraction = continueDownload ? EffectsStart + (1 - EffectsStart) * ratio : ratio;
+            string status = $"第 {done} / {total} 批 · 减少首次战斗时的卡顿";
+            if (inline)
+            {
+                UpdateInlineProgress(fraction, "正在准备画面特效", status);
+                inline = _hall?.CanShowInlineSetup == true;
+            }
+            // UIKit tracks the same progress behind the scenes. It can take over even
+            // if rendering stalls in the middle of a batch.
+            _view.ShowOverEngine(status, fraction, inline);
         }, attempt);
     }
 

@@ -98,18 +98,28 @@ public sealed partial class PhoneGraphics : Node
         }
     }
 
-    // Hand cards, hover tips, card reward choice, the reward tap guard, confirmed choices and relic paging run in both orientations.
+    // Hand cards run in both orientations; phone confirmation/reward/tip overrides only run in Portrait Mode (or proof mode)
+    // so standard landscape matches official desktop & Android behaviour 1:1.
+    private static bool UsePhoneSelectionOverrides => SafeAreaCanvas.IsPortrait || !PortraitLayout.UseNativeDesktopLandscape;
+
     private void OnTouchFrame()
     {
         if (!_gameRunning) return;
         SceneTree tree = GetTree();
         _touchCards.OnProcessFrame(tree);
-        _hoverTips.OnProcessFrame(tree);
-        _cardRewardChoice.OnProcessFrame();
-        _rewardTapGuard.OnProcessFrame();
-        _choiceConfirm.OnProcessFrame();
-        _relicPaging.OnProcessFrame();
-        _touchCards.SetHandHiddenBehindRewards(_rewardTapGuard.HasVisibleScreen || _cardRewardChoice.HasVisibleScreen);
+        if (UsePhoneSelectionOverrides)
+        {
+            _hoverTips.OnProcessFrame(tree);
+            _cardRewardChoice.OnProcessFrame();
+            _rewardTapGuard.OnProcessFrame();
+            _choiceConfirm.OnProcessFrame();
+            _relicPaging.OnProcessFrame();
+            _touchCards.SetHandHiddenBehindRewards(_rewardTapGuard.HasVisibleScreen || _cardRewardChoice.HasVisibleScreen);
+        }
+        else
+        {
+            _touchCards.SetHandHiddenBehindRewards(false);
+        }
     }
 
     /// <summary>Called once the real game has started and its settings save is loaded.</summary>
@@ -176,8 +186,11 @@ public sealed partial class PhoneGraphics : Node
 
     private void OnWindowInput(InputEvent input)
     {
-        _choiceConfirm.OnWindowInput(input);
-        _cardRewardChoice.OnWindowInput(input);
+        if (UsePhoneSelectionOverrides)
+        {
+            _choiceConfirm.OnWindowInput(input);
+            _cardRewardChoice.OnWindowInput(input);
+        }
         if (input is InputEventScreenTouch touch)
         {
             if (touch.Pressed) _touches.Add(touch.Index);
@@ -189,20 +202,23 @@ public sealed partial class PhoneGraphics : Node
 
     private void OnNodeAdded(Node node)
     {
-        if (node is Control selection && selection.GetType().BaseType?.Name == "NCardGridSelectionScreen")
-            selection.Connect(Node.SignalName.Ready, Callable.From(() => PhoneSelectionCount.Attach(selection)), (uint)ConnectFlags.OneShot);
-        if (node is Control rewards && rewards.GetType().Name == "NRewardsScreen")
-            rewards.Connect(Node.SignalName.Ready, Callable.From(() => PhoneRewardTapGuard.LabelSkipRewards(rewards)), (uint)ConnectFlags.OneShot);
         if (node is Control popup && popup.GetType().FullName == "MegaCrit.Sts2.Core.Nodes.Potions.NPotionPopup")
         {
             _potionPopup = popup;
             popup.TreeExiting += () => { if (_potionPopup == popup) _potionPopup = null; };
         }
-        _choiceConfirm.OnNodeAdded(node);
-        _cardRewardChoice.OnNodeAdded(node);
         _haptics.OnNodeAdded(node);
-        _rewardTapGuard.OnNodeAdded(node);
-        _relicPaging.OnNodeAdded(node);
+        if (UsePhoneSelectionOverrides)
+        {
+            if (node is Control selection && selection.GetType().BaseType?.Name == "NCardGridSelectionScreen")
+                selection.Connect(Node.SignalName.Ready, Callable.From(() => PhoneSelectionCount.Attach(selection)), (uint)ConnectFlags.OneShot);
+            if (node is Control rewards && rewards.GetType().Name == "NRewardsScreen")
+                rewards.Connect(Node.SignalName.Ready, Callable.From(() => PhoneRewardTapGuard.LabelSkipRewards(rewards)), (uint)ConnectFlags.OneShot);
+            _choiceConfirm.OnNodeAdded(node);
+            _cardRewardChoice.OnNodeAdded(node);
+            _rewardTapGuard.OnNodeAdded(node);
+            _relicPaging.OnNodeAdded(node);
+        }
         if (node is NSettingsScreen screen)
             screen.Connect(Node.SignalName.Ready, Callable.From(() => AddRows(screen)), (uint)ConnectFlags.OneShot);
     }

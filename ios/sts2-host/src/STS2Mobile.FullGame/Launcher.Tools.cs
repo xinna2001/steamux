@@ -91,12 +91,12 @@ public partial class Launcher
         {
             var result = await Task.Run(() => AppStorage.ClearShaderCache(userRoot, cachesRoot, bundleId), attempt);
             GD.Print($"Shader cache cleared: freed {result.FreedBytes} bytes ({result.RemovedItems} items, marker cleared: {result.WarmupMarkerCleared}).");
-            ShowReopen(ToolsScreen.ShaderCacheCleared(AppStorage.FormatBytes(result.FreedBytes)));
+            ShowReopen($"已清除特效缓存，释放了 {AppStorage.FormatBytes(result.FreedBytes)}。重新打开后将准备画面特效。");
         }
         catch (Exception error) when (error is not OperationCanceledException)
         {
             GD.PushError("Shader cache clear failed: " + error);
-            ShowReopen("The shader cache could not be cleared. Close and reopen the app before trying again.");
+            ShowReopen("清除特效缓存失败，请关闭并重新打开 SteaMux 后重试。");
         }
     }
 

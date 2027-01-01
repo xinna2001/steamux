@@ -170,9 +170,11 @@ public final class MainActivity extends Activity {
     // SteaMux ARMux-grade self-updater state
     private SteaMuxSelfUpdater.ReleaseInfo selfUpdateInfo = null;
     private String selfUpdateError = null;
+    private boolean selfUpdateCheckedOnce = false;
     private boolean checkingSelfUpdate = false;
     private boolean downloadingSelfUpdate = false;
     private int selfUpdatePercent = 0;
+    private final java.util.Map<Integer, Boolean> verifiedUpToDateApps = new java.util.HashMap<>();
 
     // Android 15 (API 35) edge-to-edge system bar insets & gesture-safe single-step back navigation
     private int topSystemInsetPx = 0;
@@ -625,6 +627,7 @@ public final class MainActivity extends Activity {
             if (info != null) {
                 selfUpdateInfo = info;
                 selfUpdateError = null;
+                selfUpdateCheckedOnce = true;
             } else if (userInitiated) {
                 selfUpdateError = "连不上更新源，请检查网络后重试。";
             }
@@ -1642,9 +1645,10 @@ public final class MainActivity extends Activity {
 
         if (installed) {
             threeCard.addView(hairline());
+            boolean alreadyCheckedUpToDate = Boolean.TRUE.equals(verifiedUpToDateApps.get(game.appId));
             int updateItemCount = 1 + mods.size();
-            String pillLabel = updateItemCount + " 项可检查";
-            threeCard.addView(makeBorderlessDetailRow(SteaMuxIcons.Kind.UPDATE_SYNC, "一键更新", pillLabel, true, true,
+            String rightLabel = alreadyCheckedUpToDate ? "已是最新 · 已核验" : (updateItemCount + " 项可检查");
+            threeCard.addView(makeBorderlessDetailRow(SteaMuxIcons.Kind.UPDATE_SYNC, "一键更新", rightLabel, !alreadyCheckedUpToDate, true,
                     () -> showOneTapUpdateSheet(game)));
         }
 
@@ -1988,6 +1992,36 @@ public final class MainActivity extends Activity {
                 game.appId == SteaMuxCatalogAndStore.APP_CARD_SURVIVAL ? "支持 .json / .zip" : "",
                 false, true, () -> openSystemArchivePicker(REQ_PICK_SAVE_ZIP)));
         body.addView(importCard);
+        spacer(body, 18);
+
+        // Section 4: 空间与卸载管理（支持一键清空 Mod / 卸载游戏本体，默认保留本机存档）
+        List<SteaMuxCatalogAndStore.ModItem> installedMods = store.listInstalledMods(game.appId);
+        boolean hasGamePayload = store.isInstalled(game.appId) || store.measureGameFilesBytes(game.appId) > 0;
+        body.addView(sectionTitle("空间与卸载管理（默认保留存档）"));
+        spacer(body, 8);
+        LinearLayout cleanCard = cardGroup();
+        cleanCard.addView(makeBorderlessDetailRow(SteaMuxIcons.Kind.PUZZLE, "一键清空全部 Mod",
+                installedMods.isEmpty() ? "暂无已装 Mod" : ("共 " + installedMods.size() + " 个"),
+                false, !installedMods.isEmpty(), () -> {
+                    if (installedMods.isEmpty()) {
+                        toast("当前尚未安装任何 Mod");
+                        return;
+                    }
+                    showClearAllModsSheet(game);
+                }));
+        cleanCard.addView(hairline());
+        cleanCard.addView(makeBorderlessDetailRow(SteaMuxIcons.Kind.TRASH, "卸载游戏本体",
+                hasGamePayload ? "释放空间 · 保留存档" : "尚未安装",
+                false, hasGamePayload, () -> {
+                    if (!hasGamePayload) {
+                        toast("当前游戏本体尚未安装");
+                        return;
+                    }
+                    showUninstallGameSheet(game);
+                }));
+        body.addView(cleanCard);
+        spacer(body, 7);
+        body.addView(label("提示：若从手机系统桌面直接卸载 SteaMux 应用，系统会一并删除应用内的游戏、Mod 与本机存档（卸载应用前请先导出存档备份）。", 11.5f, C_MUTED, false));
     }
 
     // =========================================================================
@@ -3260,10 +3294,12 @@ public final class MainActivity extends Activity {
             updateRight = "正在下载 " + selfUpdatePercent + "%";
             highlightPill = true;
         } else if (checkingSelfUpdate) {
-            updateRight = "检查中...";
+            updateRight = "正在检查...";
         } else if (selfUpdateInfo != null && selfUpdateInfo.hasUpdate) {
-            updateRight = "v" + selfUpdateInfo.latestVersion;
+            updateRight = "发现 v" + selfUpdateInfo.latestVersion;
             highlightPill = true;
+        } else if (selfUpdateCheckedOnce && selfUpdateError == null) {
+            updateRight = "已是最新版 · v" + installedVer;
         } else {
             updateRight = "v" + installedVer;
         }
@@ -3341,15 +3377,187 @@ public final class MainActivity extends Activity {
 
     private void showStorageInfoSheetAsync() {
         bgPool.execute(() -> {
-            final String used = store.getUsedStorageLabel();
+            final int instCount = store.countInstalledGames();
+            final String usedGames = store.getUsedGameAndModsStorageLabel();
+            final String usedSaves = store.getUsedSavesStorageLabel();
             final String free = store.getFreeStorageLabel();
             uiHandler.post(() -> {
                 if (isFinishing() || isDestroyed()) return;
-                showInfoSheet("存储空间",
-                        "已安装游戏与存档占用：" + used + "\n"
-                                + "手机剩余可用空间：" + free);
+                LinearLayout c = new LinearLayout(this);
+                c.setOrientation(LinearLayout.VERTICAL);
+                Dialog d = createBottomSheet(c);
+                c.addView(buildSheetHeaderWithClose("手机存储空间", d));
+                spacer(c, 8);
+                c.addView(label(
+                        "已安装游戏：" + instCount + " / " + store.getAllGames().size() + " 款\n"
+                                + "游戏本体与 Mod 占用：" + usedGames + "\n"
+                                + "本地存档与快照占用：" + usedSaves + "\n"
+                                + "手机剩余可用空间：" + free,
+                        13.5f, C_SUB, false));
+
+                List<SteaMuxCatalogAndStore.GameSpec> removable = new ArrayList<>();
+                for (SteaMuxCatalogAndStore.GameSpec g : store.getAllGames()) {
+                    if (store.isInstalled(g.appId) || store.measureGameFilesBytes(g.appId) > 0 || !store.listInstalledMods(g.appId).isEmpty()) {
+                        removable.add(g);
+                    }
+                }
+                if (!removable.isEmpty()) {
+                    spacer(c, 14);
+                    LinearLayout listCard = cardGroup();
+                    listCard.setBackground(box(0xFF111B28, 14, 0xFF213247, 1));
+                    for (int i = 0; i < removable.size(); i++) {
+                        if (i > 0) listCard.addView(hairline());
+                        final SteaMuxCatalogAndStore.GameSpec g = removable.get(i);
+                        final boolean hasGame = store.isInstalled(g.appId) || store.measureGameFilesBytes(g.appId) > 0;
+                        int modCnt = store.listInstalledMods(g.appId).size();
+                        String tag = hasGame
+                                ? (modCnt > 0 ? ("本体 + " + modCnt + " 个 Mod") : "已安装本体")
+                                : ("仅 " + modCnt + " 个 Mod");
+                        listCard.addView(makeBorderlessDetailRow(SteaMuxIcons.Kind.TRASH, "清理《" + g.titleZh + "》", tag, false, true, () -> {
+                            d.dismiss();
+                            if (hasGame) showUninstallGameSheet(g);
+                            else showClearAllModsSheet(g);
+                        }));
+                    }
+                    c.addView(listCard);
+                }
+
+                spacer(c, 16);
+                c.addView(makeFullCtaButton("知道了", C_EMERALD, C_EMERALD_INK, null, d::dismiss));
+                disableHapticsTree(c);
+                d.show();
             });
         });
+    }
+
+    private void showClearAllModsSheet(final SteaMuxCatalogAndStore.GameSpec game) {
+        final List<SteaMuxCatalogAndStore.ModItem> mods = store.listInstalledMods(game.appId);
+        final long modBytes = store.measureModsBytes(game.appId);
+        String sizePart = modBytes > 0 ? ("（约 " + SteaMuxCatalogAndStore.formatBytes(modBytes) + "）") : "";
+
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        Dialog d = createBottomSheet(c);
+        c.addView(buildSheetHeaderWithClose("清空《" + game.titleZh + "》全部 Mod？", d));
+        spacer(c, 8);
+        c.addView(label("将一键移除已安装的 " + mods.size() + " 个模组文件" + sizePart + "，并切回纯净原版模式。", 13.5f, C_SUB, false));
+        spacer(c, 12);
+        c.addView(makeShieldSafetyNote("游戏本体、原版存档与 Mod 历史存档均完整保留，不会被删除。"));
+        spacer(c, 16);
+
+        c.addView(makeFullCtaButton("确认清空全部 Mod" + sizePart, 0xFF2C1518, C_DANGER, SteaMuxIcons.Kind.TRASH, () -> {
+            d.dismiss();
+            bgPool.execute(() -> {
+                try {
+                    final long freed = store.clearAllMods(game.appId);
+                    uiHandler.post(() -> {
+                        verifiedUpToDateApps.remove(game.appId);
+                        rebuild();
+                        toast("已清空《" + game.titleZh + "》全部 Mod，释放 " + SteaMuxCatalogAndStore.formatBytes(freed));
+                    });
+                } catch (Exception e) {
+                    uiHandler.post(() -> toast(formatModActionFailure("清空 Mod 失败：", e)));
+                }
+            });
+        }));
+        spacer(c, 10);
+        c.addView(makeCenteredTextCancel("取消", d::dismiss));
+        disableHapticsTree(c);
+        d.show();
+    }
+
+    private void showUninstallGameSheet(final SteaMuxCatalogAndStore.GameSpec game) {
+        final long gameBytes = store.measureGameFilesBytes(game.appId);
+        final long modBytes = store.measureModsBytes(game.appId);
+        final long saveBytes = store.measureSavesBytes(game.appId);
+        final int modCount = store.listInstalledMods(game.appId).size();
+        final boolean[] alsoMods = new boolean[]{modCount > 0};
+        final boolean[] alsoSaves = new boolean[]{false};
+
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        Dialog d = createBottomSheet(c);
+        c.addView(buildSheetHeaderWithClose("卸载《" + game.titleZh + "》", d));
+        spacer(c, 8);
+        c.addView(label("释放这台手机上的游戏文件空间，默认完整保留你的本机存档与备份快照。", 13f, C_SUB, false));
+        spacer(c, 12);
+
+        final TextView confirmBtn = new TextView(this);
+        confirmBtn.setHapticFeedbackEnabled(false);
+        confirmBtn.setTextSize(15.5f);
+        confirmBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        confirmBtn.setTextColor(C_DANGER);
+        confirmBtn.setGravity(Gravity.CENTER);
+        confirmBtn.setMinimumHeight(dp(50));
+        confirmBtn.setBackground(box(0xFF2C1518, 14, 0xFF5C2329, 1));
+
+        final Runnable refreshUninstallBtn = () -> {
+            long total = gameBytes + (alsoMods[0] ? modBytes : 0L) + (alsoSaves[0] ? saveBytes : 0L);
+            String sz = total > 0 ? (" · 释放 " + SteaMuxCatalogAndStore.formatBytes(total)) : "";
+            confirmBtn.setText((alsoSaves[0] ? "卸载并删除存档" : "确认卸载（保留存档）") + sz);
+        };
+
+        LinearLayout optCard = cardGroup();
+        optCard.setBackground(box(0xFF111B28, 14, 0xFF213247, 1));
+        if (modCount > 0) {
+            optCard.addView(makeGreenCheckboxRow(
+                    "同时清空全部 Mod（" + modCount + " 个）",
+                    "一并清理模组目录，下次可重新安装",
+                    modBytes > 0 ? SteaMuxCatalogAndStore.formatBytes(modBytes) : "",
+                    true,
+                    on -> {
+                        alsoMods[0] = on;
+                        refreshUninstallBtn.run();
+                    }));
+            optCard.addView(hairline());
+        }
+        optCard.addView(makeGreenCheckboxRow(
+                "同时删除当前账号的本机存档",
+                "默认不勾选！勾选后原版存档、Mod 存档与备份将一并清除",
+                saveBytes > 0 ? SteaMuxCatalogAndStore.formatBytes(saveBytes) : "谨慎勾选",
+                false,
+                on -> {
+                    alsoSaves[0] = on;
+                    refreshUninstallBtn.run();
+                }));
+        c.addView(optCard);
+        spacer(c, 12);
+        c.addView(makeShieldSafetyNote("卸载游戏本体不会退出 Steam 账号；若直接从桌面卸载 SteaMux App，系统会清除应用内的全部游戏与本机存档。"));
+        spacer(c, 16);
+
+        refreshUninstallBtn.run();
+        confirmBtn.setOnClickListener(v -> {
+            final boolean clearModsNow = alsoMods[0];
+            final boolean clearSavesNow = alsoSaves[0];
+            d.dismiss();
+            bgPool.execute(() -> {
+                try {
+                    long freed = store.uninstallGameFilesKeepSaves(game.appId);
+                    if (clearModsNow) {
+                        freed += store.clearAllMods(game.appId);
+                    }
+                    if (clearSavesNow) {
+                        freed += store.clearCurrentAccountSaves(game.appId);
+                    }
+                    final long finalFreed = freed;
+                    uiHandler.post(() -> {
+                        failedDownloadApps.remove(game.appId);
+                        verifiedUpToDateApps.remove(game.appId);
+                        rebuild();
+                        toast("已卸载《" + game.titleZh + "》，释放 "
+                                + SteaMuxCatalogAndStore.formatBytes(finalFreed)
+                                + (clearSavesNow ? "（含本机存档已清理）" : "（本机存档已完整保留）"));
+                    });
+                } catch (Exception e) {
+                    uiHandler.post(() -> toast("卸载清理未完成：" + e.getMessage()));
+                }
+            });
+        });
+        c.addView(confirmBtn);
+        spacer(c, 10);
+        c.addView(makeCenteredTextCancel("取消", d::dismiss));
+        disableHapticsTree(c);
+        d.show();
     }
 
     private View buildSheetHeaderWithClose(String title, Dialog d) {
@@ -3416,30 +3624,78 @@ public final class MainActivity extends Activity {
         actionBtn.setMinimumHeight(dp(50));
         actionBtn.setBackground(box(C_EMERALD, 14, 0, 0));
 
+        final TextView recheckLink = label("重新检查更新", 13.5f, C_CYAN_TEXT, true);
+        recheckLink.setHapticFeedbackEnabled(false);
+        recheckLink.setGravity(Gravity.CENTER);
+        recheckLink.setMinimumHeight(dp(38));
+        recheckLink.setPadding(0, dp(10), 0, 0);
+        recheckLink.setVisibility(View.GONE);
+
         Runnable refreshCardUi = () -> {
             SteaMuxSelfUpdater.ReleaseInfo cur = selfUpdateInfo;
             boolean upd = cur != null && cur.hasUpdate;
-            verTv.setText(upd
-                    ? ("发现新版本  v" + cur.latestVersion + "（当前 v" + installedVer + "）")
-                    : ("当前版本  v" + installedVer));
-            verTv.setTextColor(upd ? C_CYAN_TEXT : C_SUB);
+            if (checkingSelfUpdate) {
+                verTv.setText("正在检查更新（当前 v" + installedVer + "）");
+                verTv.setTextColor(C_CYAN_TEXT);
+            } else if (upd) {
+                verTv.setText("发现新版本  v" + cur.latestVersion + "（当前 v" + installedVer + "）");
+                verTv.setTextColor(C_CYAN_TEXT);
+            } else if (selfUpdateCheckedOnce && selfUpdateError == null) {
+                verTv.setText("当前已是最新版本  v" + installedVer);
+                verTv.setTextColor(C_EMERALD);
+            } else {
+                verTv.setText("当前版本  v" + installedVer);
+                verTv.setTextColor(C_SUB);
+            }
             if (selfUpdateError != null) {
                 errTv.setText(selfUpdateError);
                 errTv.setVisibility(View.VISIBLE);
             } else {
                 errTv.setVisibility(View.GONE);
             }
+            recheckLink.setVisibility((selfUpdateCheckedOnce && !upd && !checkingSelfUpdate && !downloadingSelfUpdate && selfUpdateError == null)
+                    ? View.VISIBLE : View.GONE);
             if (downloadingSelfUpdate) {
                 actionBtn.setText("正在下载 " + selfUpdatePercent + "%...");
+                actionBtn.setTextColor(C_EMERALD_INK);
+                actionBtn.setBackground(box(C_EMERALD, 14, 0, 0));
             } else if (checkingSelfUpdate) {
                 actionBtn.setText("正在检查...");
+                actionBtn.setTextColor(C_SUB);
+                actionBtn.setBackground(box(C_ELEVATED, 14, 0, 0));
             } else if (upd) {
-                actionBtn.setText(SteaMuxSelfUpdater.hasVerifiedReadyApk() ? "立即安装" : "立即更新");
+                actionBtn.setText(SteaMuxSelfUpdater.hasVerifiedReadyApk()
+                        ? ("立即安装 v" + cur.latestVersion)
+                        : ("更新到最新版 v" + cur.latestVersion));
+                actionBtn.setTextColor(C_EMERALD_INK);
+                actionBtn.setBackground(box(C_EMERALD, 14, 0, 0));
+            } else if (selfUpdateError != null) {
+                actionBtn.setText("重新检查");
+                actionBtn.setTextColor(C_EMERALD_INK);
+                actionBtn.setBackground(box(C_EMERALD, 14, 0, 0));
+            } else if (selfUpdateCheckedOnce) {
+                actionBtn.setText("已是最新版本");
+                actionBtn.setTextColor(C_EMERALD);
+                actionBtn.setBackground(box(0xFF0C2920, 14, 0xFF1E5D48, 1));
             } else {
-                actionBtn.setText(selfUpdateError != null ? "重试" : "检查更新");
+                actionBtn.setText("检查更新");
+                actionBtn.setTextColor(C_EMERALD_INK);
+                actionBtn.setBackground(box(C_EMERALD, 14, 0, 0));
             }
         };
         refreshCardUi.run();
+
+        Runnable triggerFreshCheck = () -> {
+            if (downloadingSelfUpdate || checkingSelfUpdate) return;
+            errTv.setVisibility(View.GONE);
+            triggerSelfUpdateCheckInternal(true, () -> {
+                if (d.isShowing()) {
+                    refreshCardUi.run();
+                }
+            });
+            refreshCardUi.run();
+        };
+        recheckLink.setOnClickListener(v -> triggerFreshCheck.run());
 
         actionBtn.setOnClickListener(v -> {
             if (downloadingSelfUpdate || checkingSelfUpdate) return;
@@ -3475,20 +3731,14 @@ public final class MainActivity extends Activity {
                 } else {
                     checkCellularGateThenRun(" SteaMux v" + cur.latestVersion + " 更新包", startSelfDl);
                 }
+            } else if (selfUpdateCheckedOnce && selfUpdateError == null) {
+                d.dismiss();
             } else {
-                actionBtn.setText("正在检查...");
-                errTv.setVisibility(View.GONE);
-                triggerSelfUpdateCheckInternal(true, () -> {
-                    if (d.isShowing()) {
-                        refreshCardUi.run();
-                        if (selfUpdateError == null && (selfUpdateInfo == null || !selfUpdateInfo.hasUpdate)) {
-                            verTv.setText("当前已是最新版本  v" + installedVer);
-                        }
-                    }
-                });
+                triggerFreshCheck.run();
             }
         });
         c.addView(actionBtn);
+        c.addView(recheckLink);
 
         spacer(c, 14);
         LinearLayout relLink = new LinearLayout(this);
@@ -3652,6 +3902,7 @@ public final class MainActivity extends Activity {
                             ? store.verifyAndSyncSelectedMods(game.appId, selectedMods)
                             : 0;
                     uiHandler.post(() -> {
+                        verifiedUpToDateApps.put(game.appId, true);
                         if (game.appId == SteaMuxCatalogAndStore.APP_STS2 && doBase) {
                             startSts2EngineDownloadAndInstall(game);
                         } else {
