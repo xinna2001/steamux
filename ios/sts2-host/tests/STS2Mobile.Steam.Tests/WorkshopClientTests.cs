@@ -229,7 +229,7 @@ public sealed class WorkshopClientTests
         Assert.Equal("https://images.steamusercontent.com/ugc/42/preview.webp", item.PreviewUrl);
         Assert.Equal(12345u, item.Subscriptions);
         Assert.Equal(0.96f, item.VoteScore, precision: 3);
-        Assert.Contains("卡牌", item.Tags);
+        Assert.Contains("卡牌", item.TagList);
 
         await Client.BrowsePageAsync("", WorkshopBrowseSort.MostSubscribed, page: 2);
         var subSortReq = (CPublishedFile_QueryFiles_Request)_steam.Requests[^1].Request;

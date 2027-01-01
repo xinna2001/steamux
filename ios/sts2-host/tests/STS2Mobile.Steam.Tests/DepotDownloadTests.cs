@@ -222,6 +222,9 @@ public sealed class DepotDownloadTests : IDisposable
         Assert.True(SteamDepot.IsUsable(true, "cache1-tyo3.steamcontent.com", 443, false, false, [7, 8], 7));
     }
 
+    private static Server MakeCdnServer(string host, int port, Server.ConnectionProtocol protocol) =>
+        new() { Host = host, VHost = host, Port = port, Protocol = protocol };
+
     [Fact]
     public async Task SelectContentServersFallsBackToOfficialApacCellsWhenDefaultCellReturnsHttpOnlyChinaNodes()
     {
@@ -233,14 +236,14 @@ public sealed class DepotDownloadTests : IDisposable
                 return cellId switch
                 {
                     null => Task.FromResult<IReadOnlyCollection<Server>>([
-                        ServerRecord.CreateServer("alibaba.cdn.steampipe.steamcontent.com", 80, Server.ConnectionProtocol.HTTP),
-                        ServerRecord.CreateServer("xz.pphimalayanrt.com", 80, Server.ConnectionProtocol.HTTP),
+                        MakeCdnServer("alibaba.cdn.steampipe.steamcontent.com", 80, Server.ConnectionProtocol.HTTP),
+                        MakeCdnServer("xz.pphimalayanrt.com", 80, Server.ConnectionProtocol.HTTP),
                     ]),
                     33u => Task.FromResult<IReadOnlyCollection<Server>>([
-                        ServerRecord.CreateServer("cache1-hkg1.steamcontent.com", 443, Server.ConnectionProtocol.HTTPS),
+                        MakeCdnServer("cache1-hkg1.steamcontent.com", 443, Server.ConnectionProtocol.HTTPS),
                     ]),
                     32u => Task.FromResult<IReadOnlyCollection<Server>>([
-                        ServerRecord.CreateServer("cache2-tyo1.steamcontent.com", 443, Server.ConnectionProtocol.HTTPS),
+                        MakeCdnServer("cache2-tyo1.steamcontent.com", 443, Server.ConnectionProtocol.HTTPS),
                     ]),
                     _ => Task.FromResult<IReadOnlyCollection<Server>>([]),
                 };
@@ -267,7 +270,7 @@ public sealed class DepotDownloadTests : IDisposable
         var httpOnlyErr = await Assert.ThrowsAsync<SteamContentUnavailableException>(() =>
             SteamDepot.SelectContentServersAsync(
                 (_, _) => Task.FromResult<IReadOnlyCollection<Server>>([
-                    ServerRecord.CreateServer("alibaba.cdn.steampipe.steamcontent.com", 80, Server.ConnectionProtocol.HTTP),
+                    MakeCdnServer("alibaba.cdn.steampipe.steamcontent.com", 80, Server.ConnectionProtocol.HTTP),
                 ]),
                 appId: 2868840u,
                 CancellationToken.None,
