@@ -222,8 +222,23 @@ public sealed class DepotDownloadTests : IDisposable
         Assert.True(SteamDepot.IsUsable(true, "cache1-tyo3.steamcontent.com", 443, false, false, [7, 8], 7));
     }
 
-    private static Server MakeCdnServer(string host, int port, Server.ConnectionProtocol protocol) =>
-        new() { Host = host, VHost = host, Port = port, Protocol = protocol };
+    private static Server MakeCdnServer(string host, int port, Server.ConnectionProtocol protocol)
+    {
+        var s = new Server();
+        static void Set(Server target, string propName, object value)
+        {
+            var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic;
+            var prop = typeof(Server).GetProperty(propName, flags);
+            if (prop?.SetMethod != null) { prop.SetValue(target, value); return; }
+            var field = typeof(Server).GetField($"<{propName}>k__BackingField", flags);
+            field!.SetValue(target, value);
+        }
+        Set(s, nameof(Server.Host), host);
+        Set(s, nameof(Server.VHost), host);
+        Set(s, nameof(Server.Port), port);
+        Set(s, nameof(Server.Protocol), protocol);
+        return s;
+    }
 
     [Fact]
     public async Task SelectContentServersFallsBackToOfficialApacCellsWhenDefaultCellReturnsHttpOnlyChinaNodes()
