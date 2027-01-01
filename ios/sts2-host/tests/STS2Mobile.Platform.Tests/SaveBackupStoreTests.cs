@@ -403,6 +403,102 @@ public sealed class SaveBackupStoreTests : IDisposable
         Assert.Equal("other-account-backup", Read($"save-backups/{MixedId}/steam/{OtherAccount}/profile1/saves/progress.save"));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AccountPurgeKeepsOnlyCommittedSettingsAcrossAnInterruptedRestore(bool hasStaging)
+    {
+        string live = Path.Combine(_sandbox, "steam", Account);
+        Put($"steam/{Account}/settings.save.backup", "backup settings");
+        Put($"steam/{OtherAccount}/profile1/saves/progress.save", "other progress");
+        Directory.Move(live, live + ".restore-previous");
+        if (hasStaging)
+        {
+            Put($"steam/{Account}.restore-staging/settings.save", "uncommitted");
+            Put($"steam/{Account}.restore-staging/profile2/saves/progress.save", "new");
+        }
+        long expected = "live progress".Length + "live modded".Length + (hasStaging ? "uncommitted".Length + "new".Length : 0);
+        Assert.Equal(expected, _backups.MeasureAccountCleanupBytes(Account));
+        Assert.False(Directory.Exists(live));
+        Assert.Equal("live progress", Read($"steam/{Account}.restore-previous/profile1/saves/progress.save"));
+        Assert.Equal("current settings", Read($"steam/{Account}.restore-previous/settings.save"));
+        if (hasStaging) Assert.Equal("uncommitted", Read($"steam/{Account}.restore-staging/settings.save"));
+
+        Assert.Equal(expected, _backups.PurgeAccountSavesAndStaging(Account, out int conflicts));
+        Assert.Equal(0, conflicts);
+        Assert.Equal("current settings", Read($"steam/{Account}/settings.save"));
+        Assert.Equal("backup settings", Read($"steam/{Account}/settings.save.backup"));
+        Assert.Equal(2, Directory.GetFileSystemEntries(live).Length);
+        Assert.False(Directory.Exists(live + ".restore-previous"));
+        Assert.False(Directory.Exists(live + ".restore-staging"));
+        Assert.Equal("other progress", Read($"steam/{OtherAccount}/profile1/saves/progress.save"));
+        Assert.Equal(0, _backups.PurgeAccountSavesAndStaging(Account, out _));
+    }
+
+    [Fact]
+    public void AccountPurgePrefersLiveSettingsOverEitherRestoreDirectory()
+    {
+        Put($"steam/{Account}.restore-previous/settings.save", "previous");
+        Put($"steam/{Account}.restore-previous/settings.save.backup", "stale");
+        Put($"steam/{Account}.restore-staging/settings.save", "staged");
+        long measured = _backups.MeasureAccountCleanupBytes(Account);
+        Assert.Equal(measured, _backups.PurgeAccountSavesAndStaging(Account, out _));
+        Assert.Equal("current settings", Read($"steam/{Account}/settings.save"));
+        Assert.False(File.Exists(Path.Combine(_sandbox, "steam", Account, "settings.save.backup")));
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void AccountPurgeDoesNotCreateALiveDirectoryWithoutSettings(bool previous, bool staging)
+    {
+        string live = Path.Combine(_sandbox, "steam", Account);
+        Directory.Delete(live, recursive: true);
+        if (previous) Put($"steam/{Account}.restore-previous/profile1/saves/progress.save", "old");
+        if (staging) Put($"steam/{Account}.restore-staging/profile1/saves/progress.save", "new");
+        long measured = _backups.MeasureAccountCleanupBytes(Account);
+        Assert.False(Directory.Exists(live));
+        Assert.Equal((previous ? 3L : 0L) + (staging ? 3L : 0L), measured);
+        Assert.Equal(measured, _backups.PurgeAccountSavesAndStaging(Account, out _));
+        Assert.False(Directory.Exists(live));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AccountPurgeRejectsStagingOnlySettingsBeforeDeletingAnyBackup(bool previous)
+    {
+        string live = Path.Combine(_sandbox, "steam", Account);
+        var backup = _backups.CreateManualBackup(Account, DateTime.UtcNow);
+        Assert.NotNull(backup);
+        Directory.Delete(live, recursive: true);
+        if (previous) Put($"steam/{Account}.restore-previous/profile1/saves/progress.save", "old");
+        Put($"steam/{Account}.restore-staging/settings.save", "uncommitted");
+        Assert.Throws<IOException>(() => _backups.MeasureAccountCleanupBytes(Account));
+        Assert.Throws<IOException>(() => _backups.PurgeAccountSavesAndStaging(Account, out _));
+        Assert.Equal(backup, Assert.Single(_backups.List(Account)));
+        Assert.Equal("uncommitted", Read($"steam/{Account}.restore-staging/settings.save"));
+        Assert.False(Directory.Exists(live));
+    }
+
+    [Fact]
+    public void AccountPurgeNeverFollowsAnotherAccountsDirectoryThroughRollback()
+    {
+        string live = Path.Combine(_sandbox, "steam", Account);
+        string other = Path.Combine(_sandbox, "steam", OtherAccount);
+        Directory.Delete(live, recursive: true);
+        Put($"steam/{OtherAccount}/settings.save", "other settings");
+        Put($"steam/{OtherAccount}/profile1/saves/progress.save", "other progress");
+        Directory.CreateSymbolicLink(live + ".restore-previous", other);
+        Assert.Throws<IOException>(() => _backups.MeasureAccountCleanupBytes(Account));
+        Assert.Throws<IOException>(() => _backups.PurgeAccountSavesAndStaging(Account, out _));
+        Assert.Equal("other settings", Read($"steam/{OtherAccount}/settings.save"));
+        Assert.Equal("other progress", Read($"steam/{OtherAccount}/profile1/saves/progress.save"));
+        Assert.False(Directory.Exists(live));
+    }
+
     private void CreateSwitchBackup(string id, string account, string progress)
     {
         Put($"save-backups/{id}/steam/{account}/profile1/saves/progress.save", progress);

@@ -7,6 +7,7 @@ import android.app.Activity;
 import android.app.Dialog;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Outline;
 import android.graphics.Typeface;
@@ -166,6 +167,7 @@ public final class MainActivity extends Activity {
     private String downloadBytesLabel = "";
     private boolean[] downloadCancelFlag = new boolean[]{false};
     private File pendingEngineApkFile = null;
+    private long engineStampBeforeInstall = -1L;
 
     // SteaMux ARMux-grade self-updater state
     private SteaMuxSelfUpdater.ReleaseInfo selfUpdateInfo = null;
@@ -344,15 +346,13 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         activeTourInstance = new WeakReference<>(this);
-        if (pendingEngineApkFile != null && store.isSts2EngineApkInstalled()) {
-            pendingEngineApkFile = null;
-            Set<String> allSts2ModIds = new HashSet<>();
-            for (SteaMuxCatalogAndStore.ModItem m : store.listInstalledMods(SteaMuxCatalogAndStore.APP_STS2)) {
-                allSts2ModIds.add(m.id);
+        // Returning from the installer is not proof of an update to the game or its mods.
+        if (engineStampBeforeInstall >= 0L) {
+            long before = engineStampBeforeInstall;
+            engineStampBeforeInstall = -1L;
+            if (engineInstallStamp() > before) {
+                toast("《杀戮尖塔 2》运行器已安装就绪");
             }
-            store.recordVerificationOutcome(SteaMuxCatalogAndStore.APP_STS2, true, allSts2ModIds, true);
-            verifiedUpToDateApps.put(SteaMuxCatalogAndStore.APP_STS2, true);
-            toast("《杀戮尖塔 2》Godot 4.5.1 运行时已安装就绪！");
         }
         SteaMuxSelfUpdater.resumePendingInstallIfPermitted(this);
         rebuild();
@@ -1891,7 +1891,6 @@ public final class MainActivity extends Activity {
                 uiHandler.post(() -> {
                     downloadingEngine = false;
                     failedDownloadApps.remove(game.appId);
-                    pendingEngineApkFile = apk;
                     rebuild();
                     promptInstallDownloadedApk(apk);
                 });
@@ -1911,8 +1910,19 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private long engineInstallStamp() {
+        try {
+            return getPackageManager().getPackageInfo(SteaMuxCatalogAndStore.STS2_ENGINE_PACKAGE, 0).lastUpdateTime;
+        } catch (PackageManager.NameNotFoundException absent) {
+            return 0L;
+        } catch (RuntimeException unavailable) {
+            return -1L;
+        }
+    }
+
     private void promptInstallDownloadedApk(File apkFile) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !getPackageManager().canRequestPackageInstalls()) {
+            pendingEngineApkFile = apkFile;
             toast("请先允许 SteaMux 安装《杀戮尖塔 2》原生运行引擎");
             Intent perm = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName()));
             startActivityForResult(perm, REQ_INSTALL_ENGINE_APK);
@@ -1922,6 +1932,7 @@ public final class MainActivity extends Activity {
         Intent install = new Intent(Intent.ACTION_VIEW);
         install.setDataAndType(contentUri, "application/vnd.android.package-archive");
         install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+        engineStampBeforeInstall = engineInstallStamp();
         startActivity(install);
     }
 
@@ -3951,7 +3962,8 @@ public final class MainActivity extends Activity {
             d.dismiss();
             bgPool.execute(() -> {
                 try {
-                    if (store.hasAnySaves(game.appId)) {
+                    final boolean hasSavesToBackUp = store.hasAnySaves(game.appId);
+                    if (hasSavesToBackUp) {
                         SteaMuxCatalogAndStore.BackupEntry bk = store.createBackup(game.appId, false);
                         if (bk == null || bk.fileCount <= 0) {
                             throw new java.io.IOException("无法写入自动备份槽位");
@@ -3972,20 +3984,16 @@ public final class MainActivity extends Activity {
                             verifiedUpToDateApps.remove(game.appId);
                             startSts2EngineDownloadAndInstall(game);
                         } else {
-                            boolean onlineOk = (game.appId == SteaMuxCatalogAndStore.APP_STS2) && store.isSts2EngineApkInstalled();
-                            store.recordVerificationOutcome(game.appId, doBase, selectedMods, onlineOk);
+                            store.recordVerificationOutcome(game.appId, doBase, selectedMods, false);
                             if (store.describeVerifiedRightLabel(game.appId, store.listInstalledMods(game.appId), true) != null) {
                                 verifiedUpToDateApps.put(game.appId, true);
                             } else {
                                 verifiedUpToDateApps.remove(game.appId);
                             }
                             rebuild();
-                            String doneMsg = (doBase && verifiedMods > 0)
-                                    ? ("已完成存档备份、游戏本体与 " + verifiedMods + " 个勾选 Mod 挂载核验")
-                                    : (verifiedMods > 0
-                                            ? ("已完成存档备份与 " + verifiedMods + " 个勾选 Mod 完整性及挂载核验")
-                                            : ("已完成存档备份与《" + game.titleZh + "》本体核验"));
-                            toast(doneMsg);
+                            String scope = doBase ? "《" + game.titleZh + "》本体" : "";
+                            if (verifiedMods > 0) scope += (doBase ? "和 " : "") + verifiedMods + " 个所选 Mod";
+                            toast((hasSavesToBackUp ? "存档已备份，" : "") + scope + "已核验");
                         }
                     });
                 } catch (Exception backupErr) {
@@ -5304,8 +5312,15 @@ public final class MainActivity extends Activity {
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQ_INSTALL_ENGINE_APK && pendingEngineApkFile != null) {
+            File apk = pendingEngineApkFile;
+            pendingEngineApkFile = null;
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || getPackageManager().canRequestPackageInstalls()) {
-                promptInstallDownloadedApk(pendingEngineApkFile);
+                // Let the permission screen's own resume finish before observing the installer.
+                uiHandler.post(() -> {
+                    if (!isFinishing() && !isDestroyed()) promptInstallDownloadedApk(apk);
+                });
+            } else {
+                toast("未获得安装权限，已取消本次安装");
             }
             return;
         }

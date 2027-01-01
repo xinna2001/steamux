@@ -312,11 +312,17 @@ public partial class Launcher : Control
     /// <summary>Makes the game's assembly and pack from what is in the folder, offering to try again if that fails.</summary>
     private async Task<PreparationResult> PrepareGameAsync()
     {
+        void Progress(int done, int total) => Callable.From(() => ShowTextures(done, total)).CallDeferred();
+        bool retryInHall = false;
         while (true)
         {
             try
             {
-                return await GamePreparation.RunAsync((done, total) => Callable.From(() => ShowTextures(done, total)).CallDeferred());
+                // Startup has no outer RunAsync to dismiss a retry overlay. Leave the original Play overlay alone.
+                if (!retryInHall || _hall == null) return await GamePreparation.RunAsync(Progress);
+                _hall.ShowGameLaunch("正在重新准备游戏资源", cancellable: false);
+                try { return await GamePreparation.RunAsync(Progress); }
+                finally { _hall.SetBusyOverlay(null); }
             }
             catch (Exception error)
             {
@@ -327,7 +333,7 @@ public partial class Launcher : Control
                     bool retry = await _hall.ConfirmPreparationRetryAsync(hallMsg, _stop.Token);
                     if (!retry)
                         return new PreparationResult(PreparationStatus.Refused, hallMsg);
-                    _hall.ShowGameLaunch("正在重新准备游戏资源", cancellable: false);
+                    retryInHall = true;
                     continue;
                 }
                 // What it already did is kept, so trying again does not start over.

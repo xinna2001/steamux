@@ -187,11 +187,31 @@ public sealed class SaveBackupStore
     private long ExecuteAccountCleanup(string account, bool dryRun, out int skippedConflicts)
     {
         ValidateAccount(account);
-        long bytes = ScanOrDeleteOwnedBackups(account, dryRun, out skippedConflicts);
-
         string savesDir = Path.Combine(_userRoot, SavesFolder, account);
         var savesInfo = new DirectoryInfo(savesDir);
-        if (savesInfo.Exists && !IsLink(savesInfo))
+        var previous = new DirectoryInfo(savesDir + ".restore-previous");
+        var staging = new DirectoryInfo(savesDir + ".restore-staging");
+        if (IsLink(savesInfo.Parent!) || IsLink(savesInfo) || File.Exists(savesDir))
+            throw new IOException("无法确认存档目录，已停止清理。");
+
+        // A restore may have stopped between the two renames. Only the previous directory
+        // was committed. Never promote staging or overwrite the settings of a live account.
+        if (!savesInfo.Exists)
+        {
+            if (IsLink(previous) || IsLink(staging) || File.Exists(previous.FullName) || File.Exists(staging.FullName))
+                throw new IOException("无法确认恢复目录，已停止清理。");
+            foreach (string name in DeviceFiles)
+            {
+                var saved = new FileInfo(Path.Combine(previous.FullName, name));
+                if (IsLink(saved) || Directory.Exists(saved.FullName) ||
+                    (!saved.Exists && File.Exists(Path.Combine(staging.FullName, name))))
+                    throw new IOException("无法确认设备设置的来源，已保留存档和快照。");
+            }
+            if (previous.Exists) savesInfo = previous;
+        }
+
+        long bytes = ScanOrDeleteOwnedBackups(account, dryRun, out skippedConflicts);
+        if (savesInfo.Exists)
         {
             foreach (FileSystemInfo entry in savesInfo.EnumerateFileSystemInfos().ToList())
             {
@@ -213,14 +233,25 @@ public sealed class SaveBackupStore
                     if (!dryRun) regFile.Delete();
                 }
             }
-            if (!dryRun && savesInfo.Exists && !Directory.EnumerateFileSystemEntries(savesDir).Any())
-                DeleteDirectoryOrLink(savesDir);
+            if (!dryRun)
+            {
+                if (!savesInfo.EnumerateFileSystemInfos().Any())
+                    DeleteDirectoryOrLink(savesInfo.FullName);
+                else if (savesInfo == previous)
+                {
+                    // Reattach only the settings left after the purge, never old progress.
+                    if (savesInfo.EnumerateFileSystemInfos().Any(e => e is not FileInfo || IsLink(e) ||
+                        !DeviceFiles.Contains(e.Name, StringComparer.Ordinal)))
+                        throw new IOException("恢复目录已变化，已停止清理。");
+                    Directory.Move(previous.FullName, savesDir);
+                }
+            }
         }
 
-        foreach (string suffix in new[] { ".restore-previous", ".restore-staging" })
+        foreach (DirectoryInfo artInfo in new[] { previous, staging })
         {
-            string artifact = savesDir + suffix;
-            var artInfo = new DirectoryInfo(artifact);
+            if (artInfo == savesInfo) continue;
+            string artifact = artInfo.FullName;
             if (!artInfo.Exists && !IsLink(artInfo)) continue;
             if (!IsLink(artInfo))
                 bytes += EnumerateRegularFiles(artifact).Sum(f => f.Length);
