@@ -995,6 +995,29 @@ public sealed partial class SteaMuxHall : Control
         }
     }
 
+    public async Task<bool> ConfirmPreparationRetryAsync(string detailText, System.Threading.CancellationToken cancel)
+    {
+        SetBusyOverlay(null);
+        CloseSheet();
+        Visible = true;
+        var answer = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _onSheetDismissed = () => answer.TrySetResult(false);
+        _sheetContent.AddChild(MakeSheetHeader("游戏资源准备未完成", detailText));
+        _sheetContent.AddChild(MakeSheetPrimaryButton("重试", () =>
+        {
+            _onSheetDismissed = null;
+            CloseSheet();
+            answer.TrySetResult(true);
+        }));
+        _sheetContent.AddChild(MakeSheetCancelTextButton("返回游戏库", CloseSheet));
+        PresentSheet();
+        try { return await answer.Task.WaitAsync(cancel); }
+        finally
+        {
+            if (!answer.Task.IsCompleted && IsInsideTree()) CloseSheet();
+        }
+    }
+
     public void OpenCellularConfirmSheet(string title, string bodyText, Action onConfirm)
     {
         CloseSheet();
@@ -2218,13 +2241,13 @@ public sealed partial class SteaMuxHall : Control
 
         // Group 4: 空间与卸载管理（默认保留本机存档）
         var (_, totalModsCount, _) = _launcher.HallReadUnifiedMods(game.AppId);
-        bool installedOrPartial = _launcher.HallIsAppInstalled(game.AppId) || _launcher.HallHasIncompleteDownload(game.AppId);
+        bool installedOrPartial = _launcher.HallIsAppInstalled(game.AppId) || _launcher.HallHasAppPendingDownload(game.AppId);
         body.AddChild(MakeSectionHeader("空间与卸载管理（默认保留本机存档）"));
         var cleanCard = MakeCardGroup(radius: 30);
         var cleanRows = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
         cleanRows.AddThemeConstantOverride("separation", 0);
         cleanRows.AddChild(MakeMonolineActionRow(
-            SteaMuxIconKind.Puzzle,
+            SteaMuxIconKind.ModPuzzle,
             "一键清空全部 Mod",
             totalModsCount > 0 ? $"已安装 {totalModsCount} 个 · 保留本体与存档" : "暂无已安装 Mod",
             rightPillText: null,
@@ -3947,12 +3970,22 @@ public sealed partial class SteaMuxHall : Control
         PresentSheet();
     }
 
-    private static Control MakeLeftCheckboxRow(string title, string sub, string rightSize, bool initial, Action<bool> onChanged)
+    private static Control MakeLeftCheckboxRow(
+        string title,
+        string sub,
+        string rightSize,
+        bool initial,
+        Action<bool> onChanged,
+        bool wrapSubtitle = false)
     {
         bool state = initial;
-        var wrap = new Control { CustomMinimumSize = new Vector2(0, 128), SizeFlagsHorizontal = SizeFlags.ExpandFill };
+        var wrap = new PanelContainer
+        {
+            CustomMinimumSize = new Vector2(0, 128),
+            SizeFlagsHorizontal = SizeFlags.ExpandFill,
+        };
+        wrap.AddThemeStyleboxOverride("panel", new StyleBoxEmpty());
         var pad = Pad(28, 24);
-        pad.SetAnchorsPreset(LayoutPreset.FullRect);
         var row = new HBoxContainer();
         row.AddThemeConstantOverride("separation", 22);
 
@@ -3976,8 +4009,12 @@ public sealed partial class SteaMuxHall : Control
 
         var textCol = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill, SizeFlagsVertical = SizeFlags.ShrinkCenter };
         textCol.AddThemeConstantOverride("separation", 4);
-        textCol.AddChild(MakeSingleLineRowLabel(title, 34, InkPrimary, bold: true));
-        textCol.AddChild(MakeSingleLineRowLabel(sub, 27, InkSecondary));
+        textCol.AddChild(wrapSubtitle
+            ? MakeLabel(title, 33, InkPrimary, bold: true, wrap: true)
+            : MakeSingleLineRowLabel(title, 34, InkPrimary, bold: true));
+        textCol.AddChild(wrapSubtitle
+            ? MakeLabel(sub, 27, InkSecondary, wrap: true)
+            : MakeSingleLineRowLabel(sub, 27, InkSecondary));
         row.AddChild(textCol);
 
         if (rightSize.Length > 0)
@@ -4142,7 +4179,7 @@ public sealed partial class SteaMuxHall : Control
 
         var cleanableGames = SteaMuxCatalog.Games
             .Where(g => _launcher.HallIsAppInstalled(g.AppId) ||
-                        _launcher.HallHasIncompleteDownload(g.AppId) ||
+                        _launcher.HallHasAppPendingDownload(g.AppId) ||
                         _launcher.HallReadUnifiedMods(g.AppId).TotalCount > 0)
             .ToList();
         if (cleanableGames.Count > 0)
@@ -4156,7 +4193,7 @@ public sealed partial class SteaMuxHall : Control
                 var g = cleanableGames[i];
                 var (gb, mb, _) = _launcher.HallMeasureSingleAppBytes(g.AppId);
                 int mc = _launcher.HallReadUnifiedMods(g.AppId).TotalCount;
-                bool hasGame = _launcher.HallIsAppInstalled(g.AppId) || _launcher.HallHasIncompleteDownload(g.AppId);
+                bool hasGame = _launcher.HallIsAppInstalled(g.AppId) || _launcher.HallHasAppPendingDownload(g.AppId);
                 string rightTxt = hasGame
                     ? $"清理本体 / Mod（{AppStorage.FormatBytes(gb + mb)}）"
                     : $"清空 {mc} 个 Mod（{AppStorage.FormatBytes(mb)}）";
@@ -4248,7 +4285,8 @@ public sealed partial class SteaMuxHall : Control
                 {
                     alsoMods = on;
                     RefreshUninstallCta();
-                }));
+                },
+                wrapSubtitle: true));
             optRows.AddChild(MakeSheetHairline());
         }
 
@@ -4263,7 +4301,8 @@ public sealed partial class SteaMuxHall : Control
                 {
                     alsoSaves = on;
                     RefreshUninstallCta();
-                }));
+                },
+                wrapSubtitle: true));
         }
         else
         {
@@ -5160,6 +5199,14 @@ public sealed partial class SteaMuxHall : Control
             await CaptureAsync("14a-brotato-detail-honest.png");
             OpenGameFileImportSheet(1942280);
             await CaptureAsync("14-import-game-zip-sheet.png");
+            CloseSheet();
+
+            // 14b: Scoped Uninstall Sheet with wrapped full account identifier on small viewports
+            _selectedAppId = 2868840;
+            _screen = HallScreen.ImportAndSettings;
+            Rebuild();
+            OpenUninstallGameSheet(2868840);
+            await CaptureAsync("14b-uninstall-sheet.png");
             CloseSheet();
 
             // 15: Local Save ZIP Import Confirmation Sheet (single-scope Standard import preserving Modded saves!)

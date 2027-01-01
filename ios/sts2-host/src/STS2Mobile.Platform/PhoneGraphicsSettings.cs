@@ -58,6 +58,7 @@ public sealed record PhoneGraphicsSettings(
         Action<Exception>? onSaveError = null)
     {
         bool existed = File.Exists(path);
+        bool currentFormat = existed && HasCurrentFormatOnDisk(path);
         PhoneGraphicsSettings onDisk = Load(path);
         PhoneGraphicsSettings effective = onDisk.NormalizeForGameLaunch();
         if (!effective.MsaaCleared)
@@ -65,7 +66,7 @@ public sealed record PhoneGraphicsSettings(
             clearMsaa();
             effective = effective with { MsaaCleared = true };
         }
-        if (!existed || effective != onDisk)
+        if (!existed || !currentFormat || effective != onDisk)
         {
             try { effective.Save(path); }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
@@ -75,6 +76,21 @@ public sealed record PhoneGraphicsSettings(
             }
         }
         return effective;
+    }
+
+    private static bool HasCurrentFormatOnDisk(string path)
+    {
+        try
+        {
+            return JsonNode.Parse(File.ReadAllText(path)) is JsonObject root
+                && root["format"] is JsonValue fv
+                && fv.TryGetValue(out int fmt)
+                && fmt == Format;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or FormatException)
+        {
+            return false;
+        }
     }
 
     /// <summary>Fraction of the screen's resolution drawn: 3x, 2.5x or 2x pixels per point on a 3x screen.</summary>

@@ -57,7 +57,7 @@ public static class ModPackageImport
         ModPackageSource? source = null) => Refusing(() =>
     {
         using var zip = ZipFile.OpenRead(archivePath);
-        return Store(ZipSources(zip), inputsDirectory, replaceConfirmed, codeConfirmed, relayDecisions, permissions, maxBytes, source ?? ModPackageSource.Zip);
+        return Store(ZipSources(archivePath, zip), inputsDirectory, replaceConfirmed, codeConfirmed, relayDecisions, permissions, maxBytes, source ?? ModPackageSource.Zip);
     });
 
     /// <summary>Checks and stores an unpacked mod folder, such as a Steam Workshop download, with the same rules and questions as
@@ -82,19 +82,147 @@ public static class ModPackageImport
         }
     }
 
-    private static List<PackageSource> ZipSources(ZipArchive zip)
+    private static List<PackageSource> ZipSources(string archivePath, ZipArchive zip)
     {
         if (zip.Entries.Count > ModImport.MaxArchiveEntries) throw new InvalidDataException("The zip has too many files for one mod.");
+        var rawSlices = TryReadStandardCentralDirectory(archivePath, zip.Entries.Count);
         var sources = new List<PackageSource>();
-        foreach (var entry in zip.Entries)
+        for (int idx = 0; idx < zip.Entries.Count; idx++)
         {
+            var entry = zip.Entries[idx];
             string path = entry.FullName.Replace('\\', '/');
             if (((entry.ExternalAttributes >> 16) & 0xF000) == 0xA000) throw new InvalidDataException("The zip contains a link.");
             if (path.EndsWith('/')) { CheckPath(path[..^1]); continue; }
             CheckPath(path);
-            sources.Add(new(path, entry.Length, entry.Open));
+            Func<Stream> opener = rawSlices != null && rawSlices[idx] is { } slice
+                ? () => OpenRawZipSlice(archivePath, slice.LocalHeaderOffset, slice.CompressedSize, slice.Method)
+                : entry.Open;
+            sources.Add(new(path, entry.Length, opener, entry.CompressedLength));
         }
         return sources;
+    }
+
+    private readonly record struct RawZipEntrySlice(ushort Method, long LocalHeaderOffset, long CompressedSize);
+
+    // Reads raw Stored/Deflate payload slices directly by compressed size so .NET 10.0.16+ ZipArchiveEntry.Open()
+    // never truncates or masks forged uncompressed-size headers before ModCode.Scan and CopyBounded inspect all bytes.
+    private static RawZipEntrySlice?[]? TryReadStandardCentralDirectory(string archivePath, int expectedEntries)
+    {
+        using var fs = new FileStream(archivePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        long len = fs.Length;
+        if (len < 22) return null;
+        int tailLen = (int)Math.Min(len, 65557L);
+        byte[] tail = new byte[tailLen];
+        fs.Position = len - tailLen;
+        if (fs.ReadAtLeast(tail, tailLen, throwOnEndOfStream: false) != tailLen) return null;
+
+        int eocdIdx = -1;
+        for (int i = tailLen - 22; i >= 0; i--)
+        {
+            if (BitConverter.ToUInt32(tail, i) == 0x06054b50u)
+            {
+                ushort commentLen = BitConverter.ToUInt16(tail, i + 20);
+                if (i + 22 + commentLen == tailLen) { eocdIdx = i; break; }
+            }
+        }
+        if (eocdIdx < 0) return null;
+        ushort cdCount = BitConverter.ToUInt16(tail, eocdIdx + 10);
+        uint cdSize = BitConverter.ToUInt32(tail, eocdIdx + 12);
+        uint cdOffset = BitConverter.ToUInt32(tail, eocdIdx + 16);
+        if (cdCount == 0xFFFF || cdSize == 0xFFFFFFFFu || cdOffset == 0xFFFFFFFFu || cdCount != expectedEntries)
+            return null;
+        if ((long)cdOffset + cdSize > len || cdSize > 64 * 1024 * 1024)
+            return null;
+
+        byte[] cd = new byte[cdSize];
+        fs.Position = cdOffset;
+        if (fs.ReadAtLeast(cd, (int)cdSize, throwOnEndOfStream: false) != (int)cdSize) return null;
+
+        var result = new RawZipEntrySlice?[expectedEntries];
+        int pos = 0;
+        for (int idx = 0; idx < expectedEntries; idx++)
+        {
+            if (pos + 46 > cd.Length || BitConverter.ToUInt32(cd, pos) != 0x02014b50u) return null;
+            ushort flags = BitConverter.ToUInt16(cd, pos + 8);
+            ushort method = BitConverter.ToUInt16(cd, pos + 10);
+            uint compSize = BitConverter.ToUInt32(cd, pos + 20);
+            ushort nameLen = BitConverter.ToUInt16(cd, pos + 28);
+            ushort extraLen = BitConverter.ToUInt16(cd, pos + 30);
+            ushort commentLen = BitConverter.ToUInt16(cd, pos + 32);
+            uint lfhOffset = BitConverter.ToUInt32(cd, pos + 42);
+            int nextPos = pos + 46 + nameLen + extraLen + commentLen;
+            if (nextPos > cd.Length) return null;
+            if ((flags & 0x0001) == 0 && compSize != 0xFFFFFFFFu && lfhOffset != 0xFFFFFFFFu && method is 0 or 8)
+                result[idx] = new RawZipEntrySlice(method, lfhOffset, compSize);
+            pos = nextPos;
+        }
+        return result;
+    }
+
+    private static Stream OpenRawZipSlice(string archivePath, long localHeaderOffset, long compressedSize, ushort method)
+    {
+        var fs = new FileStream(archivePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        try
+        {
+            if (localHeaderOffset < 0 || localHeaderOffset + 30 > fs.Length)
+                throw new InvalidDataException("Corrupt zip local header offset.");
+            fs.Position = localHeaderOffset;
+            Span<byte> lfh = stackalloc byte[30];
+            if (fs.ReadAtLeast(lfh, 30, throwOnEndOfStream: false) != 30 || BitConverter.ToUInt32(lfh) != 0x04034b50u)
+                throw new InvalidDataException("Corrupt zip local file header.");
+            ushort nameLen = BitConverter.ToUInt16(lfh.Slice(26, 2));
+            ushort extraLen = BitConverter.ToUInt16(lfh.Slice(28, 2));
+            long dataStart = localHeaderOffset + 30L + nameLen + extraLen;
+            if (dataStart < 0 || compressedSize < 0 || dataStart + compressedSize > fs.Length)
+                throw new InvalidDataException("Corrupt zip entry data bounds.");
+            var slice = new BoundedFileSliceStream(fs, dataStart, compressedSize);
+            return method == 8 ? new DeflateStream(slice, CompressionMode.Decompress, leaveOpen: false) : slice;
+        }
+        catch
+        {
+            fs.Dispose();
+            throw;
+        }
+    }
+
+    private sealed class BoundedFileSliceStream : Stream
+    {
+        private readonly FileStream _inner;
+        private long _remaining;
+
+        public BoundedFileSliceStream(FileStream inner, long startOffset, long length)
+        {
+            _inner = inner;
+            _inner.Position = startOffset;
+            _remaining = length;
+        }
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+
+        public override int Read(Span<byte> buffer)
+        {
+            if (_remaining <= 0 || buffer.IsEmpty) return 0;
+            int toRead = (int)Math.Min(buffer.Length, _remaining);
+            int n = _inner.Read(buffer[..toRead]);
+            if (n > 0) _remaining -= n;
+            return n;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) _inner.Dispose();
+            base.Dispose(disposing);
+        }
     }
 
     private static List<PackageSource> DirectorySources(string directory)
@@ -232,9 +360,10 @@ public static class ModPackageImport
                 {
                     string destination = Path.Combine(placement.Incoming, relative);
                     Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-                    using var input = source.Open();
-                    using var output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write);
-                    budget = CopyBounded(input, output, budget);
+                    using (var input = source.Open())
+                    using (var output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write))
+                        budget = CopyBounded(input, output, budget);
+                    if (placement.Replacing) File.SetLastWriteTimeUtc(destination, DateTime.UtcNow);
                 }
                 if (placement.Replacing) KeepConfigs(placement.Target, placement.Incoming, placement.KeepInstalledRelay ? null : mod.Id + ".cfg");
                 if (mod.HasPack)

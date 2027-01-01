@@ -84,7 +84,8 @@ public sealed record SteaMuxUpdatePlan(
     BranchBuild? TargetGameBuild,
     int PendingDlcChanges,
     IReadOnlyList<WorkshopDownload> ModUpdates,
-    bool IsEstimatedSize = true);
+    bool IsEstimatedSize = true,
+    bool BaseComparable = true);
 
 /// <summary>
 /// Isolated multi-game storage, real SteamKit2 chunk-verified depot downloader, automatic owned Multi-DLC merger,

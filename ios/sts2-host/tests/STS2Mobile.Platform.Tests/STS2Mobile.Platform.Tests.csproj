@@ -2,6 +2,10 @@
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <IsTestProject>true</IsTestProject>
+    <!-- Keep the test assembly unoptimized with portable PDB symbols even under -c Release so MethodDetourTests can hot-reload it while testing Release STS2Mobile.Platform.dll. -->
+    <Optimize>false</Optimize>
+    <DebugSymbols>true</DebugSymbols>
+    <DebugType>portable</DebugType>
     <!-- MethodDetourTests update this assembly with hot reload, which the runtime allows only when this is set at start. -->
     <RunSettingsFilePath>$(MSBuildProjectDirectory)/hot-reload.runsettings</RunSettingsFilePath>
   </PropertyGroup>

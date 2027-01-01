@@ -138,7 +138,10 @@ internal sealed partial class PortraitLayout
         _landscapeTopBar.SetQueueApply(QueueApply);
         tree.Root.SizeChanged += OnRootSizeChanged;
         tree.NodeAdded += OnNodeAdded;
-        foreach (Node node in Traverse(tree.Root)) TrackLandscapeNode(node);
+        if (!UseNativeDesktopLandscape)
+        {
+            foreach (Node node in Traverse(tree.Root)) TrackLandscapeNode(node);
+        }
         tree.ProcessFrame += OnProcessFrame;
         RenderingServer.FramePreDraw += OnFramePreDraw;
         QueueApply();
@@ -274,7 +277,7 @@ internal sealed partial class PortraitLayout
 
     private void OnNodeAdded(Node node)
     {
-        bool landscapeWatched = TrackLandscapeNode(node);
+        bool landscapeWatched = !UseNativeDesktopLandscape && TrackLandscapeNode(node);
         _overlays.Track(node);
         // An ancient's rows and rewards window are sized as they are added so the game's opening tweens measure the final layout.
         if (node is Control added)

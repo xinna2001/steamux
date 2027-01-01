@@ -233,4 +233,21 @@ public sealed class PhoneGraphicsSettingsTests : IDisposable
         Assert.Equal(expected, effective);
         Assert.Equal(expected, PhoneGraphicsSettings.Load(SettingsFile));
     }
+
+    [Fact]
+    public void GameStartPersistsMigratedFormat2ForBalancedLegacyFile()
+    {
+        File.WriteAllText(SettingsFile, """
+            {"format":1,"resolution":"reduced","renderScale":0.8333,"lowerIdleFrameRate":false,"coolDownWhenHot":true,"msaaCleared":true,"portraitMode":false,"portraitDefault":false,"screenFit":"safearea","hapticsEnabled":false}
+            """);
+
+        int msaaClears = 0;
+        var effective = PhoneGraphicsSettings.PrepareForGameStart(SettingsFile, () => msaaClears++);
+
+        Assert.Equal(0, msaaClears);
+        Assert.Equal(BatteryPreset.Balanced, effective.Preset);
+        var saved = JsonDocument.Parse(File.ReadAllText(SettingsFile)).RootElement;
+        Assert.Equal(2, saved.GetProperty("format").GetInt32());
+        Assert.Equal(0.8333, saved.GetProperty("renderScale").GetDouble(), 1e-9);
+    }
 }

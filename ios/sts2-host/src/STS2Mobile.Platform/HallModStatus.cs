@@ -72,6 +72,8 @@ public sealed record HallModStatus(string Text, bool Warning)
         return issue.Kind switch
         {
             ModIssueKind.MissingDependency => WithReason("缺少前置模组", Between("Needs ", ", which is not installed.") ?? text),
+            ModIssueKind.DisabledDependency when Between("Needs ", ", which is turned off in the game's settings.") is { } inGameName =>
+                WithReason("游戏内已禁用前置模组", inGameName),
             ModIssueKind.DisabledDependency => WithReason("请开启前置模组", Between("Needs ", ", which is turned off.") ?? text),
             ModIssueKind.DependencyTooOld => VersionIssue(text, "Needs ", " or later; the installed one is ", "前置模组需要"),
             ModIssueKind.NeedsNewerGame when Between("Its minimum game version (", ") cannot be read, so the game will not load it.") is { } version =>

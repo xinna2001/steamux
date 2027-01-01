@@ -1518,9 +1518,7 @@ public final class SteaMuxCatalogAndStore {
             }
             if (v2Res.status == SteaMuxKeystoreVault.ReadStatus.FOUND) {
                 String[] parsed = tryParseSteamSessionV2(v2Res.value);
-                if (parsed != null) {
-                    return STEAM_AUTH_SAVED_PERSISTENT;
-                }
+                return parsed != null ? STEAM_AUTH_SAVED_PERSISTENT : STEAM_AUTH_SIGNED_OUT;
             }
             SteaMuxKeystoreVault.ReadResult sidRes = vault.readSecretWithStatus("steam_id64");
             if (sidRes.status == SteaMuxKeystoreVault.ReadStatus.LOCKED_OR_ERROR) {
@@ -1529,7 +1527,9 @@ public final class SteaMuxCatalogAndStore {
             if (sidRes.status == SteaMuxKeystoreVault.ReadStatus.FOUND
                     && sidRes.value != null && sidRes.value.length() >= 15) {
                 SteaMuxKeystoreVault.ReadResult rtRes = vault.readSecretWithStatus("steam_refresh_token");
-                if (rtRes.status == SteaMuxKeystoreVault.ReadStatus.LOCKED_OR_ERROR) {
+                SteaMuxKeystoreVault.ReadResult ckRes = vault.readSecretWithStatus("steam_login_secure");
+                if (rtRes.status == SteaMuxKeystoreVault.ReadStatus.LOCKED_OR_ERROR
+                        || ckRes.status == SteaMuxKeystoreVault.ReadStatus.LOCKED_OR_ERROR) {
                     return STEAM_AUTH_TEMPORARILY_LOCKED;
                 }
                 return STEAM_AUTH_SAVED_PERSISTENT;
@@ -2401,11 +2401,25 @@ public final class SteaMuxCatalogAndStore {
                 throw new IllegalStateException(MOD_RECOVERY_PENDING_MESSAGE);
             }
             File dir = new File(modsRoot, new File(modId).getName());
+            ensureTreeDeletableUnchecked(dir, "模组目录");
             deleteRecursive(dir);
+            if (dir.exists()) {
+                throw new IllegalStateException("模组目录受系统保护，未能完全删除：" + dir.getName());
+            }
+            verifiedAppFingerprintMap.remove(appId);
+            verifiedAppOnlineMap.remove(appId);
             if (appId == APP_CARD_SURVIVAL) {
                 syncCsffBepInExPlugins();
             } else if (appId == APP_DST) {
-                stageDstModOverridesLua();
+                if (isInstalled(APP_DST)) {
+                    stageDstModOverridesLua();
+                } else {
+                    File lua = new File(new File(gameRoot(APP_DST), "runtime-cache"), "modoverrides.lua");
+                    if (lua.exists()) lua.delete();
+                }
+            } else {
+                File idx = new File(new File(gameRoot(appId), "runtime-cache"), "active-mods.tsv");
+                if (idx.exists()) idx.delete();
             }
         }
     }
@@ -5843,23 +5857,165 @@ public final class SteaMuxCatalogAndStore {
                 + dirBytesRecursive(new File(root, "backups"));
     }
 
+    private final java.util.Map<Integer, String> verifiedAppFingerprintMap = new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.Map<Integer, Boolean> verifiedAppOnlineMap = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private String computeVerificationFingerprint(int appId, List<ModItem> currentMods) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(currentAccountKey()).append('|').append(isInstalled(appId)).append('|');
+        List<String> entries = new ArrayList<>();
+        if (currentMods != null) {
+            for (ModItem m : currentMods) {
+                if (m != null) {
+                    entries.add(m.id + ":" + m.version + ":" + (m.enabled ? "1" : "0"));
+                }
+            }
+        }
+        Collections.sort(entries);
+        for (String e : entries) sb.append(e).append(';');
+        return sb.toString();
+    }
+
+    public void recordVerificationOutcome(int appId, boolean doBase, Set<String> selectedMods, boolean onlineCompared) {
+        List<ModItem> allMods = listInstalledMods(appId);
+        boolean coversAllMods = true;
+        for (ModItem m : allMods) {
+            if (selectedMods == null || !selectedMods.contains(m.id)) {
+                coversAllMods = false;
+                break;
+            }
+        }
+        if (!doBase || !coversAllMods) {
+            verifiedAppFingerprintMap.remove(appId);
+            verifiedAppOnlineMap.remove(appId);
+            return;
+        }
+        verifiedAppFingerprintMap.put(appId, computeVerificationFingerprint(appId, allMods));
+        verifiedAppOnlineMap.put(appId, onlineCompared);
+    }
+
+    public String describeVerifiedRightLabel(int appId, List<ModItem> currentMods, boolean uiMarked) {
+        if (!uiMarked) return null;
+        String recorded = verifiedAppFingerprintMap.get(appId);
+        if (recorded == null || !recorded.equals(computeVerificationFingerprint(appId, currentMods))) {
+            verifiedAppFingerprintMap.remove(appId);
+            verifiedAppOnlineMap.remove(appId);
+            return null;
+        }
+        boolean online = Boolean.TRUE.equals(verifiedAppOnlineMap.get(appId));
+        return online ? "已是最新 · 已核验" : "本机文件已核验";
+    }
+
+    private static void ensureTreeDeletable(File target, String label) throws java.io.IOException {
+        if (target == null || !target.exists()) return;
+        File parent = target.getParentFile();
+        if (parent != null && parent.exists() && !parent.canWrite()) {
+            throw new java.io.IOException(label + "所在上级目录受只读保护，无法删除");
+        }
+        if (target.isDirectory()) {
+            File[] children = target.listFiles();
+            if (children == null) {
+                throw new java.io.IOException(label + "受系统权限限制，无法读取");
+            }
+            if (children.length > 0 && !target.canWrite()) {
+                throw new java.io.IOException(label + "受只读保护，无法删除");
+            }
+            for (File child : children) {
+                if (child.isDirectory()) {
+                    ensureTreeDeletable(child, label);
+                }
+            }
+        }
+    }
+
+    private static void ensureTreeDeletableUnchecked(File target, String label) {
+        try {
+            ensureTreeDeletable(target, label);
+        } catch (java.io.IOException e) {
+            throw new IllegalStateException(e.getMessage(), e);
+        }
+    }
+
+    public void ensurePendingModTxReadableLockFree(int appId) throws java.io.IOException {
+        File modsDir = new File(gameRoot(appId), "mods");
+        File pendingTxFile = new File(modsDir, ".steamux-pending-tx.txt");
+        if (pendingTxFile.isFile()) {
+            try {
+                readFileString(pendingTxFile);
+            } catch (Exception unreadableEx) {
+                throw new java.io.IOException(MOD_RECOVERY_PENDING_MESSAGE);
+            }
+        }
+    }
+
+    public void ensureAccountSavesDeletable(int appId, String expectedAccountKey) throws java.io.IOException {
+        String pinnedAcct = "local".equals(expectedAccountKey) ? "local" : sanitizeFolderId(expectedAccountKey);
+        ensureTreeDeletable(savesDirForAccount(appId, pinnedAcct, false), "原版存档目录");
+        ensureTreeDeletable(savesDirForAccount(appId, pinnedAcct, true), "Mod 存档目录");
+        ensureTreeDeletable(backupsDirForAccount(appId, pinnedAcct), "备份快照目录");
+        if ("local".equals(pinnedAcct)) {
+            ensureTreeDeletable(new File(gameRoot(appId), "saves"), "访客存档目录");
+            ensureTreeDeletable(new File(gameRoot(appId), "backups"), "访客快照目录");
+        }
+    }
+
+    public void preflightCleanupSelection(int appId, boolean clearMods, boolean clearSaves, String expectedAccountKey)
+            throws java.io.IOException {
+        if (clearSaves) {
+            verifySaveDeleteTargetMatches(expectedAccountKey);
+            ensureAccountSavesDeletable(appId, expectedAccountKey);
+        }
+        if (clearMods) {
+            ensurePendingModTxReadableLockFree(appId);
+            ensureTreeDeletable(new File(gameRoot(appId), "mods"), "模组目录");
+        }
+        File root = gameRoot(appId);
+        ensureTreeDeletable(new File(root, "depot"), "游戏本体目录");
+        ensureTreeDeletable(new File(root, "game"), "游戏目录");
+        ensureTreeDeletable(new File(root, "dlc_staging"), "DLC 暂存目录");
+        ensureTreeDeletable(new File(root, "runtime-cache"), "运行缓存目录");
+    }
+
+    public long clearModsVerifiedForUninstall(int appId, boolean verifyAccount, String expectedAccountKey)
+            throws java.io.IOException {
+        synchronized (modsTxLock) {
+            if (verifyAccount) {
+                verifySaveDeleteTargetMatches(expectedAccountKey);
+            }
+            return clearAllMods(appId);
+        }
+    }
+
     /**
      * Deletes downloaded/imported game depot, DLC packs, and runtime cache for appId while keeping
      * all account saves, backups, and installed mods untouched.
      */
     public long uninstallGameFilesKeepSaves(int appId) {
         File root = gameRoot(appId);
-        long freed = measureGameFilesBytes(appId);
-        deleteRecursive(new File(root, "depot"));
-        deleteRecursive(new File(root, "game"));
-        deleteRecursive(new File(root, "dlc_staging"));
-        deleteRecursive(new File(root, "runtime-cache"));
+        File depot = new File(root, "depot");
+        File gameDir = new File(root, "game");
+        File dlcStaging = new File(root, "dlc_staging");
+        File rtCache = new File(root, "runtime-cache");
+        ensureTreeDeletableUnchecked(depot, "游戏本体目录");
+        ensureTreeDeletableUnchecked(gameDir, "游戏目录");
+        ensureTreeDeletableUnchecked(dlcStaging, "DLC 暂存目录");
+        ensureTreeDeletableUnchecked(rtCache, "运行缓存目录");
+        long before = measureGameFilesBytes(appId);
+        deleteRecursive(depot);
+        deleteRecursive(gameDir);
+        deleteRecursive(dlcStaging);
+        deleteRecursive(rtCache);
         File dlcManifest = new File(root, MERGED_DLC_MANIFEST_NAME);
-        if (dlcManifest.exists()) {
-            //noinspection ResultOfMethodCallIgnored
-            dlcManifest.delete();
+        if (dlcManifest.exists() && !dlcManifest.delete()) {
+            throw new IllegalStateException("DLC 合并清单受只读保护，无法删除");
         }
-        return freed;
+        long after = measureGameFilesBytes(appId);
+        if (depot.exists() || gameDir.exists() || dlcStaging.exists() || rtCache.exists() || after > 0L) {
+            throw new IllegalStateException("游戏本体文件受系统保护，未能完全删除");
+        }
+        verifiedAppFingerprintMap.remove(appId);
+        verifiedAppOnlineMap.remove(appId);
+        return Math.max(0L, before - after);
     }
 
     /**
@@ -5871,8 +6027,12 @@ public final class SteaMuxCatalogAndStore {
             if (activeModImportDepth == 0 && recoverInterruptedModSwaps(modsRoot) == ModSwapRecoveryStatus.WAITING_RECOVERY) {
                 throw new IllegalStateException(MOD_RECOVERY_PENDING_MESSAGE);
             }
-            long freed = dirBytesRecursive(modsRoot);
+            ensureTreeDeletableUnchecked(modsRoot, "模组目录");
+            long before = dirBytesRecursive(modsRoot);
             deleteRecursive(modsRoot);
+            if (modsRoot.exists()) {
+                throw new IllegalStateException("模组目录受系统保护，未能完全清空");
+            }
             if (prefs != null) {
                 SharedPreferences.Editor ed = prefs.edit();
                 String prefix = "mod_on_" + appId + "_";
@@ -5884,12 +6044,33 @@ public final class SteaMuxCatalogAndStore {
                 ed.putBoolean("mods_master_" + appId, false);
                 ed.apply();
             }
+            verifiedAppFingerprintMap.remove(appId);
+            verifiedAppOnlineMap.remove(appId);
+            File rtCache = new File(gameRoot(appId), "runtime-cache");
+            File activeIdx = new File(rtCache, "active-mods.tsv");
+            if (activeIdx.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                activeIdx.delete();
+            }
             if (appId == APP_CARD_SURVIVAL) {
                 syncCsffBepInExPlugins();
             } else if (appId == APP_DST) {
-                stageDstModOverridesLua();
+                if (isInstalled(APP_DST)) {
+                    stageDstModOverridesLua();
+                } else {
+                    File lua = new File(rtCache, "modoverrides.lua");
+                    if (lua.exists()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        lua.delete();
+                    }
+                }
             }
-            return freed;
+            File[] rtLeft = rtCache.listFiles();
+            if (rtLeft != null && rtLeft.length == 0) {
+                //noinspection ResultOfMethodCallIgnored
+                rtCache.delete();
+            }
+            return Math.max(0L, before - dirBytesRecursive(modsRoot));
         }
     }
 
@@ -5931,10 +6112,14 @@ public final class SteaMuxCatalogAndStore {
             }
             SteaMuxKeystoreVault.ReadResult v2Res = vault.readSecretWithStatus(STEAM_SESSION_V2_KEY);
             SteaMuxKeystoreVault.ReadResult sidRes = vault.readSecretWithStatus("steam_id64");
+            SteaMuxKeystoreVault.ReadResult rtRes = vault.readSecretWithStatus("steam_refresh_token");
+            SteaMuxKeystoreVault.ReadResult ckRes = vault.readSecretWithStatus("steam_login_secure");
             if (v2Res.status != SteaMuxKeystoreVault.ReadStatus.NOT_FOUND
-                    || sidRes.status != SteaMuxKeystoreVault.ReadStatus.NOT_FOUND) {
+                    || sidRes.status != SteaMuxKeystoreVault.ReadStatus.NOT_FOUND
+                    || rtRes.status != SteaMuxKeystoreVault.ReadStatus.NOT_FOUND
+                    || ckRes.status != SteaMuxKeystoreVault.ReadStatus.NOT_FOUND) {
                 return new SaveDeleteTarget(false, null, "凭据待核实",
-                        "检测到未解锁或残缺的登录凭据，已禁止回退删除访客存档。");
+                        "检测到未解锁或残缺的登录凭据，已禁止删除存档以保护数据。");
             }
             return new SaveDeleteTarget(true, "local", "未登录访客槽位", null);
         }
@@ -5973,19 +6158,30 @@ public final class SteaMuxCatalogAndStore {
         final String pinnedAcct = "local".equals(expectedAccountKey) ? "local" : sanitizeFolderId(expectedAccountKey);
         synchronized (saveLockFor(appId, pinnedAcct)) {
             verifySaveDeleteTargetMatches(pinnedAcct);
+            ensureAccountSavesDeletable(appId, pinnedAcct);
             File std = savesDirForAccount(appId, pinnedAcct, false);
             File mod = savesDirForAccount(appId, pinnedAcct, true);
             File bak = backupsDirForAccount(appId, pinnedAcct);
-            long freed = dirBytesRecursive(std) + dirBytesRecursive(mod) + dirBytesRecursive(bak);
+            long before = dirBytesRecursive(std) + dirBytesRecursive(mod) + dirBytesRecursive(bak);
             deleteRecursive(std);
             deleteRecursive(mod);
             deleteRecursive(bak);
+            long after = dirBytesRecursive(std) + dirBytesRecursive(mod) + dirBytesRecursive(bak);
+            if (std.exists() || mod.exists() || bak.exists() || after > 0L) {
+                throw new java.io.IOException("本机存档或快照目录受只读保护，未能完成删除");
+            }
+            long freed = Math.max(0L, before - after);
             if ("local".equals(pinnedAcct)) {
                 File legSaves = new File(gameRoot(appId), "saves");
                 File legBaks = new File(gameRoot(appId), "backups");
-                freed += dirBytesRecursive(legSaves) + dirBytesRecursive(legBaks);
+                long legBefore = dirBytesRecursive(legSaves) + dirBytesRecursive(legBaks);
                 deleteRecursive(legSaves);
                 deleteRecursive(legBaks);
+                long legAfter = dirBytesRecursive(legSaves) + dirBytesRecursive(legBaks);
+                if (legSaves.exists() || legBaks.exists() || legAfter > 0L) {
+                    throw new java.io.IOException("访客存档或快照目录受只读保护，未能完成删除");
+                }
+                freed += Math.max(0L, legBefore - legAfter);
             }
             bumpSaveGeneration(appId, pinnedAcct);
             return freed;

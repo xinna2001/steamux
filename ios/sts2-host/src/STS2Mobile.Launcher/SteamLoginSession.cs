@@ -70,6 +70,8 @@ public sealed class SteamLoginSession : IDisposable
 
     public bool IsTemporarilyLocked => _ephemeralRefreshToken == null && _credentials.IsTemporarilyLocked;
 
+    public bool HasUnreadableCredentials => _ephemeralRefreshToken == null && _credentials.HasUnreadableStoredCredentials;
+
     private string? ActiveAccountName => _ephemeralAccountName ?? _credentials.AccountName;
 
     /// <summary>

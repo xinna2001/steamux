@@ -103,4 +103,22 @@ public sealed class HallModStatusTests
         Assert.True(FromResult(Loaded with { RefusedHosts = ["example.invalid"] }).Warning);
         Assert.True(FromResult(Loaded with { SteamCalls = ["Request"] }).Warning);
     }
+
+    [Fact]
+    public void PrerequisiteDisabledInGameMarksDependentModAsBlockedBeforeLaunch()
+    {
+        var mods = new List<ModManifestInfo>
+        {
+            new("BaseLib", "基础库", "1.0", [], null),
+            new("ChildMod", "子模组", "1.0", [new("BaseLib", null)], null),
+        };
+        var issues = ModDiagnostics.Check(mods, new HashSet<string>(), "0.115.0", new HashSet<string> { "BaseLib" });
+        var childIssue = Assert.Single(issues);
+        Assert.Equal("ChildMod", childIssue.ModId);
+        Assert.Equal(ModIssueKind.DisabledDependency, childIssue.Kind);
+        var status = HallModStatus.Describe(Item with { Id = "ChildMod", Issues = [childIssue] }, true, true, Previous);
+        Assert.True(status.Warning);
+        Assert.Contains("游戏内已禁用前置模组", status.Text);
+        Assert.Contains("基础库", status.Text);
+    }
 }

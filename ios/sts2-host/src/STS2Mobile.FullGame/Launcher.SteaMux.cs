@@ -808,6 +808,15 @@ public partial class Launcher
                 "系统钥匙串当前受锁保护，无法确认账号身份，已禁止删除存档以防误删。");
         }
 
+        if (_login.HasUnreadableCredentials)
+        {
+            return new SteaMuxSaveDeleteTarget(
+                false,
+                null,
+                "凭据读取受限",
+                "本机登录凭据当前无法读取或校验，无法确认是否为访客状态，已禁止删除存档以保护数据。");
+        }
+
         if (HallIsSignedIn)
         {
             string? acctId = ActiveAccountId;
@@ -855,11 +864,9 @@ public partial class Launcher
         string? acct = targetSaveAccountKey ?? ActiveAccountId;
         if (!string.IsNullOrEmpty(acct) && acct.All(char.IsAsciiDigit))
         {
-            string userRoot = ActiveUserRoot;
-            sBytes = StrictDirBytes(System.IO.Path.Combine(userRoot, "steam", acct));
             try
             {
-                sBytes += new SaveBackupStore(userRoot).List(acct).Sum(b => b.CombinedSaveBytes);
+                sBytes = new SaveBackupStore(ActiveUserRoot).MeasureAccountCleanupBytes(acct);
             }
             catch { }
         }
@@ -912,6 +919,13 @@ public partial class Launcher
                 }
                 ModSelectionSettings.Empty.Write(launcherFolder);
                 ModLaunchSettings.Write(launcherFolder, false);
+                string? parentRoot = System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath(inputs));
+                if (!string.IsNullOrEmpty(parentRoot))
+                {
+                    string publishedMods = System.IO.Path.Combine(parentRoot, "mods");
+                    if (System.IO.Directory.Exists(publishedMods))
+                        ModPackageImport.PublishMods(inputs, publishedMods);
+                }
                 return (count, bytes);
             }, cts.Token);
 
@@ -983,6 +997,8 @@ public partial class Launcher
 
                 totalFreed = await Task.Run(() =>
                 {
+                    if (alsoClearMods && MultiGames.IsModRecoveryPending(appId))
+                        throw new System.IO.IOException(SteaMuxMultiGameManager.ModRecoveryPendingMessage);
                     if (alsoDeleteSaves)
                     {
                         var liveInWorker = HallResolveSaveDeleteTarget(appId);
@@ -992,15 +1008,30 @@ public partial class Launcher
                     }
                     long f = MultiGames.UninstallGameFilesKeepSaves(appId);
                     if (alsoClearMods)
+                    {
+                        if (alsoDeleteSaves)
+                        {
+                            var liveBeforeMods = HallResolveSaveDeleteTarget(appId);
+                            if (!liveBeforeMods.Verified || !string.Equals(liveBeforeMods.AccountKey, confirmedSaveAccountKey, StringComparison.Ordinal))
+                                throw new System.IO.IOException(liveBeforeMods.BlockReason ?? "已卸载游戏本体，但账号状态已变更，Mod 与存档已保留。");
+                        }
                         f += MultiGames.ClearAllMods(appId).FreedBytes;
+                    }
                     if (alsoDeleteSaves)
+                    {
+                        var liveBeforeSaves = HallResolveSaveDeleteTarget(appId);
+                        if (!liveBeforeSaves.Verified || !string.Equals(liveBeforeSaves.AccountKey, confirmedSaveAccountKey, StringComparison.Ordinal))
+                            throw new System.IO.IOException(liveBeforeSaves.BlockReason ?? "当前账号已切换，已保留本机存档与快照。");
+                        MultiGames.CurrentAccountKey = confirmedSaveAccountKey!;
                         f += MultiGames.DeleteLocalSavesForAccountVerified(appId, confirmedSaveAccountKey!);
+                    }
                     return f;
                 }, cts.Token);
                 _failedDownloadApps.Remove(appId);
                 _checkLabels.Remove(appId);
             }
-            else
+            int skippedBackupConflicts = 0;
+            if (appId == 2868840)
             {
                 string gameDir = ActiveGameFolder.TrimEnd(System.IO.Path.DirectorySeparatorChar);
                 string inputs = ActiveModInputs;
@@ -1049,15 +1080,17 @@ public partial class Launcher
                             System.IO.Directory.Delete(inputs, recursive: true);
                         ModSelectionSettings.Empty.Write(launcherFolder);
                         ModLaunchSettings.Write(launcherFolder, false);
+                        string publishedMods = System.IO.Path.Combine(userRoot, "mods");
+                        if (System.IO.Directory.Exists(publishedMods))
+                            ModPackageImport.PublishMods(inputs, publishedMods);
                     }
 
                     if (alsoDeleteSaves && !string.IsNullOrEmpty(confirmedSaveAccountKey) && confirmedSaveAccountKey.All(char.IsAsciiDigit))
                     {
-                        string steamAcct = System.IO.Path.Combine(userRoot, "steam", confirmedSaveAccountKey);
-                        f += StrictDirBytes(steamAcct);
-                        if (System.IO.Directory.Exists(steamAcct))
-                            System.IO.Directory.Delete(steamAcct, recursive: true);
-                        f += new SaveBackupStore(userRoot).DeleteAllForAccount(confirmedSaveAccountKey);
+                        var liveBeforeSaves = HallResolveSaveDeleteTarget(2868840);
+                        if (!liveBeforeSaves.Verified || !string.Equals(liveBeforeSaves.AccountKey, confirmedSaveAccountKey, StringComparison.Ordinal))
+                            throw new System.IO.IOException(liveBeforeSaves.BlockReason ?? "已卸载游戏文件，但账号状态已变更，本机存档与快照已保留。");
+                        f += new SaveBackupStore(userRoot).PurgeAccountSavesAndStaging(confirmedSaveAccountKey, out skippedBackupConflicts);
                     }
                     return f;
                 }, cts.Token);
@@ -1078,12 +1111,19 @@ public partial class Launcher
             _saveSnapshotCache.Clear();
             InvalidateHallDiskCaches();
             await HallWarmCachesAsync();
-            string keepNote = alsoDeleteSaves ? "指定账号本机存档与快照已一并清理" : "本机存档与快照已完整保留";
+            string keepNote = alsoDeleteSaves
+                ? (skippedBackupConflicts > 0
+                    ? $"指定账号存档已清理，另有 {skippedBackupConflicts} 个含其他账号数据的混合目录已安全保留"
+                    : "指定账号本机存档与快照已一并清理")
+                : "本机存档与快照已完整保留";
             RefreshHall($"已卸载《{entry.TitleZh}》，释放 {AppStorage.FormatBytes(totalFreed)}（{keepNote}）");
         }
         catch (Exception error)
         {
             _hall?.SetBusyOverlay(null);
+            _saveSnapshotCache.Clear();
+            InvalidateHallDiskCaches();
+            await HallWarmCachesAsync();
             RefreshHall("清理未完成：" + error.Message, isError: true);
         }
         finally
@@ -3147,9 +3187,10 @@ public partial class Launcher
         {
             cts.Token.ThrowIfCancellationRequested();
             if (account != HallAccountKey || epoch != _hallCacheEpoch) return;
-            label = plan.GameHasUpdate || plan.ModUpdates.Count > 0
+            var scopedPlan = plan with { BaseComparable = comparable };
+            label = scopedPlan.GameHasUpdate || scopedPlan.ModUpdates.Count > 0
                 ? "更新到最新版" : comparable ? "已是最新版" : "本体版本待核实";
-            _hall?.OpenUpdateSheet(plan, comparable);
+            _hall?.OpenUpdateSheet(scopedPlan, comparable);
         }
         try
         {
@@ -3343,7 +3384,10 @@ public partial class Launcher
         {
             int totalAvailable = (plan.GameHasUpdate ? 1 : 0) + plan.ModUpdates.Count;
             int remaining = Math.Max(0, totalAvailable - succeeded.Count);
-            _checkLabels[plan.AppId] = (HallAccountKey, _hallCacheEpoch, remaining <= 0 ? "已是最新版" : "更新到最新版");
+            string nextLabel = remaining > 0
+                ? "更新到最新版"
+                : (plan.BaseComparable || doGame ? "已是最新版" : "本体版本待核实");
+            _checkLabels[plan.AppId] = (HallAccountKey, _hallCacheEpoch, nextLabel);
         }
         if (_view.Step == SetupStep.Reopen) return;
 

@@ -736,4 +736,31 @@ public sealed class ModPackageImportTests : IDisposable
         Assert.False(File.Exists(Path.Combine(mods, ".imported-resources.partial")));
         Assert.Equal(["Art"], File.ReadAllLines(Path.Combine(mods, ".imported-resources")));
     }
+
+    [Fact]
+    public void ForgedDeflateHeaderExceedingBudgetIsRefusedAndWithinBudgetExtractsFullBytes()
+    {
+        string file = Path.Combine(_root, Guid.NewGuid() + ".zip");
+        using (var zip = ZipFile.Open(file, ZipArchiveMode.Create))
+        {
+            using (var m = zip.CreateEntry("Mod.json", CompressionLevel.NoCompression).Open()) m.Write(Manifest("Mod"));
+            using (var d = zip.CreateEntry("Mod.dll", CompressionLevel.Fastest).Open()) d.Write(new byte[10_000]);
+        }
+        byte[] bytes = File.ReadAllBytes(file);
+        for (int i = 0; i + 30 <= bytes.Length; i++)
+        {
+            uint signature = BitConverter.ToUInt32(bytes, i);
+            if (signature == 0x04034b50 && BitConverter.ToUInt16(bytes, i + 8) == 8) BitConverter.GetBytes(10u).CopyTo(bytes, i + 22);
+            if (signature == 0x02014b50 && BitConverter.ToUInt16(bytes, i + 10) == 8) BitConverter.GetBytes(10u).CopyTo(bytes, i + 24);
+        }
+        File.WriteAllBytes(file, bytes);
+
+        var refused = ModPackageImport.Install(file, Inputs, false, codeConfirmed: false, [], _permissions, maxBytes: 4_096);
+        Assert.Equal(ModImportStatus.Refused, refused.Status);
+        Assert.Contains("larger than", refused.Message);
+        Assert.Empty(Directory.Exists(Inputs) ? Directory.GetDirectories(Inputs) : []);
+
+        Assert.Equal(ModImportStatus.Installed, ModPackageImport.Install(file, Inputs, false, codeConfirmed: true, [], _permissions, maxBytes: 20_000).Status);
+        Assert.Equal(10_000, new FileInfo(Path.Combine(Inputs, "Mod", "Mod.dll")).Length);
+    }
 }

@@ -42,7 +42,11 @@ public static class ModDiagnostics
 {
     /// <param name="mods">Every imported mod whose manifest could be read, on or off.</param>
     /// <param name="gameVersion">The installed game's version, or null when it is not known.</param>
-    public static IReadOnlyList<ModIssue> Check(IReadOnlyList<ModManifestInfo> mods, IReadOnlySet<string> disabled, string? gameVersion)
+    public static IReadOnlyList<ModIssue> Check(
+        IReadOnlyList<ModManifestInfo> mods,
+        IReadOnlySet<string> disabled,
+        string? gameVersion,
+        IReadOnlySet<string>? offInGame = null)
     {
         var byId = mods.ToDictionary(mod => mod.Id, StringComparer.Ordinal);
         var on = mods.Where(mod => !disabled.Contains(mod.Id)).ToArray();
@@ -55,6 +59,8 @@ public static class ModDiagnostics
                     issues.Add(new(mod.Id, ModIssueKind.MissingDependency, $"Needs {dependency.Id}, which is not installed."));
                 else if (disabled.Contains(dependency.Id))
                     issues.Add(new(mod.Id, ModIssueKind.DisabledDependency, $"Needs {installed.Name}, which is turned off."));
+                else if (offInGame?.Contains(dependency.Id) == true)
+                    issues.Add(new(mod.Id, ModIssueKind.DisabledDependency, $"Needs {installed.Name}, which is turned off in the game's settings."));
                 else if (dependency.MinVersion != null && !AtLeast(installed.Version, dependency.MinVersion))
                     issues.Add(new(mod.Id, ModIssueKind.DependencyTooOld,
                         $"Needs {installed.Name} {dependency.MinVersion} or later; the installed one is {installed.Version ?? "unversioned"}."));

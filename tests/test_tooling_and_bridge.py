@@ -4230,7 +4230,7 @@ sealed class SteamLoginFailedException(object res, string msg) : Exception(msg) 
 static class SteamLoginSession { public static bool IsSessionExpiredOrRevoked(object _) => false; }
 class Builds { public BranchBuild? For(string s) => new(s, 100, 42); public BranchBuild? Normal => null; public BranchBuild? Beta => null; }
 public record BranchBuild(string Branch, uint BuildId, ulong ManifestId);
-record SteaMuxUpdatePlan(uint AppId, bool GameHasUpdate, BranchBuild? TargetGameBuild, List<Mod> ModUpdates, long EstimatedGameBytes = 96, bool IsEstimatedSize = true);
+record SteaMuxUpdatePlan(uint AppId, bool GameHasUpdate, BranchBuild? TargetGameBuild, List<Mod> ModUpdates, long EstimatedGameBytes = 96, bool IsEstimatedSize = true, bool BaseComparable = true);
 record Mod(Entry Item); record Entry(ulong Id, string Title, long Bytes);
 public record ModLeftOut;
 public record CodeCheck(string? Reason, IReadOnlyList<string> Skipped, IReadOnlyList<ModLeftOut>? LeftOut);

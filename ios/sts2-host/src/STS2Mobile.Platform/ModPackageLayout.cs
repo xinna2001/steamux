@@ -4,7 +4,7 @@ using System.Text.Json;
 namespace STS2Mobile.Platform;
 
 /// <param name="Length">The size the zip header or the file system reports, trusted only to refuse early.</param>
-internal sealed record PackageSource(string Path, long Length, Func<Stream> Open);
+internal sealed record PackageSource(string Path, long Length, Func<Stream> Open, long CompressedLength = 0);
 
 /// <summary>One mod of a package: its manifest's id and flags, and its files by the path they are stored at under its own folder.</summary>
 internal sealed record PackageMod(string Id, bool HasDll, bool HasPack, Dictionary<string, PackageSource> Files);

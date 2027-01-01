@@ -161,37 +161,179 @@ public sealed class SaveBackupStore
 
     /// <summary>
     /// Deletes all local backup snapshots belonging to <paramref name="account"/> without touching
-    /// any other account's snapshots.
+    /// any other account's snapshots or mixed-ownership directories.
     /// </summary>
-    public long DeleteAllForAccount(string account)
+    public long DeleteAllForAccount(string account) => DeleteAllForAccount(account, out _);
+
+    public long DeleteAllForAccount(string account, out int skippedConflicts) =>
+        ScanOrDeleteOwnedBackups(account, dryRun: false, out skippedConflicts);
+
+    /// <summary>
+    /// Measures the exact byte total of live save files (excluding <see cref="DeviceFiles"/>), interrupted
+    /// restore staging/rollback folders, pending <c>save-import/</c> items, and unambiguously owned backup snapshots
+    /// that <see cref="PurgeAccountSavesAndStaging"/> removes for <paramref name="account"/>.
+    /// </summary>
+    public long MeasureAccountCleanupBytes(string account) =>
+        ExecuteAccountCleanup(account, dryRun: true, out _);
+
+    /// <summary>
+    /// Deletes <paramref name="account"/>'s Standard and Modded saves (preserving <see cref="DeviceFiles"/>),
+    /// <c>.restore-previous</c>/<c>.restore-staging</c> folders, account-scoped <c>save-import/</c> staging items,
+    /// and unambiguously owned <c>save-backups/</c> snapshots while preserving any mixed/conflicting backup folders.
+    /// </summary>
+    public long PurgeAccountSavesAndStaging(string account, out int skippedConflicts) =>
+        ExecuteAccountCleanup(account, dryRun: false, out skippedConflicts);
+
+    private long ExecuteAccountCleanup(string account, bool dryRun, out int skippedConflicts)
     {
         ValidateAccount(account);
+        long bytes = ScanOrDeleteOwnedBackups(account, dryRun, out skippedConflicts);
+
+        string savesDir = Path.Combine(_userRoot, SavesFolder, account);
+        var savesInfo = new DirectoryInfo(savesDir);
+        if (savesInfo.Exists && !IsLink(savesInfo))
+        {
+            foreach (FileSystemInfo entry in savesInfo.EnumerateFileSystemInfos().ToList())
+            {
+                if (entry is FileInfo topFile && DeviceFiles.Contains(topFile.Name, StringComparer.Ordinal))
+                    continue;
+                if (IsLink(entry))
+                {
+                    if (!dryRun) entry.Delete();
+                    continue;
+                }
+                if (entry is DirectoryInfo subDir)
+                {
+                    bytes += EnumerateRegularFiles(subDir.FullName).Sum(f => f.Length);
+                    if (!dryRun) DeleteDirectoryOrLink(subDir.FullName);
+                }
+                else if (entry is FileInfo regFile)
+                {
+                    bytes += regFile.Length;
+                    if (!dryRun) regFile.Delete();
+                }
+            }
+            if (!dryRun && savesInfo.Exists && !Directory.EnumerateFileSystemEntries(savesDir).Any())
+                DeleteDirectoryOrLink(savesDir);
+        }
+
+        foreach (string suffix in new[] { ".restore-previous", ".restore-staging" })
+        {
+            string artifact = savesDir + suffix;
+            var artInfo = new DirectoryInfo(artifact);
+            if (!artInfo.Exists && !IsLink(artInfo)) continue;
+            if (!IsLink(artInfo))
+                bytes += EnumerateRegularFiles(artifact).Sum(f => f.Length);
+            if (!dryRun) DeleteDirectoryOrLink(artifact);
+        }
+
+        string importRoot = Path.Combine(_userRoot, "save-import");
+        var importRootInfo = new DirectoryInfo(importRoot);
+        if (importRootInfo.Exists && !IsLink(importRootInfo))
+        {
+            string offeredFile = Path.Combine(importRoot, "cloud-offered-" + account + ".txt");
+            var offeredInfo = new FileInfo(offeredFile);
+            if (offeredInfo.Exists && !IsLink(offeredInfo))
+            {
+                bytes += offeredInfo.Length;
+                if (!dryRun) offeredInfo.Delete();
+            }
+
+            foreach (DirectoryInfo staged in importRootInfo.EnumerateDirectories().ToList())
+            {
+                if (IsLink(staged)) continue;
+                string? activeManifest = TryGetRealFile(staged.FullName, "manifest.json");
+                string? declinedManifest = TryGetRealFile(staged.FullName, "manifest.declined.json");
+                string? manifestToCheck = activeManifest ?? declinedManifest;
+                if (manifestToCheck != null && ManifestMatchesAccount(manifestToCheck, account))
+                {
+                    bytes += EnumerateRegularFiles(staged.FullName).Sum(f => f.Length);
+                    if (!dryRun) DeleteDirectoryOrLink(staged.FullName);
+                }
+            }
+        }
+
+        return bytes;
+    }
+
+    private long ScanOrDeleteOwnedBackups(string account, bool dryRun, out int skippedConflicts)
+    {
+        ValidateAccount(account);
+        skippedConflicts = 0;
         var backupsRoot = new DirectoryInfo(BackupsRoot);
         if (!backupsRoot.Exists || IsLink(backupsRoot)) return 0;
         long freed = 0;
         foreach (DirectoryInfo dir in backupsRoot.EnumerateDirectories().ToList())
         {
             if (IsLink(dir)) continue;
-            string? accountSubdir = TryGetRealDirectory(dir.FullName, SavesFolder, account);
-            if (accountSubdir != null)
+            string steamPath = Path.Combine(dir.FullName, SavesFolder);
+            var steamInfo = new DirectoryInfo(steamPath);
+            if (IsLink(steamInfo))
             {
-                freed += EnumerateRegularFiles(accountSubdir).Sum(f => f.Length);
-                DeleteDirectoryOrLink(accountSubdir);
-                string? steamDir = TryGetRealDirectory(dir.FullName, SavesFolder);
-                if (steamDir != null && !Directory.EnumerateFileSystemEntries(steamDir).Any())
-                    DeleteDirectoryOrLink(steamDir);
-                if (dir.Exists && !Directory.EnumerateFileSystemEntries(dir.FullName).Any())
-                    DeleteDirectoryOrLink(dir.FullName);
+                skippedConflicts++;
                 continue;
             }
 
             string? cloudManifest = TryGetRealFile(dir.FullName, "manifest.json");
             string? legacyManifest = TryGetRealFile(dir.FullName, "import-manifest.json");
-            if ((cloudManifest != null && ManifestMatchesAccount(cloudManifest, account)) ||
-                (legacyManifest != null && ManifestMatchesAccount(legacyManifest, account) && TryGetRealDirectory(dir.FullName, SavesFolder) == null))
+            string? accountSubdir = TryGetRealDirectory(dir.FullName, SavesFolder, account);
+
+            if (accountSubdir != null)
+            {
+                // If a top-level manifest exists and names a DIFFERENT or malformed account, preserve the mixed folder!
+                if ((cloudManifest != null && !ManifestMatchesAccount(cloudManifest, account)) ||
+                    (legacyManifest != null && !ManifestMatchesAccount(legacyManifest, account)))
+                {
+                    skippedConflicts++;
+                    continue;
+                }
+
+                bool otherSteamEntries = steamInfo.Exists && steamInfo.EnumerateFileSystemInfos()
+                    .Any(e => !string.Equals(e.Name, account, StringComparison.Ordinal));
+
+                freed += EnumerateRegularFiles(accountSubdir).Sum(f => f.Length);
+                if (!dryRun)
+                {
+                    DeleteDirectoryOrLink(accountSubdir);
+                    if (steamInfo.Exists && !Directory.EnumerateFileSystemEntries(steamPath).Any())
+                        DeleteDirectoryOrLink(steamPath);
+                }
+
+                // If no other account exists under steam/ and the only remaining top-level metadata is an owned manifest, clean the wrapper too.
+                if (!otherSteamEntries)
+                {
+                    bool otherTopEntries = dir.EnumerateFileSystemInfos().Any(e =>
+                        !string.Equals(e.Name, SavesFolder, StringComparison.Ordinal) &&
+                        !string.Equals(e.Name, "import-manifest.json", StringComparison.Ordinal) &&
+                        !string.Equals(e.Name, "manifest.json", StringComparison.Ordinal));
+                    if (!otherTopEntries)
+                    {
+                        if (legacyManifest != null) freed += new FileInfo(legacyManifest).Length;
+                        if (cloudManifest != null) freed += new FileInfo(cloudManifest).Length;
+                        if (!dryRun) DeleteDirectoryOrLink(dir.FullName);
+                    }
+                }
+                continue;
+            }
+
+            // No steam/<account> subdir: if steam/ exists at all (e.g. steam/<otherAccount>) while top-level manifest names <account>,
+            // that is a conflicting mixed directory — preserve it untouched so <otherAccount>'s backup is NEVER deleted!
+            if (steamInfo.Exists)
+            {
+                if ((cloudManifest != null && ManifestMatchesAccount(cloudManifest, account)) ||
+                    (legacyManifest != null && ManifestMatchesAccount(legacyManifest, account)))
+                {
+                    skippedConflicts++;
+                }
+                continue;
+            }
+
+            if ((cloudManifest != null && ManifestMatchesAccount(cloudManifest, account) &&
+                 (legacyManifest == null || ManifestMatchesAccount(legacyManifest, account))) ||
+                (legacyManifest != null && ManifestMatchesAccount(legacyManifest, account) && cloudManifest == null))
             {
                 freed += EnumerateRegularFiles(dir.FullName).Sum(f => f.Length);
-                DeleteDirectoryOrLink(dir.FullName);
+                if (!dryRun) DeleteDirectoryOrLink(dir.FullName);
             }
         }
         return freed;
@@ -344,14 +486,17 @@ public sealed class SaveBackupStore
         return suffix;
     }
 
-    private static bool ManifestMatchesAccount(string manifestPath, string account)
+    internal static bool ManifestMatchesAccount(string manifestPath, string account)
     {
         try
         {
             using JsonDocument doc = JsonDocument.Parse(File.ReadAllBytes(manifestPath));
-            return doc.RootElement.TryGetProperty("account", out JsonElement prop) && prop.GetString() == account;
+            return doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("account", out JsonElement prop)
+                && prop.ValueKind == JsonValueKind.String
+                && prop.GetString() == account;
         }
-        catch (Exception error) when (error is IOException or JsonException or UnauthorizedAccessException)
+        catch (Exception error) when (error is IOException or JsonException or UnauthorizedAccessException or InvalidOperationException or FormatException)
         {
             return false;
         }

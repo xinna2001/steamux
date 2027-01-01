@@ -23,6 +23,7 @@ public sealed class SteamCredentialStore
     private SteamProfile? _profile;
     private string? _token;
     private bool _temporarilyLocked;
+    private bool _unreadableCredentials;
 
     public SteamCredentialStore(string dataDirectory, ISecureStorage secure, ITokenVault vault, ILogger logger)
         : this(dataDirectory, secure, vault, logger, WriteAtomically)
@@ -52,6 +53,24 @@ public sealed class SteamCredentialStore
         {
             RetryLoadIfTemporarilyLocked();
             return _temporarilyLocked && _profile == null;
+        }
+    }
+
+    /// <summary>
+    /// True when credential files exist on disk (or failed to read/parse due to I/O, permission, or corruption)
+    /// while <see cref="HasCredentials"/> is false — never treat this state as an anonymous guest session!
+    /// </summary>
+    public bool HasUnreadableStoredCredentials
+    {
+        get
+        {
+            if (_unreadableCredentials && _profile == null)
+                Load();
+            if (HasCredentials) return false;
+            return _unreadableCredentials
+                || File.Exists(_profilePath)
+                || File.Exists(_tokenPath)
+                || File.Exists(_legacyPath);
         }
     }
 
@@ -106,6 +125,7 @@ public sealed class SteamCredentialStore
     public void Load()
     {
         _temporarilyLocked = false;
+        _unreadableCredentials = false;
         try
         {
             if (File.Exists(_profilePath)) _profile = ReadProfile();
@@ -122,6 +142,7 @@ public sealed class SteamCredentialStore
         {
             _logger.Warn(Tag, "Stored credentials could not be read", error);
             _profile = null;
+            _unreadableCredentials = File.Exists(_profilePath) || File.Exists(_tokenPath) || File.Exists(_legacyPath);
         }
     }
 
@@ -232,6 +253,7 @@ public sealed class SteamCredentialStore
             File.Delete(_legacyPath);
             _profile = sealedProfile;
             _temporarilyLocked = false;
+            _unreadableCredentials = false;
             lock (_tokenGate) _token = refreshToken;
             return true;
         }
@@ -390,6 +412,7 @@ public sealed class SteamCredentialStore
     {
         _profile = null;
         _temporarilyLocked = false;
+        _unreadableCredentials = false;
         DropRefreshToken();
         bool profileFileGone = TryDelete(_profilePath) & TryDelete(_legacyPath);
         bool tokenFileGone = TryDelete(_tokenPath);

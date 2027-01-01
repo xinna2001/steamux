@@ -25,7 +25,7 @@ public static class ModLibrary
     {
         var read = ReadAll(inputsDirectory);
         var manifests = read.Select(item => item.Manifest).OfType<ModManifestInfo>().ToArray();
-        var issues = ModDiagnostics.Check(manifests, selection.DisabledIds, gameVersion).ToLookup(issue => issue.ModId, StringComparer.Ordinal);
+        var issues = ModDiagnostics.Check(manifests, selection.DisabledIds, gameVersion, offInGame).ToLookup(issue => issue.ModId, StringComparer.Ordinal);
         return read.Select(item =>
         {
             if (item.Manifest is not { } manifest) return new ModLibraryItem(item.Id, item.Id, item.Problem!, Refused: true, On: selection.IsEnabled(item.Id));

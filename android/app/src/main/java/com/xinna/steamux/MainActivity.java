@@ -346,6 +346,12 @@ public final class MainActivity extends Activity {
         activeTourInstance = new WeakReference<>(this);
         if (pendingEngineApkFile != null && store.isSts2EngineApkInstalled()) {
             pendingEngineApkFile = null;
+            Set<String> allSts2ModIds = new HashSet<>();
+            for (SteaMuxCatalogAndStore.ModItem m : store.listInstalledMods(SteaMuxCatalogAndStore.APP_STS2)) {
+                allSts2ModIds.add(m.id);
+            }
+            store.recordVerificationOutcome(SteaMuxCatalogAndStore.APP_STS2, true, allSts2ModIds, true);
+            verifiedUpToDateApps.put(SteaMuxCatalogAndStore.APP_STS2, true);
             toast("《杀戮尖塔 2》Godot 4.5.1 运行时已安装就绪！");
         }
         SteaMuxSelfUpdater.resumePendingInstallIfPermitted(this);
@@ -610,13 +616,22 @@ public final class MainActivity extends Activity {
         d.show();
     }
 
+    private Runnable activeSelfUpdateCardRefresh = null;
+    private Runnable pendingSelfUpdateCallback = null;
+
     private void triggerSilentSelfUpdateCheck(final boolean userInitiated) {
         triggerSelfUpdateCheckInternal(userInitiated, null);
     }
 
     private void triggerSelfUpdateCheckInternal(final boolean userInitiated, final Runnable onCompleteUi) {
-        if (checkingSelfUpdate) return;
+        if (checkingSelfUpdate) {
+            if (onCompleteUi != null) {
+                pendingSelfUpdateCallback = onCompleteUi;
+            }
+            return;
+        }
         checkingSelfUpdate = true;
+        pendingSelfUpdateCallback = onCompleteUi;
         if (userInitiated) {
             selfUpdateError = null;
             rebuild();
@@ -632,8 +647,13 @@ public final class MainActivity extends Activity {
                 selfUpdateError = "连不上更新源，请检查网络后重试。";
             }
             rebuild();
-            if (onCompleteUi != null) {
-                onCompleteUi.run();
+            if (activeSelfUpdateCardRefresh != null) {
+                activeSelfUpdateCardRefresh.run();
+            }
+            Runnable cb = pendingSelfUpdateCallback;
+            pendingSelfUpdateCallback = null;
+            if (cb != null) {
+                cb.run();
             }
         });
     }
@@ -1645,9 +1665,14 @@ public final class MainActivity extends Activity {
 
         if (installed) {
             threeCard.addView(hairline());
-            boolean alreadyCheckedUpToDate = Boolean.TRUE.equals(verifiedUpToDateApps.get(game.appId));
+            String verifiedText = store.describeVerifiedRightLabel(
+                    game.appId, mods, Boolean.TRUE.equals(verifiedUpToDateApps.get(game.appId)));
+            boolean alreadyCheckedUpToDate = verifiedText != null;
+            if (!alreadyCheckedUpToDate) {
+                verifiedUpToDateApps.remove(game.appId);
+            }
             int updateItemCount = 1 + mods.size();
-            String rightLabel = alreadyCheckedUpToDate ? "已是最新 · 已核验" : (updateItemCount + " 项可检查");
+            String rightLabel = alreadyCheckedUpToDate ? verifiedText : (updateItemCount + " 项可检查");
             threeCard.addView(makeBorderlessDetailRow(SteaMuxIcons.Kind.UPDATE_SYNC, "一键更新", rightLabel, !alreadyCheckedUpToDate, true,
                     () -> showOneTapUpdateSheet(game)));
         }
@@ -3342,6 +3367,7 @@ public final class MainActivity extends Activity {
             if (activeModalDialog == dlg) {
                 activeModalDialog = null;
             }
+            activeSelfUpdateCardRefresh = null;
         });
         Window w = d.getWindow();
         if (w != null) {
@@ -3548,16 +3574,18 @@ public final class MainActivity extends Activity {
             final boolean clearSavesNow = alsoSaves[0];
             d.dismiss();
             bgPool.execute(() -> {
+                final List<String> completedParts = new ArrayList<>();
                 try {
-                    if (clearSavesNow) {
-                        store.verifySaveDeleteTargetMatches(confirmedAccountKey);
-                    }
+                    store.preflightCleanupSelection(game.appId, clearModsNow, clearSavesNow, confirmedAccountKey);
                     long freed = store.uninstallGameFilesKeepSaves(game.appId);
+                    completedParts.add("游戏本体");
                     if (clearModsNow) {
-                        freed += store.clearAllMods(game.appId);
+                        freed += store.clearModsVerifiedForUninstall(game.appId, clearSavesNow, confirmedAccountKey);
+                        completedParts.add("全部 Mod");
                     }
                     if (clearSavesNow) {
                         freed += store.clearAccountSavesVerified(game.appId, confirmedAccountKey);
+                        completedParts.add("当前账号本机存档与快照");
                     }
                     final long finalFreed = freed;
                     uiHandler.post(() -> {
@@ -3569,7 +3597,17 @@ public final class MainActivity extends Activity {
                                 + (clearSavesNow ? "（指定账号本机存档已清理）" : "（本机存档已完整保留）"));
                     });
                 } catch (Exception e) {
-                    uiHandler.post(() -> toast("卸载清理未完成：" + e.getMessage()));
+                    final String partialPrefix = completedParts.isEmpty()
+                            ? "卸载清理未完成："
+                            : ("已完成" + String.join("、", completedParts) + "清理，其余项目已中止保留：");
+                    uiHandler.post(() -> {
+                        if (!completedParts.isEmpty()) {
+                            failedDownloadApps.remove(game.appId);
+                            verifiedUpToDateApps.remove(game.appId);
+                        }
+                        rebuild();
+                        toast(partialPrefix + e.getMessage());
+                    });
                 }
             });
         });
@@ -3651,9 +3689,11 @@ public final class MainActivity extends Activity {
         recheckLink.setPadding(0, dp(10), 0, 0);
         recheckLink.setVisibility(View.GONE);
 
+        final boolean[] renderedInstallable = new boolean[]{false};
         Runnable refreshCardUi = () -> {
             SteaMuxSelfUpdater.ReleaseInfo cur = selfUpdateInfo;
             boolean upd = cur != null && cur.hasUpdate;
+            renderedInstallable[0] = !downloadingSelfUpdate && !checkingSelfUpdate && upd;
             if (checkingSelfUpdate) {
                 verTv.setText("正在检查更新（当前 v" + installedVer + "）");
                 verTv.setTextColor(C_CYAN_TEXT);
@@ -3704,6 +3744,11 @@ public final class MainActivity extends Activity {
             }
         };
         refreshCardUi.run();
+        activeSelfUpdateCardRefresh = () -> {
+            if (d.isShowing()) {
+                refreshCardUi.run();
+            }
+        };
 
         Runnable triggerFreshCheck = () -> {
             if (downloadingSelfUpdate || checkingSelfUpdate) return;
@@ -3720,7 +3765,7 @@ public final class MainActivity extends Activity {
         actionBtn.setOnClickListener(v -> {
             if (downloadingSelfUpdate || checkingSelfUpdate) return;
             final SteaMuxSelfUpdater.ReleaseInfo cur = selfUpdateInfo;
-            if (cur != null && cur.hasUpdate) {
+            if (cur != null && cur.hasUpdate && renderedInstallable[0]) {
                 Runnable startSelfDl = () -> {
                     downloadingSelfUpdate = true;
                     selfUpdatePercent = 1;
@@ -3922,10 +3967,18 @@ public final class MainActivity extends Activity {
                             ? store.verifyAndSyncSelectedMods(game.appId, selectedMods)
                             : 0;
                     uiHandler.post(() -> {
-                        verifiedUpToDateApps.put(game.appId, true);
                         if (game.appId == SteaMuxCatalogAndStore.APP_STS2 && doBase) {
+                            store.recordVerificationOutcome(game.appId, false, selectedMods, false);
+                            verifiedUpToDateApps.remove(game.appId);
                             startSts2EngineDownloadAndInstall(game);
                         } else {
+                            boolean onlineOk = (game.appId == SteaMuxCatalogAndStore.APP_STS2) && store.isSts2EngineApkInstalled();
+                            store.recordVerificationOutcome(game.appId, doBase, selectedMods, onlineOk);
+                            if (store.describeVerifiedRightLabel(game.appId, store.listInstalledMods(game.appId), true) != null) {
+                                verifiedUpToDateApps.put(game.appId, true);
+                            } else {
+                                verifiedUpToDateApps.remove(game.appId);
+                            }
                             rebuild();
                             String doneMsg = (doBase && verifiedMods > 0)
                                     ? ("已完成存档备份、游戏本体与 " + verifiedMods + " 个勾选 Mod 挂载核验")

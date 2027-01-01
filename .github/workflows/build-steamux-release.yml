@@ -58,7 +58,8 @@ jobs:
         run: |
           mkdir -p ios/sts2-host/.tools
           printf '# preflight\n' > ios/sts2-host/.tools/game-references.txt
-          dotnet test ios/sts2-host/tests/STS2Mobile.Platform.Tests/STS2Mobile.Platform.Tests.csproj -f net10.0 --nologo
+          dotnet test ios/sts2-host/tests/STS2Mobile.Platform.Tests/STS2Mobile.Platform.Tests.csproj -f net10.0 -c Debug --nologo
+          dotnet test ios/sts2-host/tests/STS2Mobile.Platform.Tests/STS2Mobile.Platform.Tests.csproj -f net10.0 -c Release --nologo
           dotnet test ios/sts2-host/tests/STS2Mobile.Steam.Tests/STS2Mobile.Steam.Tests.csproj -f net10.0 -c Release --nologo
           PYTHONPATH=ios/sts2-host/tools python3 -m unittest ios/sts2-host/tests/test_game_assembly_hook.py ios/sts2-host/tests/test_setup_overlay_native.py -v
           rm -rf ios/sts2-host/.tools

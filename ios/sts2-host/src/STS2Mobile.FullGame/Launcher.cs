@@ -321,12 +321,27 @@ public partial class Launcher : Control
             catch (Exception error)
             {
                 GD.PushError("Game preparation failed: " + error);
+                if (_hall != null)
+                {
+                    string hallMsg = PreparationFailureHall(error);
+                    bool retry = await _hall.ConfirmPreparationRetryAsync(hallMsg, _stop.Token);
+                    if (!retry)
+                        return new PreparationResult(PreparationStatus.Refused, hallMsg);
+                    _hall.ShowGameLaunch("正在重新准备游戏资源", cancellable: false);
+                    continue;
+                }
                 // What it already did is kept, so trying again does not start over.
                 await _view.AskAsync(PreparationFailure(error), "Try again");
                 _view.ShowProgress("Preparing the game...", -1);
             }
         }
     }
+
+    private static string PreparationFailureHall(Exception error) => error switch
+    {
+        IOException { HResult: 28 } => $"当前 {LauncherTheme.DeviceNoun()} 可用存储空间不足，暂时无法完成游戏资源准备。已处理的部分已保留，清理空间后点击「重试」即可接着继续。",
+        _ => $"准备游戏资源时遇到问题（{error.GetType().Name}）。已完成的部分已自动保留，点击「重试」即可接着继续。",
+    };
 
     private static string PreparationFailure(Exception error) => error switch
     {
@@ -625,7 +640,8 @@ public partial class Launcher : Control
         try
         {
             var graphics = PhoneGraphicsSettings.Load(ProjectSettings.GlobalizePath("user://" + PhoneGraphicsSettings.FileName));
-            DeviceHaptics.SuppressInLauncher = !graphics.HapticsEnabled;
+            // In-game haptics are gated live by PhoneHaptics.Enabled, so clear launcher-level suppression upon entering the game.
+            DeviceHaptics.SuppressInLauncher = false;
             _hall?.ShowGameLaunch("正在进入主菜单", cancellable: false);
             if (_hall?.Visible == true)
                 await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);

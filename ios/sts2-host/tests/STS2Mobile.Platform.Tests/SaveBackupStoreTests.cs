@@ -362,6 +362,47 @@ public sealed class SaveBackupStoreTests : IDisposable
         Assert.Equal("cloud copy B", Read($"save-backups/20261129T153000Z-steam-cloud/files/profile1/saves/progress.save"));
     }
 
+    [Fact]
+    public void MixedOwnershipBackupAndDeviceSettingsStayProtectedDuringAccountPurge()
+    {
+        Put($"steam/{Account}/settings.save", "device-settings");
+        Put($"steam/{Account}/settings.save.backup", "device-settings-backup");
+        Put($"steam/{Account}/profile1/saves/progress.save", "live-standard-A");
+        Put($"steam/{Account}/modded/profile1/saves/progress.save", "live-modded-A");
+        Put($"steam/{Account}.restore-previous/profile1/saves/progress.save", "interrupted-prev-A");
+        Put($"steam/{Account}.restore-staging/profile1/saves/progress.save", "interrupted-stage-A");
+        Put($"save-backups/20261130T080000Z/steam/{Account}/profile1/saves/progress.save", "legacy-import-A");
+        Put($"save-backups/20261130T080000Z/import-manifest.json", $"{{\"account\":\"{Account}\"}}");
+
+        // Conflicting synthetic layout: steam/<OtherAccount> exists while top-level manifest names <Account>.
+        const string MixedId = "20260911T123000Z-manual";
+        Put($"save-backups/{MixedId}/steam/{OtherAccount}/profile1/saves/progress.save", "other-account-backup");
+        Put($"save-backups/{MixedId}/manifest.json", $"{{\"account\":\"{Account}\"}}");
+
+        // Malformed manifest with numeric account field must not throw or interrupt live cleanup.
+        Put("save-backups/20261105T171718Z-steam-cloud/manifest.json", "{\"account\":127}");
+
+        var imports = new SaveImportStore(_sandbox);
+        imports.Stage(Account, [Save("profile1/saves/progress.save", "pending-cloud-A")], "test", new DateTime(2026, 11, 30, 9, 0, 0, DateTimeKind.Utc));
+        Assert.NotNull(imports.FindPending(Account));
+        Assert.Contains(_backups.List(OtherAccount), item => item.Id == MixedId);
+
+        long measured = _backups.MeasureAccountCleanupBytes(Account);
+        long purged = _backups.PurgeAccountSavesAndStaging(Account, out int skippedConflicts);
+
+        Assert.Equal(measured, purged);
+        Assert.Equal(1, skippedConflicts);
+        Assert.Equal("device-settings", Read($"steam/{Account}/settings.save"));
+        Assert.Equal("device-settings-backup", Read($"steam/{Account}/settings.save.backup"));
+        Assert.False(File.Exists(Path.Combine(_sandbox, $"steam/{Account}/profile1/saves/progress.save")));
+        Assert.False(File.Exists(Path.Combine(_sandbox, $"steam/{Account}/modded/profile1/saves/progress.save")));
+        Assert.False(Directory.Exists(Path.Combine(_sandbox, $"steam/{Account}.restore-previous")));
+        Assert.False(Directory.Exists(Path.Combine(_sandbox, $"steam/{Account}.restore-staging")));
+        Assert.False(File.Exists(Path.Combine(_sandbox, "save-backups/20261130T080000Z/import-manifest.json")));
+        Assert.Null(imports.FindPending(Account));
+        Assert.Equal("other-account-backup", Read($"save-backups/{MixedId}/steam/{OtherAccount}/profile1/saves/progress.save"));
+    }
+
     private void CreateSwitchBackup(string id, string account, string progress)
     {
         Put($"save-backups/{id}/steam/{account}/profile1/saves/progress.save", progress);
