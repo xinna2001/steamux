@@ -106,6 +106,8 @@ internal sealed class PhoneTouchScroll
         UsingTouch = false;
     }
 
+    public void ReleaseLandscapeState() => End();
+
     private void OnNodeAdded(Node node)
     {
         Type type = node.GetType();
@@ -116,6 +118,11 @@ internal sealed class PhoneTouchScroll
     private void OnWindowInput(InputEvent input)
     {
         if (_tree == null || !GodotObject.IsInstanceValid(_tree.Root)) return;
+        if (!PhoneGraphics.UsePhoneTouchOverrides)
+        {
+            if (_down || _scrolling) End();
+            return;
+        }
         try
         {
             if (input is InputEventScreenTouch or InputEventScreenDrag)
@@ -236,6 +243,11 @@ internal sealed class PhoneTouchScroll
 
     private void InspectHeldCard()
     {
+        if (!PhoneGraphics.UsePhoneTouchOverrides)
+        {
+            _mayInspect = false;
+            return;
+        }
         if (!_mayInspect || Time.GetTicksMsec() - _pressedAt < TouchCardMath.LongPressSeconds * 1000) return;
         _mayInspect = false;
         for (Node? node = _tree!.Root.GuiGetHoveredControl(); node != null; node = node.GetParent())

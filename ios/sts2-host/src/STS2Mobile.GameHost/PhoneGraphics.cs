@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Reflection;
 using Godot;
 using MegaCrit.Sts2.addons.mega_text;
 using MegaCrit.Sts2.Core.Nodes.Screens.Settings;
@@ -11,12 +12,14 @@ namespace STS2Mobile.GameHost;
 
 /// <summary>
 /// The phone's settings in the game's own Graphics tab, in place of the desktop-only window rows: orientation, Screen Fit,
-/// haptics, and the battery and heat choices (kept in <see cref="PhoneGraphicsSettings"/>), with the frame cap they ask for.
-/// The render resolution is applied by native code at launch (<c>native/power_state.mm</c>). It also holds the orientation
-/// layout and the touch helpers that run each frame. A failure here leaves the game as it was.
+/// and the battery and heat choices (kept in <see cref="PhoneGraphicsSettings"/>), with the frame cap they ask for.
+/// The render resolution is applied by native code at launch (<c>native/power_state.mm</c>). In standard landscape it keeps
+/// MegaCrit's official desktop UI and input 1:1 (plus Ekyso/StS2-Launcher aspect-ratio background &amp; close-tween guards);
+/// portrait touch/layout helpers activate only in Portrait Mode or PortraitProof runs.
 /// </summary>
 public sealed partial class PhoneGraphics : Node
 {
+    private const BindingFlags InstAll = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
     private const string SettingsPath = "user://" + PhoneGraphicsSettings.FileName;
     private static readonly string[] DesktopRows =
         ["Fullscreen", "FullscreenDivider", "DisplaySelection", "Line11", "WindowedResolution", "Line12",
@@ -36,7 +39,6 @@ public sealed partial class PhoneGraphics : Node
     private readonly PhoneCardRewardChoice _cardRewardChoice = new();
     private readonly PhoneRewardTapGuard _rewardTapGuard = new();
     private readonly PhoneChoiceConfirm _choiceConfirm = new();
-    private readonly PhoneHaptics _haptics = new();
     private readonly InspectRelicPaging _relicPaging = new();
     private readonly long _origin = Stopwatch.GetTimestamp();
     private PhoneGraphicsSettings _settings = PhoneGraphicsSettings.Default;
@@ -62,7 +64,7 @@ public sealed partial class PhoneGraphics : Node
             _path = ProjectSettings.GlobalizePath(SettingsPath);
             _settings = PhoneGraphicsSettings.Load(_path).NormalizeForGameLaunch();
             SafeAreaCanvas.SetScreenFit(_settings.ScreenFit);
-            PhoneHaptics.Enabled = _settings.HapticsEnabled;
+            PhoneHaptics.Enabled = false;
             _appliedFactor = DevicePower.RenderScale();
             GD.Print("Phone graphics: ", _settings.Describe(_appliedFactor));
             GetTree().Root.WindowInput += OnWindowInput;
@@ -89,7 +91,6 @@ public sealed partial class PhoneGraphics : Node
         _cardRewardChoice.TouchPressed -= _touchScroll.OnRewardPressed;
         _choiceConfirm.TouchPressed -= _touchScroll.OnRewardPressed;
         _touchScroll.Detach();
-        _haptics.Detach();
         if (GetTree() is { } tree)
         {
             if (IsInstanceValid(tree.Root)) tree.Root.WindowInput -= OnWindowInput;
@@ -98,17 +99,18 @@ public sealed partial class PhoneGraphics : Node
         }
     }
 
-    // Hand cards run in both orientations; phone confirmation/reward/tip overrides only run in Portrait Mode (or proof mode)
-    // so standard landscape matches official desktop & Android behaviour 1:1.
-    private static bool UsePhoneSelectionOverrides => SafeAreaCanvas.IsPortrait || !PortraitLayout.UseNativeDesktopLandscape;
+    // Standard landscape keeps official desktop & Ekyso/StS2-Launcher behaviour 1:1 with zero custom touch/node overrides;
+    // phone touch/selection/layout overrides run only in Portrait Mode (or PortraitProof mode).
+    internal static bool UsePhoneTouchOverrides => SafeAreaCanvas.IsPortrait || !PortraitLayout.UseNativeDesktopLandscape;
+    private static bool UsePhoneSelectionOverrides => UsePhoneTouchOverrides;
 
     private void OnTouchFrame()
     {
         if (!_gameRunning) return;
-        SceneTree tree = GetTree();
-        _touchCards.OnProcessFrame(tree);
         if (UsePhoneSelectionOverrides)
         {
+            SceneTree tree = GetTree();
+            _touchCards.OnProcessFrame(tree);
             _hoverTips.OnProcessFrame(tree);
             _cardRewardChoice.OnProcessFrame();
             _rewardTapGuard.OnProcessFrame();
@@ -118,7 +120,7 @@ public sealed partial class PhoneGraphics : Node
         }
         else
         {
-            _touchCards.SetHandHiddenBehindRewards(false);
+            _touchCards.ReleaseLandscapeState();
         }
     }
 
@@ -141,7 +143,7 @@ public sealed partial class PhoneGraphics : Node
                 },
                 error => GD.PushError("Phone graphics not saved: " + error.Message));
             SafeAreaCanvas.SetScreenFit(_settings.ScreenFit);
-            PhoneHaptics.Enabled = _settings.HapticsEnabled;
+            PhoneHaptics.Enabled = false;
             if (_settings != previous) GD.Print("Phone graphics: ", _settings.Describe(_appliedFactor));
             _gameRunning = true;
             _portraitLayout.Attach(GetTree(), _settings.StartInPortrait);
@@ -202,12 +204,13 @@ public sealed partial class PhoneGraphics : Node
 
     private void OnNodeAdded(Node node)
     {
+        if (PortraitLayout.UseNativeDesktopLandscape)
+            ApplyNativeLandscapeFixes(node);
         if (node is Control popup && popup.GetType().FullName == "MegaCrit.Sts2.Core.Nodes.Potions.NPotionPopup")
         {
             _potionPopup = popup;
             popup.TreeExiting += () => { if (_potionPopup == popup) _potionPopup = null; };
         }
-        _haptics.OnNodeAdded(node);
         if (UsePhoneSelectionOverrides)
         {
             if (node is Control selection && selection.GetType().BaseType?.Name == "NCardGridSelectionScreen")
@@ -223,8 +226,140 @@ public sealed partial class PhoneGraphics : Node
             screen.Connect(Node.SignalName.Ready, Callable.From(() => AddRows(screen)), (uint)ConnectFlags.OneShot);
     }
 
+    /// <summary>
+    /// Proven surgical adaptations from Ekyso/StS2-Launcher for standard native landscape:
+    /// 1. Stop fade tween race when NRewardsScreen exits the tree (CardRewardPatches).
+    /// 2. Convert NEarlyAccessDisclaimer fixed 1680x1080 VBox offsets to proportional anchors on wide viewports (EarlyAccessDisclaimerPatches).
+    /// 3. Scale NCombatRoom / NMainMenu background containers on taller aspect ratios so no black bars show (CombatBackgroundPatches &amp; MobileLayoutPatches).
+    /// </summary>
+    private static void ApplyNativeLandscapeFixes(Node node)
+    {
+        string? fullName = node.GetType().FullName;
+        if (fullName == "MegaCrit.Sts2.Core.Nodes.Screens.NRewardsScreen")
+        {
+            node.TreeExiting += () =>
+            {
+                try
+                {
+                    if (!IsInstanceValid(node)) return;
+                    node.SetProcess(false);
+                    FieldInfo? fadeField = node.GetType().GetField("_fadeTween", InstAll);
+                    if (fadeField?.GetValue(node) is Tween tween && tween.IsValid())
+                    {
+                        tween.Kill();
+                        fadeField.SetValue(node, null);
+                    }
+                }
+                catch { }
+            };
+        }
+        else if (fullName == "MegaCrit.Sts2.Core.Nodes.Screens.MainMenu.NEarlyAccessDisclaimer" && node is Control disclaimer)
+        {
+            disclaimer.Connect(Node.SignalName.Ready, Callable.From(() =>
+            {
+                try
+                {
+                    if (!IsInstanceValid(disclaimer) || SafeAreaCanvas.IsPortrait || !PortraitLayout.UseNativeDesktopLandscape) return;
+                    if (disclaimer.GetNodeOrNull<Control>("Image")?.GetNodeOrNull<Control>("VBoxContainer") is not { } vbox) return;
+                    const float halfWidth = 265f / (1680f - 596f * 2f);
+                    vbox.AnchorLeft = 0.5f - halfWidth;
+                    vbox.AnchorRight = 0.5f + halfWidth;
+                    vbox.OffsetLeft = 0f;
+                    vbox.OffsetRight = 0f;
+                }
+                catch { }
+            }), (uint)ConnectFlags.OneShot);
+        }
+        else if (fullName == "MegaCrit.Sts2.Core.Nodes.Rooms.NCombatRoom" && node is Control room)
+        {
+            void SyncCombatRoom()
+            {
+                try
+                {
+                    if (!IsInstanceValid(room) || !room.IsInsideTree() || SafeAreaCanvas.IsPortrait || !PortraitLayout.UseNativeDesktopLandscape) return;
+                    Vector2 vpSize = room.GetTree().Root.GetVisibleRect().Size;
+                    if (vpSize.Y <= 0f) return;
+                    if (room.GetNodeOrNull<Control>("%BgContainer") is { } bgContainer)
+                    {
+                        const float bgRatio = 2764.8f / 1296f;
+                        float vpRatio = vpSize.X / vpSize.Y;
+                        bgContainer.Scale = vpRatio >= bgRatio ? Vector2.One : new Vector2(bgRatio / vpRatio, bgRatio / vpRatio);
+                    }
+                    MethodInfo? adjust = room.GetType().GetMethod("AdjustCreatureScaleForAspectRatio", InstAll);
+                    if (adjust != null)
+                    {
+                        Callable.From(() =>
+                        {
+                            try
+                            {
+                                if (IsInstanceValid(room) && room.IsInsideTree() && !SafeAreaCanvas.IsPortrait)
+                                    adjust.Invoke(room, null);
+                            }
+                            catch { }
+                        }).CallDeferred();
+                    }
+                }
+                catch { }
+            }
+
+            room.Connect(Node.SignalName.Ready, Callable.From(() =>
+            {
+                SyncCombatRoom();
+                if (!IsInstanceValid(room) || !room.IsInsideTree()) return;
+                Window root = room.GetTree().Root;
+                Action onResize = null!;
+                onResize = () =>
+                {
+                    if (!IsInstanceValid(room) || !room.IsInsideTree())
+                    {
+                        if (IsInstanceValid(root)) root.SizeChanged -= onResize;
+                        return;
+                    }
+                    SyncCombatRoom();
+                };
+                root.SizeChanged += onResize;
+                room.TreeExiting += () => { if (IsInstanceValid(root)) root.SizeChanged -= onResize; };
+            }), (uint)ConnectFlags.OneShot);
+        }
+        else if (fullName == "MegaCrit.Sts2.Core.Nodes.Screens.MainMenu.NMainMenu" && node is Control menu)
+        {
+            void SyncMainMenuBg()
+            {
+                try
+                {
+                    if (!IsInstanceValid(menu) || !menu.IsInsideTree() || SafeAreaCanvas.IsPortrait || !PortraitLayout.UseNativeDesktopLandscape) return;
+                    if (menu.GetNodeOrNull<Control>("%MainMenuBg")?.GetNodeOrNull<Control>("BgContainer") is not { } bgContainer) return;
+                    const float bgHeight = 1200f;
+                    float vpHeight = menu.GetTree().Root.GetVisibleRect().Size.Y;
+                    bgContainer.Scale = vpHeight <= bgHeight ? Vector2.One : new Vector2(vpHeight / bgHeight, vpHeight / bgHeight);
+                }
+                catch { }
+            }
+
+            menu.Connect(Node.SignalName.Ready, Callable.From(() =>
+            {
+                SyncMainMenuBg();
+                if (!IsInstanceValid(menu) || !menu.IsInsideTree()) return;
+                Window root = menu.GetTree().Root;
+                Action onResize = null!;
+                onResize = () =>
+                {
+                    if (!IsInstanceValid(menu) || !menu.IsInsideTree())
+                    {
+                        if (IsInstanceValid(root)) root.SizeChanged -= onResize;
+                        return;
+                    }
+                    SyncMainMenuBg();
+                };
+                root.SizeChanged += onResize;
+                menu.TreeExiting += () => { if (IsInstanceValid(root)) root.SizeChanged -= onResize; };
+            }), (uint)ConnectFlags.OneShot);
+        }
+    }
+
     public override void _Input(InputEvent input)
     {
+        if (!UsePhoneSelectionOverrides) return;
         // The game closes the popup on an outside release. Keep its matching press off the loot underneath.
         if (_potionPopup is { } popup && input is InputEventMouseButton
             { Pressed: true, ButtonIndex: MouseButton.Left } mouse && mouse.Device == InputEvent.DeviceIdEmulation &&
@@ -264,6 +399,11 @@ public sealed partial class PhoneGraphics : Node
                     Store(_settings.WithPortraitMode(choice == 1));
                     RefreshOrientationRows();
                     _hoverTips.Release();
+                    if (!_settings.PortraitMode && PortraitLayout.UseNativeDesktopLandscape)
+                    {
+                        _touchCards.ReleaseLandscapeState();
+                        _touchScroll.ReleaseLandscapeState();
+                    }
                     _portraitLayout.Apply(GetTree(), _settings.PortraitMode);
                 },
                 out _, out _, out _, subtitle: "Off keeps the game in landscape. On switches to portrait now.");
@@ -279,22 +419,13 @@ public sealed partial class PhoneGraphics : Node
                     ScreenFit fit = choice == 1 ? ScreenFit.FullScreen : ScreenFit.SafeArea;
                     Store(_settings with { ScreenFit = fit });
                     _portraitLayout.ApplyScreenFit(fit);
-                    PhoneHaptics.Selection();
                 },
                 out _, out _screenFitRow, out _screenFitDivider,
                 subtitle: "Landscape only. Safe Area clears the notch; Full Screen fills the display.");
-            index = AddRow(content, template, divider, index, "In-Game Haptics", () => OffOn,
-                () => _settings.HapticsEnabled ? 1 : 0,
-                choice =>
-                {
-                    Store(_settings with { HapticsEnabled = choice == 1 });
-                    PhoneHaptics.Selection();
-                },
-                out _, out _, out _,
-                subtitle: "Taptic feedback for cards, choices, purchases, and the map.");
             index = AddRow(content, template, divider, index, "Battery Saver",
                 () => _settings.Preset == BatteryPreset.Custom ? PresetChoicesWithCustom : PresetChoices,
-                () => (int)_settings.Preset, choice => Store(_settings.WithPreset((BatteryPreset)choice)), out _, out _, out _);
+                () => (int)_settings.Preset, choice => Store(_settings.WithPreset((BatteryPreset)choice)), out _, out _, out _,
+                subtitle: "Adjusts render resolution, idle frame rate, and thermal throttling.");
             index = AddRow(content, template, divider, index, ResolutionTitle(), () => ResolutionChoices,
                 () => (int)_settings.Resolution, choice => Store(_settings with { Resolution = (RenderResolution)choice }), out _resolutionLabel, out _, out _);
             index = AddRow(content, template, divider, index, "Lower FPS When Idle", () => OffOn,
@@ -410,7 +541,7 @@ public sealed partial class PhoneGraphics : Node
     {
         if (settings == _settings) return;
         _settings = settings;
-        PhoneHaptics.Enabled = _settings.HapticsEnabled;
+        PhoneHaptics.Enabled = false;
         try
         {
             _settings.Save(_path);

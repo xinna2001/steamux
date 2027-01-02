@@ -214,7 +214,7 @@ public sealed class SteaMuxSelfUpdater
 
     public string State { get; private set; } = "idle";
     public bool HasUpdate { get; private set; }
-    public string CurrentVersion { get; private set; } = AppAbout.Version()?.Version ?? "1.0.3";
+    public string CurrentVersion { get; private set; } = AppAbout.Version()?.Version ?? "1.0.4";
     public string LatestVersion { get; private set; } = "";
     public string ReleaseTag { get; private set; } = "";
     public string RouteLabel { get; private set; } = "待检测（优先 CNB 国内源）";

@@ -492,9 +492,9 @@ public sealed class SteaMuxNexusClient
             ConnectTimeout = TimeSpan.FromSeconds(8),
         };
         var client = new HttpClient(handler) { Timeout = timeout };
-        client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "SteaMux/1.0.3 (iOS; SpatialObsidian)");
+        client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "SteaMux/1.0.4 (iOS; SpatialObsidian)");
         client.DefaultRequestHeaders.TryAddWithoutValidation("Application-Name", "SteaMux");
-        client.DefaultRequestHeaders.TryAddWithoutValidation("Application-Version", "1.0.3");
+        client.DefaultRequestHeaders.TryAddWithoutValidation("Application-Version", "1.0.4");
         if (!string.IsNullOrWhiteSpace(apiKey))
             client.DefaultRequestHeaders.TryAddWithoutValidation("apikey", apiKey);
         return client;
@@ -579,7 +579,7 @@ public sealed class SteaMuxNexusClient
         using var ws = new ClientWebSocket();
         ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(25);
         ws.Options.SetRequestHeader("Application-Name", "SteaMux");
-        ws.Options.SetRequestHeader("Application-Version", "1.0.3");
+        ws.Options.SetRequestHeader("Application-Version", "1.0.4");
 
         onStatus?.Invoke("正在连接 Nexus 官方授权通道...");
         await ws.ConnectAsync(ssoUri, ct).ConfigureAwait(false);

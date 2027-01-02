@@ -511,12 +511,12 @@ public sealed partial class LauncherView
     public void ShowReopen(string status, bool setupComplete = false)
     {
         bool legacyScreen = OS.GetEnvironment("STS2_SCREEN").Length > 0;
-        string heading = legacyScreen ? "Open the app again" : setupComplete ? "游戏准备完成" : "请重新打开 SteaMux";
+        string heading = legacyScreen ? "Open the app again" : setupComplete ? "游戏已准备完成" : "请重新打开 SteaMux";
         string closeLabel = legacyScreen ? CloseLabel : "关闭应用";
         _dynamicButtons.Clear();
         SetNotice(null);
         Show(heading, status, form: false, navTitle: heading);
-        SetupOverlay.Show(StepLine(), heading, status, setupComplete ? 1 : -1, closeLabel);
+        SetupOverlay.Show(StepLine(), heading, status, -1, closeLabel);
         if (_autoTap.Count == 0 || (_autoTap.Peek() != CloseLabel && _autoTap.Peek() != closeLabel)) return;
         GD.Print("Auto tap: ", _autoTap.Dequeue());
         SetupOverlay.Press();

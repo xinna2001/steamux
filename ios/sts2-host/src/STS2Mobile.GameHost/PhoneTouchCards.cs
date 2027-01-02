@@ -100,23 +100,30 @@ internal sealed class PhoneTouchCards
 
     public void Detach()
     {
-        _activeTouches.Clear();
+        ReleaseLandscapeState();
         _hasScreenState = false;
-        _releasedEndTurn = null;
-        _dismissingOutsideTap = false;
-        SetHandHiddenBehindRewards(false);
-        if (_r != null) ClearRaised(_r, hand: null);
-        else _raisedHolder = null;
         if (_tree != null && GodotObject.IsInstanceValid(_tree.Root)) _tree.Root.WindowInput -= OnWindowInput;
         _tree = null;
         if (ReferenceEquals(_instance, this)) _instance = null;
+    }
+
+    public void ReleaseLandscapeState()
+    {
+        _activeTouches.Clear();
+        _releasedEndTurn = null;
+        _dismissingOutsideTap = false;
+        _down = false;
+        SetHandHiddenBehindRewards(false);
+        if (_r != null) ClearRaised(_r, hand: null);
+        else _raisedHolder = null;
+        Reset();
     }
 
     private static double Now() => Time.GetTicksMsec() / 1000.0;
 
     private void OnWindowInput(InputEvent input)
     {
-        if (_failed) return;
+        if (_failed || !PhoneGraphics.UsePhoneTouchOverrides) return;
         if (input is InputEventScreenTouch { Pressed: true } or InputEventScreenDrag ||
             input.Device != InputEvent.DeviceIdEmulation && input is InputEventMouseButton or InputEventMouseMotion)
             _releasedEndTurn = null;

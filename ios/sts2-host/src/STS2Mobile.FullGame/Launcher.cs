@@ -19,8 +19,8 @@ namespace STS2Mobile.FullGame;
 /// </summary>
 public partial class Launcher : Control
 {
-    private const string Reopen = "本机资源已准备好。请关闭并重新打开 SteaMux，让游戏加载新配置。";
-    private const string ReopenAfterFailure = "请关闭 SteaMux 后重新打开再试。";
+    private const string Reopen = "请关闭应用重开";
+    private const string ReopenAfterFailure = "请关闭应用重开";
     private static string NoGame => EntryScreen.NoGameText(LauncherTheme.DeviceNoun());
     private static string Damaged => $"这台 {LauncherTheme.DeviceNoun()} 上的游戏资源包无法打开，请重新下载游戏。";
     private const string Unsupported = "当前游戏版本暂不兼容。\n请重新打开应用并在版本设置中切换其他版本。";
@@ -131,12 +131,7 @@ public partial class Launcher : Control
 
         string? nextLaunch = TakeOpenGameNext();
         if (!await PrepareForThisLaunchAsync(skipWarmup: nextLaunch == PlayWithoutWarmup)) return;
-        if (nextLaunch != null && _login.HasStoredCredentials)
-        {
-            _view.Step = SetupStep.Play;
-            Play();
-        }
-        else ShowEntry();
+        ShowEntry();
     }
 
     /// <summary>
@@ -387,8 +382,7 @@ public partial class Launcher : Control
             catch (Exception error)
             {
                 GD.PushError("Shader warmup stopped early: " + error.GetType().Name + ": " + error.Message);
-                ShowReopen(Report("部分画面特效还未准备好。请关闭并重新打开 SteaMux，首次显示这些特效时可能需要等待。"),
-                    openGameNext: true, skipWarmup: true);
+                ShowReopen(Report(Reopen), openGameNext: true, skipWarmup: true, setupComplete: string.IsNullOrEmpty(modWarning));
                 return true;
             }
             finally { _hall?.SetPreparingEffects(false); }
@@ -404,10 +398,15 @@ public partial class Launcher : Control
         _hall?.Hide();
         SetLegacyViewSuspended(false);
         _view.Step = openGameNext ? SetupStep.Reopen : null;
-        if (openGameNext && (skipWarmup || _login?.HasStoredCredentials == true))
+        string nextPath = ProjectSettings.GlobalizePath(OpenGameNext);
+        if (skipWarmup)
         {
-            try { File.WriteAllText(ProjectSettings.GlobalizePath(OpenGameNext), skipWarmup ? PlayWithoutWarmup : ""); }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { GD.PushError("Could not note the next launch: " + error.Message); }
+            try { File.WriteAllText(nextPath, PlayWithoutWarmup); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { GD.PushError("Could not note warmup skip: " + error.Message); }
+        }
+        else if (File.Exists(nextPath))
+        {
+            try { File.Delete(nextPath); } catch { }
         }
         _view.ShowReopen(status, setupComplete);
     }
@@ -646,8 +645,7 @@ public partial class Launcher : Control
         try
         {
             var graphics = PhoneGraphicsSettings.Load(ProjectSettings.GlobalizePath("user://" + PhoneGraphicsSettings.FileName));
-            // In-game haptics are gated live by PhoneHaptics.Enabled, so clear launcher-level suppression upon entering the game.
-            DeviceHaptics.SuppressInLauncher = false;
+            DeviceHaptics.SuppressInLauncher = true;
             _hall?.ShowGameLaunch("正在进入主菜单", cancellable: false);
             if (_hall?.Visible == true)
                 await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);

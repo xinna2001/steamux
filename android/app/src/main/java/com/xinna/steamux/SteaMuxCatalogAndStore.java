@@ -1906,7 +1906,7 @@ public final class SteaMuxCatalogAndStore {
                 apiConn = (HttpURLConnection) new URL(apiUrl).openConnection();
                 apiConn.setConnectTimeout(7000);
                 apiConn.setReadTimeout(9000);
-                apiConn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.3");
+                apiConn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.4");
                 if (apiConn.getResponseCode() == 200) {
                     String jsonRaw = readUtf8(apiConn.getInputStream());
                     if (jsonRaw != null && jsonRaw.contains("\"response\"")) {
@@ -2022,7 +2022,7 @@ public final class SteaMuxCatalogAndStore {
             c.setInstanceFollowRedirects(false);
             c.setConnectTimeout(12000);
             c.setReadTimeout(20000);
-            c.setRequestProperty("User-Agent", "SteaMux-Android/1.0.3");
+            c.setRequestProperty("User-Agent", "SteaMux-Android/1.0.4");
             int code = c.getResponseCode();
             if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
                 String loc = c.getHeaderField("Location");
@@ -4278,7 +4278,7 @@ public final class SteaMuxCatalogAndStore {
                 idConn.setConnectTimeout(7000);
                 idConn.setReadTimeout(9000);
                 idConn.setDoOutput(true);
-                idConn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.3");
+                idConn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.4");
                 idConn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8");
                 byte[] post = ("itemcount=1&publishedfileids%5B0%5D=" + URLEncoder.encode(directId, "UTF-8")).getBytes(StandardCharsets.UTF_8);
                 idConn.getOutputStream().write(post);
@@ -4360,7 +4360,7 @@ public final class SteaMuxCatalogAndStore {
                 apiConn = (HttpURLConnection) new URL(apiUrl).openConnection();
                 apiConn.setConnectTimeout(7500);
                 apiConn.setReadTimeout(9500);
-                apiConn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.3");
+                apiConn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.4");
                 if (apiConn.getResponseCode() == 200) {
                     JSONObject root = new JSONObject(readUtf8(apiConn.getInputStream()));
                     JSONObject resp = root.optJSONObject("response");

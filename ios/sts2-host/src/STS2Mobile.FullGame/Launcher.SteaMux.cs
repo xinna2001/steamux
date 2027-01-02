@@ -293,9 +293,43 @@ public partial class Launcher
         if (appId == 2868840)
         {
             var inst = InstalledBuild.Read(ActiveGameFolder);
-            return inst?.Version is { Length: > 0 } v ? "v" + v : "已就绪";
+            if (inst == null) return "已就绪";
+            string branchPrefix = inst.Branch switch
+            {
+                GameInstaller.BetaBranch => "Beta ",
+                GameInstaller.NormalBranch => "正式版 ",
+                _ => "",
+            };
+            return inst.Version is { Length: > 0 } v
+                ? $"{branchPrefix}v{v}"
+                : (branchPrefix.Length > 0 ? branchPrefix.TrimEnd() : "已就绪");
         }
         return MultiGames.ReadInstalledMeta(appId)?.VersionLabel ?? "已就绪";
+    }
+
+    internal (string CurrentBranch, string BetaSubtitle, string StableSubtitle) HallReadSpireBranchHints()
+    {
+        var inst = InstalledBuild.Read(ActiveGameFolder);
+        var seen = SteamBuildsSeen.Read(ActiveLauncherFolder);
+        string current = inst?.Branch ?? "";
+
+        static string DescribeBranch(BranchBuild? build, InstalledBuild? installed, string branchKey, string baseDesc)
+        {
+            if (build is not { BuildId: > 0 })
+                return installed != null && installed.Branch == branchKey && installed.Version.Length > 0
+                    ? $"v{installed.Version} · {baseDesc}"
+                    : baseDesc;
+            if (installed != null && installed.Branch == branchKey && installed.Manifest == build.ManifestId && installed.Version.Length > 0)
+                return $"v{installed.Version} · {baseDesc}";
+            if (GameProfile.ForManifest(build.ManifestId) is { } prof)
+                return $"v{prof.Version} · {baseDesc}";
+            return $"Build #{build.BuildId.ToString(CultureInfo.InvariantCulture)} · {baseDesc}";
+        }
+
+        return (
+            current,
+            DescribeBranch(seen?.Beta, inst, GameInstaller.BetaBranch, "Steam 官方公开测试分支"),
+            DescribeBranch(seen?.Normal, inst, GameInstaller.NormalBranch, "Steam 默认稳定分支"));
     }
 
     internal SteaMuxMergedDlcSummary HallReadMergedDlcs(uint appId) =>
@@ -1211,6 +1245,12 @@ public partial class Launcher
             return;
         }
 
+        if (appId == 2868840 && !HallHasAppPendingDownload(2868840))
+        {
+            _hall?.OpenSpireBranchSelectSheet(switchingInstalled: false);
+            return;
+        }
+
         if (!cellularConfirmed && ShouldAskBeforeCellular())
         {
             var entry = SteaMuxCatalog.Find(appId);
@@ -1222,9 +1262,81 @@ public partial class Launcher
         }
 
         if (appId == 2868840)
-            HallRunDownloadSpire2Async(autoEnterAfter: true).FireAndForget("Hall Spire 2 download");
+            HallRunDownloadSpire2Async(autoEnterAfter: false).FireAndForget("Hall Spire 2 download");
         else
             HallRunDownloadMultiGameAsync(appId).FireAndForget("Hall multi-game download");
+    }
+
+    internal void HallStartSpireBranchDownload(string branch, bool switchingInstalled = false, bool cellularConfirmed = false)
+    {
+        if (_hallDownloadingAppId != null || _hallOp != null)
+        {
+            RefreshHall("当前已有任务进行中，请稍候");
+            return;
+        }
+        if (!HallIsSignedIn)
+        {
+            _hall?.OpenSteamLoginPromptSheet(2868840);
+            return;
+        }
+        if (!cellularConfirmed && ShouldAskBeforeCellular())
+        {
+            var entry = SteaMuxCatalog.Find(2868840);
+            string actionTitle = switchingInstalled ? $"使用移动数据切换《{entry.TitleZh}》版本？" : $"使用移动数据下载《{entry.TitleZh}》？";
+            _hall?.OpenCellularConfirmSheet(
+                actionTitle,
+                $"当前未连接 Wi-Fi，下载正版游戏文件预计消耗约 {entry.SizeEstimate} 移动数据流量。",
+                () => HallStartSpireBranchDownload(branch, switchingInstalled, cellularConfirmed: true));
+            return;
+        }
+
+        _hall?.CloseSheet();
+        _hall?.NavigateToGameDetailForDownload(2868840);
+        if (switchingInstalled && HallIsAppInstalled(2868840))
+        {
+            HallSwitchSpireBranchAsync(branch).FireAndForget("Hall Spire 2 branch switch");
+        }
+        else
+        {
+            HallRunDownloadSpire2Async(autoEnterAfter: false, forceBranch: branch).FireAndForget("Hall Spire 2 branch download");
+        }
+    }
+
+    private async Task HallSwitchSpireBranchAsync(string branch)
+    {
+        if (_hallOp != null || _hallDownloadingAppId != null) return;
+        using (var backupCts = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token))
+        {
+            _hallOp = backupCts;
+            try
+            {
+                _hall?.SetBusyOverlay("正在备份本机存档与 Mod 配置...");
+                await Task.Run(() =>
+                {
+                    backupCts.Token.ThrowIfCancellationRequested();
+                    CreatePreUpdateBackupFailClosed(2868840);
+                }, backupCts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                _hall?.SetBusyOverlay(null);
+                return;
+            }
+            catch (Exception error)
+            {
+                _hall?.SetBusyOverlay(null);
+                RefreshHall("切换版本已中止：自动备份未成功（" + error.Message + "）", isError: true);
+                return;
+            }
+            finally
+            {
+                _hallOp = null;
+            }
+        }
+        _hall?.SetBusyOverlay(null);
+        string? err = await HallRunDownloadSpire2Async(autoEnterAfter: false, forceBranch: branch, quietSuccess: false);
+        if (err == null && _view.Step != SetupStep.Reopen)
+            InvalidateHallDiskCaches();
     }
 
     internal string HallDescribeExportableDirectory(uint appId)
@@ -1507,10 +1619,12 @@ public partial class Launcher
                 var builds = await _install.ReadBuildsAsync(cts.Token);
                 try { SteamBuildsSeen.Write(LauncherFolder, builds); } catch { }
                 string branch = (forceBranch ?? Installed?.Branch) is { Length: > 0 } b ? b : GameInstaller.NormalBranch;
-                var candidate = builds.For(branch) ?? builds.Normal ?? builds.Beta;
+                var candidate = forceBranch is { Length: > 0 }
+                    ? builds.For(forceBranch)
+                    : (builds.For(branch) ?? builds.Normal ?? builds.Beta);
                 chosenCheck = _installer.Check(candidate);
                 if (chosenCheck.Problem != GameVersionProblem.None)
-                    throw new InvalidOperationException("当前 Steam 分支暂无可用构建。");
+                    throw new InvalidOperationException("当前所选 Steam 分支暂无可用构建。");
             }
 
             targetBranchForRetry = forceBranch ?? chosenCheck.Build?.Branch;

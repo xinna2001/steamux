@@ -2221,6 +2221,17 @@ public sealed partial class SteaMuxHall : Control
         var importCard = MakeCardGroup(radius: 30);
         var importRows = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
         importRows.AddThemeConstantOverride("separation", 0);
+        if (game.AppId == 2868840 && _launcher.HallIsAppInstalled(2868840))
+        {
+            importRows.AddChild(MakeMonolineActionRow(
+                SteaMuxIconKind.UpdateSync,
+                "切换游戏版本",
+                _launcher.HallInstalledVersionLabel(2868840),
+                rightPillText: null,
+                mutedNoChevron: false,
+                () => OpenSpireBranchSelectSheet(switchingInstalled: true)));
+            importRows.AddChild(MakeHairline());
+        }
         importRows.AddChild(MakeMonolineActionRow(
             SteaMuxIconKind.ImportBox,
             "导入游戏文件",
@@ -2265,7 +2276,7 @@ public sealed partial class SteaMuxHall : Control
         cleanRows.AddChild(MakeMonolineActionRow(
             SteaMuxIconKind.Trash,
             "卸载游戏本体",
-            installedOrPartial ? "可选只删本体或连带清 Mod · 默认保留存档" : "尚未安装",
+            installedOrPartial ? "本体与 Mod 一并卸除 · 保留存档" : "尚未安装",
             rightPillText: null,
             mutedNoChevron: !installedOrPartial,
             () =>
@@ -3883,6 +3894,8 @@ public sealed partial class SteaMuxHall : Control
             if (comparable)
                 _sheetContent.AddChild(MakeShieldNote($"《{game.TitleZh}》本次可核对的项目已是最新版。"));
             _sheetContent.AddChild(MakeSheetPrimaryButton("知道了", CloseSheet));
+            if (plan.AppId == 2868840)
+                _sheetContent.AddChild(MakeSheetCancelTextButton("切换测试版 / 正式版", () => OpenSpireBranchSelectSheet(switchingInstalled: true)));
             PresentSheet();
             return;
         }
@@ -3967,6 +3980,124 @@ public sealed partial class SteaMuxHall : Control
         });
         RefreshCtaText();
         _sheetContent.AddChild(primaryBtn);
+        if (plan.AppId == 2868840)
+            _sheetContent.AddChild(MakeSheetCancelTextButton("切换测试版 / 正式版", () => OpenSpireBranchSelectSheet(switchingInstalled: true)));
+        PresentSheet();
+    }
+
+    internal void NavigateToGameDetailForDownload(uint appId)
+    {
+        _selectedAppId = appId;
+        _screen = HallScreen.GameDetail;
+        _scroll.ScrollVertical = 0;
+        Rebuild();
+    }
+
+    /// <summary>Minimalist branch selector exclusively for Slay the Spire 2 (2868840): Beta (public-beta) vs Stable (public).</summary>
+    public void OpenSpireBranchSelectSheet(bool switchingInstalled = false)
+    {
+        CloseSheet();
+        var (currentBranch, betaSub, stableSub) = _launcher.HallReadSpireBranchHints();
+        var spire = SteaMuxCatalog.Find(2868840);
+        string selectedBranch = switchingInstalled && currentBranch == STS2Mobile.Launcher.GameInstaller.BetaBranch
+            ? STS2Mobile.Launcher.GameInstaller.NormalBranch
+            : STS2Mobile.Launcher.GameInstaller.BetaBranch;
+
+        _sheetContent.AddChild(MakeSheetHeader(switchingInstalled ? "切换游戏版本" : "选择下载版本", ""));
+
+        var optionsCol = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
+        optionsCol.AddThemeConstantOverride("separation", 18);
+
+        var syncers = new List<Action>();
+        Control BuildBranchOption(string branchKey, string title, string? badgeText, bool badgeEmerald, string subtitle)
+        {
+            var card = new PanelContainer
+            {
+                CustomMinimumSize = new Vector2(0, 142),
+                SizeFlagsHorizontal = SizeFlags.ExpandFill,
+            };
+            var pad = Pad(28, 24);
+            var row = new HBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
+            row.AddThemeConstantOverride("separation", 22);
+
+            var radioOuter = new PanelContainer
+            {
+                CustomMinimumSize = new Vector2(46, 46),
+                SizeFlagsVertical = SizeFlags.ShrinkCenter,
+            };
+            var radioInner = new PanelContainer
+            {
+                CustomMinimumSize = new Vector2(22, 22),
+                SizeFlagsHorizontal = SizeFlags.ShrinkCenter,
+                SizeFlagsVertical = SizeFlags.ShrinkCenter,
+            };
+            radioInner.AddThemeStyleboxOverride("panel", Box(Emerald, Colors.Transparent, 0, 11, 0, 0));
+            radioOuter.AddChild(radioInner);
+            row.AddChild(radioOuter);
+
+            var textCol = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill, SizeFlagsVertical = SizeFlags.ShrinkCenter };
+            textCol.AddThemeConstantOverride("separation", 6);
+            var titleRow = new HBoxContainer();
+            titleRow.AddThemeConstantOverride("separation", 12);
+            titleRow.AddChild(MakeLabel(title, 36, InkPrimary, bold: true));
+            if (!string.IsNullOrEmpty(badgeText))
+            {
+                var pill = new PanelContainer { SizeFlagsVertical = SizeFlags.ShrinkCenter };
+                pill.AddThemeStyleboxOverride("panel", Box(
+                    badgeEmerald ? new Color("10362a") : new Color("162336"),
+                    badgeEmerald ? new Color("226b52") : BorderSheet,
+                    2, 99, 16, 4));
+                pill.AddChild(MakeLabel(badgeText, 24, badgeEmerald ? Emerald : InkSecondary, bold: true));
+                titleRow.AddChild(pill);
+            }
+            textCol.AddChild(titleRow);
+            textCol.AddChild(MakeLabel(subtitle, 27, InkSecondary, wrap: true));
+            row.AddChild(textCol);
+
+            var rightSize = MakeLabel("~" + spire.SizeEstimate, 29, InkSecondary);
+            rightSize.VerticalAlignment = VerticalAlignment.Center;
+            row.AddChild(rightSize);
+
+            pad.AddChild(row);
+            card.AddChild(pad);
+
+            void SyncVisual()
+            {
+                bool active = string.Equals(selectedBranch, branchKey, StringComparison.Ordinal);
+                card.AddThemeStyleboxOverride("panel", Box(
+                    active ? EmeraldCardBg : BgSheetCard,
+                    active ? Emerald : BorderSheet,
+                    active ? 3 : 2,
+                    28, 0, 0));
+                radioOuter.AddThemeStyleboxOverride("panel", Box(
+                    new Color("111b27"),
+                    active ? Emerald : new Color("475569"),
+                    3, 23, 9, 9));
+                radioInner.Visible = active;
+            }
+            syncers.Add(SyncVisual);
+
+            var tapWrap = new Control { CustomMinimumSize = new Vector2(0, 142), SizeFlagsHorizontal = SizeFlags.ExpandFill };
+            card.SetAnchorsPreset(LayoutPreset.FullRect);
+            tapWrap.AddChild(card);
+            tapWrap.AddChild(OverlayTap(() =>
+            {
+                selectedBranch = branchKey;
+                foreach (var sync in syncers) sync();
+            }));
+            return tapWrap;
+        }
+
+        string? betaBadge = switchingInstalled && currentBranch == STS2Mobile.Launcher.GameInstaller.BetaBranch ? "当前 · 最新" : "最新";
+        string? stableBadge = switchingInstalled && currentBranch == STS2Mobile.Launcher.GameInstaller.NormalBranch ? "当前" : null;
+        optionsCol.AddChild(BuildBranchOption(STS2Mobile.Launcher.GameInstaller.BetaBranch, "Beta 测试版", betaBadge, badgeEmerald: true, betaSub));
+        optionsCol.AddChild(BuildBranchOption(STS2Mobile.Launcher.GameInstaller.NormalBranch, "正式版", stableBadge, badgeEmerald: false, stableSub));
+        foreach (var sync in syncers) sync();
+        _sheetContent.AddChild(optionsCol);
+
+        string cta = switchingInstalled ? "备份存档并切换" : "开始下载";
+        _sheetContent.AddChild(MakeSheetPrimaryButton(cta, () =>
+            _launcher.HallStartSpireBranchDownload(selectedBranch, switchingInstalled)));
         PresentSheet();
     }
 
@@ -4248,83 +4379,14 @@ public sealed partial class SteaMuxHall : Control
     {
         CloseSheet();
         var game = SteaMuxCatalog.Find(appId);
-        var pinnedTarget = _launcher.HallResolveSaveDeleteTarget(appId);
-        var (gameBytes, modBytes, saveBytes) = _launcher.HallMeasureSingleAppBytes(appId, pinnedTarget.AccountKey);
-        var (_, totalMods, _) = _launcher.HallReadUnifiedMods(appId);
-
-        bool alsoMods = totalMods > 0;
-        bool alsoSaves = false;
+        var (gameBytes, modBytes, _) = _launcher.HallMeasureSingleAppBytes(appId);
+        long totalBytes = gameBytes + modBytes;
+        string ctaText = totalBytes > 0 ? $"一键卸载（{AppStorage.FormatBytes(totalBytes)}）" : "一键卸载";
 
         _sheetContent.AddChild(MakeSheetHeader(
-            $"卸载《{game.TitleZh}》",
-            $"游戏本体占用 {AppStorage.FormatBytes(gameBytes)} · 默认完整保留本机存档与备份快照。"));
+            $"卸载《{game.TitleZh}》？",
+            "本体与 Mod 一并卸除，本机存档保留。"));
 
-        var optCard = new PanelContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
-        optCard.AddThemeStyleboxOverride("panel", Box(BgSheetCard, BorderSheet, 2, 26, 0, 0));
-        var optRows = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
-        optRows.AddThemeConstantOverride("separation", 0);
-
-        Label? ctaLabel = null;
-        void RefreshUninstallCta()
-        {
-            if (ctaLabel == null || !GodotObject.IsInstanceValid(ctaLabel)) return;
-            long bytes = gameBytes + (alsoMods ? modBytes : 0) + (alsoSaves ? saveBytes : 0);
-            string sz = bytes > 0 ? $"  ·  释放 {AppStorage.FormatBytes(bytes)}" : "";
-            string scope = alsoSaves ? "卸载并删除存档" : (alsoMods && totalMods > 0 ? "卸载本体与 Mod（保留存档）" : "仅卸载本体（保留 Mod 与存档）");
-            ctaLabel.Text = scope + sz;
-        }
-
-        if (totalMods > 0)
-        {
-            optRows.AddChild(MakeLeftCheckboxRow(
-                $"同时清空全部 Mod（{totalMods} 个）",
-                "关闭此项可仅卸载游戏本体，保留已安装的模组文件",
-                modBytes > 0 ? AppStorage.FormatBytes(modBytes) : "",
-                true,
-                on =>
-                {
-                    alsoMods = on;
-                    RefreshUninstallCta();
-                },
-                wrapSubtitle: true));
-            optRows.AddChild(MakeSheetHairline());
-        }
-
-        if (pinnedTarget.Verified && !string.IsNullOrEmpty(pinnedTarget.AccountKey))
-        {
-            optRows.AddChild(MakeLeftCheckboxRow(
-                "同时删除当前账号的本机存档与快照",
-                $"目标账号：{pinnedTarget.DisplayLabel}（默认不勾选）",
-                saveBytes > 0 ? AppStorage.FormatBytes(saveBytes) : "谨慎勾选",
-                false,
-                on =>
-                {
-                    alsoSaves = on;
-                    RefreshUninstallCta();
-                },
-                wrapSubtitle: true));
-        }
-        else
-        {
-            var lockedPad = new MarginContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
-            lockedPad.AddThemeConstantOverride("margin_left", 28);
-            lockedPad.AddThemeConstantOverride("margin_right", 28);
-            lockedPad.AddThemeConstantOverride("margin_top", 20);
-            lockedPad.AddThemeConstantOverride("margin_bottom", 20);
-            lockedPad.AddChild(MakeLabel(
-                pinnedTarget.BlockReason ?? "当前账号身份待核实，已禁用连带删除存档（游戏本体仍可正常卸载，存档将保留）。",
-                27,
-                Amber,
-                wrap: true));
-            optRows.AddChild(lockedPad);
-        }
-
-        optCard.AddChild(optRows);
-        _sheetContent.AddChild(optCard);
-
-        _sheetContent.AddChild(MakeShieldNote("应用内卸载不会退出 Steam 账号；若从手机系统桌面直接「删除 App」，系统会移除应用内全部游戏与本机存档。"));
-
-        string? lockedAccountKey = pinnedTarget.Verified ? pinnedTarget.AccountKey : null;
         var btnPanel = new PanelContainer
         {
             CustomMinimumSize = new Vector2(0, 126),
@@ -4332,16 +4394,14 @@ public sealed partial class SteaMuxHall : Control
         };
         btnPanel.AddThemeStyleboxOverride("panel", Box(new Color("2c1518"), new Color("5c2329"), 2, 28, 32, 20));
         var btnCenter = new CenterContainer { MouseFilter = MouseFilterEnum.Ignore };
-        ctaLabel = MakeLabel("确认卸载（保留存档）", 36, Danger, bold: true);
-        btnCenter.AddChild(ctaLabel);
+        btnCenter.AddChild(MakeLabel(ctaText, 36, Danger, bold: true));
         var btnHost = new Control { CustomMinimumSize = new Vector2(0, 126), SizeFlagsHorizontal = SizeFlags.ExpandFill };
         btnPanel.SetAnchorsPreset(LayoutPreset.FullRect);
         btnCenter.SetAnchorsPreset(LayoutPreset.FullRect);
         btnHost.AddChild(btnPanel);
         btnHost.AddChild(btnCenter);
         btnHost.AddChild(OverlayTap(() =>
-            _launcher.HallUninstallGameAsync(appId, alsoMods, alsoSaves, lockedAccountKey).FireAndForget("Uninstall game")));
-        RefreshUninstallCta();
+            _launcher.HallUninstallGameAsync(appId, alsoClearMods: true, alsoDeleteSaves: false, confirmedSaveAccountKey: null).FireAndForget("Uninstall game")));
         _sheetContent.AddChild(btnHost);
 
         _sheetContent.AddChild(MakeSheetCancelTextButton("取消", CloseSheet));
@@ -4928,12 +4988,15 @@ public sealed partial class SteaMuxHall : Control
             Rebuild();
             await CaptureAsync("02-banner-grid.png");
 
-            // 03: Game Detail (~49.8% vertical CTA proportion!)
+            // 03: Game Detail (~49.8% vertical CTA proportion!) + STS2 Exclusive Branch Selector Sheet
             _selectedAppId = 2868840;
             _tourPreviewDownloading = false;
             _screen = HallScreen.GameDetail;
             Rebuild();
             await CaptureAsync("03-game-detail.png");
+            OpenSpireBranchSelectSheet(switchingInstalled: false);
+            await CaptureAsync("03d-sts2-branch-sheet.png");
+            CloseSheet();
 
             // 04: Steam Login Centered Floating Card (1:1 with 04-steam-login-sheet.png!)
             OpenSteamLoginPromptSheet(2868840);
@@ -5253,12 +5316,12 @@ public sealed partial class SteaMuxHall : Control
             // Exercise only the renderer. These examples never mutate verified updater state or install anything.
             _tourVersionLabel = UpdateAction("ready", false);
             Rebuild();
-            RenderVersionResult("ready", false, "1.0.2", "1.0.2", CloseSheet);
+            RenderVersionResult("ready", false, "1.0.4", "1.0.4", CloseSheet);
             await CaptureAsync("19b-current.png");
             CloseSheet();
             _tourVersionLabel = UpdateAction("ready", true);
             Rebuild();
-            RenderVersionResult("ready", true, "1.0.2", "1.0.3", CloseSheet);
+            RenderVersionResult("ready", true, "1.0.3", "1.0.4", CloseSheet);
             await CaptureAsync("19c-available.png");
             CloseSheet();
             _tourVersionLabel = UpdateAction("error", false);

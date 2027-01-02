@@ -82,6 +82,7 @@ internal sealed class PhoneHoverTips
     public void CaptureEndTurnOverlap()
     {
         _coveredEndTurn.Clear();
+        if (!PhoneGraphics.UsePhoneTouchOverrides) return;
         if (_failed || !_resolved || TipsContainer() is not { } container || container.GetChildCount() == 0 ||
             ActiveCombatRoom() is not { } room) return;
         Rect2 button = EndTurnBounds(CombatUi(room));

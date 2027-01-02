@@ -17,7 +17,6 @@ public sealed partial class LauncherView
     public event Action<LauncherAppearanceMode>? AppearanceSelected;
     public event Action<bool>? StartInPortraitSelected;
     public event Action<ScreenFit>? ScreenFitSelected;
-    public event Action? HapticsToggled;
     public event Action<int>? BatteryPresetSelected;
     public event Action<int>? RenderResolutionSelected;
     public event Action? LowerIdleFrameRateToggled;
@@ -60,16 +59,6 @@ public sealed partial class LauncherView
             graphics.ScreenFit == ScreenFit.FullScreen ? 1 : 0,
             index => ScreenFitSelected?.Invoke(SettingsScreen.ScreenFitForIndex(index)),
             help: SettingsScreen.ScreenFitHelp(graphics)));
-        displayRows.AddChild(LauncherControls.InsetDivider(32));
-        displayRows.AddChild(LauncherControls.MakeToggleRow(
-            SettingsScreen.HapticsButton,
-            SettingsScreen.HapticsButton,
-            SettingsScreen.HapticsSubtitle,
-            graphics.HapticsEnabled,
-            icon: null, iconWell: null, iconGlyph: null,
-            () => HapticsToggled?.Invoke(),
-            out var hapticsBtn));
-        _dynamicButtons.Add(hapticsBtn);
         _settingsSection.AddChild(displayGroup);
 
         var perfGroup = LauncherControls.Section(SettingsScreen.PerformanceSection, out var perfRows, SettingsScreen.PerformanceFooter);

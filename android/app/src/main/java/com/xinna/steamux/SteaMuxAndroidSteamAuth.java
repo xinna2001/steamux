@@ -185,7 +185,7 @@ public final class SteaMuxAndroidSteamAuth {
                 conn.setInstanceFollowRedirects(false);
                 conn.setConnectTimeout(3200);
                 conn.setReadTimeout(3800);
-                conn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.3");
+                conn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.4");
                 int code = conn.getResponseCode();
                 lastHttpCode = code;
                 if (code == 200) {
@@ -239,7 +239,7 @@ public final class SteaMuxAndroidSteamAuth {
             backupConn.setInstanceFollowRedirects(false);
             backupConn.setConnectTimeout(3200);
             backupConn.setReadTimeout(3800);
-            backupConn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.3");
+            backupConn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.4");
             int backupCode = backupConn.getResponseCode();
             if (backupCode == 200) {
                 String backupBody = readProbeStreamSnippet(backupConn.getInputStream());
@@ -891,7 +891,7 @@ public final class SteaMuxAndroidSteamAuth {
             conn.setRequestMethod(method);
             conn.setConnectTimeout(6000);
             conn.setReadTimeout(9000);
-            conn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.3");
+            conn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.4");
             conn.setRequestProperty("Accept", "application/json");
             if (formBody != null) {
                 conn.setDoOutput(true);

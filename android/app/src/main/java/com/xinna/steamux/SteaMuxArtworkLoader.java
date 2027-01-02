@@ -383,7 +383,7 @@ public final class SteaMuxArtworkLoader {
                 conn.setInstanceFollowRedirects(false);
                 conn.setConnectTimeout(7000);
                 conn.setReadTimeout(9000);
-                conn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.3");
+                conn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.4");
                 int code = conn.getResponseCode();
                 if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
                     String loc = conn.getHeaderField("Location");

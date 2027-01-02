@@ -25,9 +25,7 @@ public partial class Launcher
     private static string ModInputs => ProjectSettings.GlobalizePath("user://" + ModPackageImport.FolderName);
 
     private const string PreparingModChanges = "正在应用模组配置";
-    private string ModChangesReopen => _entry != null
-        ? "本次启动已加载游戏。关闭并重新打开 SteaMux 后，将按新的模组配置启动。"
-        : "本次启动未开启模组运行环境。关闭并重新打开 SteaMux 后，将按新的模组配置启动。";
+    private string ModChangesReopen => "请关闭应用重开";
 
     /// <summary>Changes saved since this launch's preparation, which the game would not have.</summary>
     private bool ModChangesPending => _modsChanged.Count > 0 || _modsSwitchChanged;

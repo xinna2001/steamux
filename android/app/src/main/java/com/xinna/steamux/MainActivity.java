@@ -3504,100 +3504,41 @@ public final class MainActivity extends Activity {
     }
 
     private void showUninstallGameSheet(final SteaMuxCatalogAndStore.GameSpec game) {
-        final SteaMuxCatalogAndStore.SaveDeleteTarget pinnedTarget = store.resolveVerifiedSaveDeleteTarget();
         final long gameBytes = store.measureGameFilesBytes(game.appId);
         final long modBytes = store.measureModsBytes(game.appId);
-        final long saveBytes = pinnedTarget.verified
-                ? store.measureSavesBytesForAccount(game.appId, pinnedTarget.accountKey)
-                : 0L;
         final int modCount = store.listInstalledMods(game.appId).size();
-        final boolean[] alsoMods = new boolean[]{modCount > 0};
-        final boolean[] alsoSaves = new boolean[]{false};
+        final long totalBytes = gameBytes + modBytes;
+        final String ctaText = totalBytes > 0
+                ? ("一键卸载（" + SteaMuxCatalogAndStore.formatBytes(totalBytes) + "）")
+                : "一键卸载";
 
         LinearLayout c = new LinearLayout(this);
         c.setOrientation(LinearLayout.VERTICAL);
         Dialog d = createBottomSheet(c);
-        c.addView(buildSheetHeaderWithClose("卸载《" + game.titleZh + "》", d));
+        c.addView(buildSheetHeaderWithClose("卸载《" + game.titleZh + "》？", d));
         spacer(c, 8);
-        c.addView(label("游戏本体占用 " + SteaMuxCatalogAndStore.formatBytes(gameBytes) + " · 默认完整保留本机存档与备份快照。", 13f, C_SUB, false));
-        spacer(c, 12);
+        c.addView(label("本体与 Mod 一并卸除，本机存档保留。", 14f, C_SUB, false));
+        spacer(c, 18);
 
         final TextView confirmBtn = new TextView(this);
         confirmBtn.setHapticFeedbackEnabled(false);
+        confirmBtn.setText(ctaText);
         confirmBtn.setTextSize(15.5f);
         confirmBtn.setTypeface(Typeface.DEFAULT_BOLD);
         confirmBtn.setTextColor(C_DANGER);
         confirmBtn.setGravity(Gravity.CENTER);
         confirmBtn.setMinimumHeight(dp(50));
         confirmBtn.setBackground(box(0xFF2C1518, 14, 0xFF5C2329, 1));
-
-        final Runnable refreshUninstallBtn = () -> {
-            long total = gameBytes + (alsoMods[0] ? modBytes : 0L) + (alsoSaves[0] ? saveBytes : 0L);
-            String sz = total > 0 ? (" · 释放 " + SteaMuxCatalogAndStore.formatBytes(total)) : "";
-            String scope = alsoSaves[0]
-                    ? "卸载并删除存档"
-                    : (alsoMods[0] && modCount > 0 ? "卸载本体与 Mod（保留存档）" : "仅卸载本体（保留 Mod 与存档）");
-            confirmBtn.setText(scope + sz);
-        };
-
-        LinearLayout optCard = cardGroup();
-        optCard.setBackground(box(0xFF111B28, 14, 0xFF213247, 1));
-        if (modCount > 0) {
-            optCard.addView(makeGreenCheckboxRow(
-                    "同时清空全部 Mod（" + modCount + " 个）",
-                    "关闭此项可仅卸载游戏本体，保留已安装的模组文件",
-                    modBytes > 0 ? SteaMuxCatalogAndStore.formatBytes(modBytes) : "",
-                    true,
-                    on -> {
-                        alsoMods[0] = on;
-                        refreshUninstallBtn.run();
-                    }));
-            optCard.addView(hairline());
-        }
-        if (pinnedTarget.verified && pinnedTarget.accountKey != null) {
-            optCard.addView(makeGreenCheckboxRow(
-                    "同时删除当前账号的本机存档与快照",
-                    "目标账号：" + pinnedTarget.displayLabel + "（默认不勾选）",
-                    saveBytes > 0 ? SteaMuxCatalogAndStore.formatBytes(saveBytes) : "谨慎勾选",
-                    false,
-                    on -> {
-                        alsoSaves[0] = on;
-                        refreshUninstallBtn.run();
-                    }));
-        } else {
-            TextView lockWarn = label(
-                    pinnedTarget.blockReason != null
-                            ? pinnedTarget.blockReason
-                            : "当前账号身份待核实，已禁用连带删除存档（游戏本体仍可正常卸载，存档将保留）。",
-                    12.5f, C_AMBER, false);
-            lockWarn.setPadding(dp(14), dp(12), dp(14), dp(12));
-            optCard.addView(lockWarn);
-        }
-        c.addView(optCard);
-        spacer(c, 12);
-        c.addView(makeShieldSafetyNote("应用内卸载不会退出 Steam 账号；若从桌面直接卸载 SteaMux App，系统会清除应用内的全部游戏与本机存档。"));
-        spacer(c, 16);
-
-        refreshUninstallBtn.run();
-        final String confirmedAccountKey = pinnedTarget.verified ? pinnedTarget.accountKey : null;
         confirmBtn.setOnClickListener(v -> {
-            final boolean clearModsNow = alsoMods[0];
-            final boolean clearSavesNow = alsoSaves[0];
             d.dismiss();
             bgPool.execute(() -> {
                 final List<String> completedParts = new ArrayList<>();
                 try {
-                    store.preflightCleanupSelection(game.appId, clearModsNow, clearSavesNow, confirmedAccountKey);
+                    store.preflightCleanupSelection(game.appId, true, false, null);
                     long freed = store.uninstallGameFilesKeepSaves(game.appId);
                     completedParts.add("游戏本体");
-                    if (clearModsNow) {
-                        freed += store.clearModsVerifiedForUninstall(game.appId, clearSavesNow, confirmedAccountKey);
-                        completedParts.add("全部 Mod");
-                    }
-                    if (clearSavesNow) {
-                        freed += store.clearAccountSavesVerified(game.appId, confirmedAccountKey);
-                        completedParts.add("当前账号本机存档与快照");
-                    }
+                    freed += store.clearModsVerifiedForUninstall(game.appId, false, null);
+                    completedParts.add("全部 Mod");
                     final long finalFreed = freed;
                     uiHandler.post(() -> {
                         failedDownloadApps.remove(game.appId);
@@ -3605,7 +3546,7 @@ public final class MainActivity extends Activity {
                         rebuild();
                         toast("已卸载《" + game.titleZh + "》，释放 "
                                 + SteaMuxCatalogAndStore.formatBytes(finalFreed)
-                                + (clearSavesNow ? "（指定账号本机存档已清理）" : "（本机存档已完整保留）"));
+                                + "（本机存档已完整保留）");
                     });
                 } catch (Exception e) {
                     final String partialPrefix = completedParts.isEmpty()

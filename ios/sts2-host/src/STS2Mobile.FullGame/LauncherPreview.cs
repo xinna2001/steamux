@@ -302,7 +302,6 @@ public static class LauncherPreview
         SceneTree? tree = view.PageContent.GetTree();
         if (tree == null) return;
         int presses = 0;
-        view.HapticsToggled += () => presses++;
         view.AppearanceSelected += _ => presses++;
         view.StartInPortraitSelected += _ => presses++;
         view.ScreenFitSelected += _ => presses++;
@@ -315,7 +314,7 @@ public static class LauncherPreview
             await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
 
         int stopControls = CountStopControls(view.PageContent);
-        Button? target = FindButtonByText(view.PageContent, SettingsScreen.HapticsButton);
+        Button? target = FindButtonByText(view.PageContent, SettingsScreen.LowerIdleButton);
         int before = view.ScrollPosition;
         if (target == null)
         {
