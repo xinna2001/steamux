@@ -97,7 +97,15 @@ internal sealed class PhoneCardRewardChoice
             {
                 _exitHooked.Remove(id);
                 if (_screens.TryGetValue(id, out ScreenState? activeState))
+                {
                     ClearSelection(activeState);
+                    if (activeState.Choose is { } choose && GodotObject.IsInstanceValid(choose))
+                    {
+                        choose.GetParent()?.RemoveChild(choose);
+                        choose.QueueFree();
+                        activeState.Choose = null;
+                    }
+                }
                 ClearRowOutlines(screen);
                 _screens.Remove(id);
             }), (uint)GodotObject.ConnectFlags.OneShot);

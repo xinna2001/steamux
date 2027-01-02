@@ -1291,9 +1291,6 @@ public partial class Launcher
         if (!expired) return false;
 
         string? lastAccount = HallAccountName;
-        _hallDownloadingAppId = null;
-        _hallOp = null;
-        _hall?.SetBusyOverlay(null);
         RefreshHall("Steam 登录状态已失效，请重新验证登录", isError: true);
         Callable.From(() =>
         {
@@ -1881,6 +1878,7 @@ public partial class Launcher
             EnsureAccountUnchanged();
             await Task.Run(() =>
             {
+                BindPreUpdateBackupManifest(chosenCheck.Build!.Branch, chosenCheck.Build.ManifestId);
                 activeInstaller.Begin(chosenCheck.Build!.Branch, chosenCheck.Build.ManifestId, chosenCheck.Build.BuildId);
                 activeInstaller.TakeCheckedCode(chosenCheck.Build.ManifestId, plan);
             }, cts.Token);
@@ -2525,6 +2523,7 @@ public partial class Launcher
                     if (!System.IO.Directory.Exists(applyBackup))
                         throw new System.IO.IOException("存档原子替换备份校验失败。");
 
+                    InvalidateSpirePreUpdateBackupProof();
                     _hall?.SetBusyOverlay(null);
                     InvalidateHallDiskCaches();
                     string targetName = targetSet == SaveSetKind.Modded ? "Mod 存档" : "原版存档";
@@ -2740,6 +2739,7 @@ public partial class Launcher
                     Callable.From(() => _hall?.SetBusyOverlay("正在完成存档替换，请勿关闭...", cancellable: false)).CallDeferred();
                 },
                 cancellationToken: cts.Token), cts.Token);
+            InvalidateSpirePreUpdateBackupProof();
             _hall?.SetBusyOverlay(null);
             InvalidateHallDiskCaches();
             RefreshHall($"已备份原进度并成功导入 {res.FilesImported} 个存档文件");
@@ -2941,6 +2941,7 @@ public partial class Launcher
                     throw new InvalidOperationException("恢复期间登录账号已切换，已中止写入以保护当前存档。");
                 new SaveBackupStore(userRoot).Restore(expectedAccountId, slot.Id, DateTime.UtcNow, cts.Token);
             }, cts.Token);
+            InvalidateSpirePreUpdateBackupProof();
             _hall?.SetBusyOverlay(null);
             InvalidateHallDiskCaches();
             RefreshHall($"已恢复 {slot.CreatedUtc.ToLocalTime():MM-dd HH:mm} 的存档（原进度已自动留存备份）");
@@ -3093,7 +3094,10 @@ public partial class Launcher
         catch (Exception error)
         {
             if (HandleExpiredSteamSessionIfApplicable(error, appId))
+            {
+                _hall?.SetWorkshopLoading(appId, reqAccountKey, requestToken, "Steam 登录状态已失效，请重新验证登录");
                 return;
+            }
             _hall?.SetWorkshopLoading(appId, reqAccountKey, requestToken, "创意工坊加载失败：" + error.Message);
         }
         finally
@@ -3744,14 +3748,21 @@ public partial class Launcher
                 throw new System.IO.IOException("当前无法核实已登录 Steam 账号的数字 ID，无法创建切换前存档备份。");
             }
 
+            EnsureReadableSaveHierarchy(userRoot, account);
             string accountSavesDir = System.IO.Path.Combine(userRoot, "steam", account);
-            bool hasSaves = SaveBackupStore.EnumerateRegularFiles(accountSavesDir).Any();
+            string liveDigest = ComputeRestorableProgressDigest(accountSavesDir, out int restorableCount);
+            bool hasRestorableProgress = restorableCount > 0;
             string? backupId = null;
-            if (hasSaves)
+            if (hasRestorableProgress)
             {
                 backupId = new SaveBackupStore(userRoot).CreateSafetyBackup(account, DateTime.UtcNow, "-before-import");
+                string backupAcctDir = string.IsNullOrEmpty(backupId)
+                    ? ""
+                    : System.IO.Path.Combine(userRoot, "save-backups", backupId, "steam", account);
                 if (string.IsNullOrEmpty(backupId) ||
-                    !System.IO.Directory.Exists(System.IO.Path.Combine(userRoot, "save-backups", backupId, "steam", account)))
+                    !System.IO.Directory.Exists(backupAcctDir) ||
+                    ComputeRestorableProgressDigest(backupAcctDir, out int snapCount) != liveDigest ||
+                    snapCount != restorableCount)
                 {
                     throw new System.IO.IOException("无法创建本机存档备份。");
                 }
@@ -3769,7 +3780,8 @@ public partial class Launcher
                 ["targetBranch"] = targetBranch ?? "",
                 ["targetManifest"] = targetManifest > 0 ? targetManifest.ToString(CultureInfo.InvariantCulture) : "",
                 ["backupId"] = backupId,
-                ["verifiedNoSaves"] = !hasSaves,
+                ["verifiedNoSaves"] = !hasRestorableProgress,
+                ["progressDigest"] = liveDigest,
                 ["capturedUtc"] = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture),
                 ["modsMasterEnabled"] = masterOn,
                 ["disabledCount"] = selection.DisabledIds.Count,
@@ -3817,6 +3829,55 @@ public partial class Launcher
         }
     }
 
+    private void InvalidateSpirePreUpdateBackupProof()
+    {
+        try
+        {
+            if (ActiveLauncherFolder is not { Length: > 0 } lf) return;
+            string snapPath = System.IO.Path.Combine(lf, "mod-config-pre-update.json");
+            if (System.IO.File.Exists(snapPath))
+                System.IO.File.Delete(snapPath);
+        }
+        catch { }
+    }
+
+    private void BindPreUpdateBackupManifest(string branch, ulong manifestId)
+    {
+        if (manifestId == 0 || ActiveLauncherFolder is not { Length: > 0 } lf)
+            return;
+        string snapPath = System.IO.Path.Combine(lf, "mod-config-pre-update.json");
+        if (!System.IO.File.Exists(snapPath))
+            return;
+        try
+        {
+            if (JsonNode.Parse(System.IO.File.ReadAllText(snapPath)) is not JsonObject obj)
+                return;
+            string? acct = obj["accountId"]?.GetValue<string>();
+            string? targetBranch = obj["targetBranch"]?.GetValue<string>();
+            if (!string.Equals(acct, ActiveAccountId, StringComparison.Ordinal))
+                return;
+            if (!string.IsNullOrEmpty(targetBranch) && !string.Equals(targetBranch, branch, StringComparison.OrdinalIgnoreCase))
+                return;
+            string manifestStr = manifestId.ToString(CultureInfo.InvariantCulture);
+            if (string.Equals(obj["targetManifest"]?.GetValue<string>(), manifestStr, StringComparison.Ordinal) &&
+                string.Equals(targetBranch, branch, StringComparison.OrdinalIgnoreCase))
+                return;
+            obj["targetBranch"] = branch;
+            obj["targetManifest"] = manifestStr;
+            string tmp = snapPath + ".partial";
+            using (var fs = new System.IO.FileStream(tmp, System.IO.FileMode.Create, System.IO.FileAccess.Write, System.IO.FileShare.None))
+            {
+                using (var writer = new Utf8JsonWriter(fs, new JsonWriterOptions { Indented = true }))
+                {
+                    obj.WriteTo(writer);
+                }
+                fs.WriteByte((byte)'\n');
+            }
+            System.IO.File.Move(tmp, snapPath, overwrite: true);
+        }
+        catch { }
+    }
+
     private void EnsurePendingPreUpdateBackupVerified(PendingGameDownload pending)
     {
         if (ActiveLauncherFolder is not { Length: > 0 } lf)
@@ -3848,6 +3909,7 @@ public partial class Launcher
             return false;
         try
         {
+            EnsureReadableSaveHierarchy(userRoot, account);
             var node = JsonNode.Parse(System.IO.File.ReadAllText(snapPath));
             if (node == null)
                 return false;
@@ -3861,31 +3923,92 @@ public partial class Launcher
                 return false;
 
             string? recordedManifest = node["targetManifest"]?.GetValue<string>();
-            if (!string.IsNullOrEmpty(recordedManifest) &&
+            if (string.IsNullOrEmpty(recordedManifest) ||
                 !string.Equals(recordedManifest, pending.Manifest.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal))
                 return false;
 
-            string? backupId = node["backupId"]?.GetValue<string>();
-            if (!string.IsNullOrEmpty(backupId))
-            {
-                if (backupId.Contains('/') || backupId.Contains('\\') || backupId.Contains(".."))
-                    return false;
-                string backupAcctDir = System.IO.Path.Combine(userRoot, "save-backups", backupId, "steam", account);
-                return System.IO.Directory.Exists(backupAcctDir) &&
-                       SaveBackupStore.EnumerateRegularFiles(backupAcctDir).Any();
-            }
+            string accountSavesDir = System.IO.Path.Combine(userRoot, "steam", account);
+            string liveDigest = ComputeRestorableProgressDigest(accountSavesDir, out int liveRestorableCount);
+            if (liveRestorableCount == 0)
+                return node["verifiedNoSaves"]?.GetValue<bool>() == true;
 
-            if (node["verifiedNoSaves"]?.GetValue<bool>() == true)
-            {
-                string accountSavesDir = System.IO.Path.Combine(userRoot, "steam", account);
-                return !SaveBackupStore.EnumerateRegularFiles(accountSavesDir).Any();
-            }
-            return false;
+            string? backupId = node["backupId"]?.GetValue<string>();
+            if (string.IsNullOrEmpty(backupId) || backupId.Contains('/') || backupId.Contains('\\') || backupId.Contains(".."))
+                return false;
+
+            string backupAcctDir = System.IO.Path.Combine(userRoot, "save-backups", backupId, "steam", account);
+            if (!System.IO.Directory.Exists(backupAcctDir))
+                return false;
+
+            string snapDigest = ComputeRestorableProgressDigest(backupAcctDir, out int snapRestorableCount);
+            return snapRestorableCount == liveRestorableCount &&
+                   string.Equals(snapDigest, liveDigest, StringComparison.Ordinal);
         }
         catch
         {
             return false;
         }
+    }
+
+    private static void EnsureReadableSaveHierarchy(string userRoot, string account)
+    {
+        static void RequireSearchableDir(string dirPath)
+        {
+            if (!System.IO.Directory.Exists(dirPath)) return;
+            if (!OperatingSystem.IsWindows())
+            {
+                const System.IO.UnixFileMode need = System.IO.UnixFileMode.UserRead | System.IO.UnixFileMode.UserExecute;
+                if ((System.IO.File.GetUnixFileMode(dirPath) & need) != need)
+                    throw new UnauthorizedAccessException("存档目录访问权限受限，无法核实本机存档状态。");
+            }
+            _ = System.IO.Directory.EnumerateFileSystemEntries(dirPath).FirstOrDefault();
+        }
+
+        RequireSearchableDir(userRoot);
+        string steamDir = System.IO.Path.Combine(userRoot, "steam");
+        RequireSearchableDir(steamDir);
+        RequireSearchableDir(System.IO.Path.Combine(steamDir, account));
+    }
+
+    private static bool IsRestorableProgressRelativePath(string rel)
+    {
+        if (rel == "import-manifest.json") return false;
+        if (rel.StartsWith("modded/", StringComparison.OrdinalIgnoreCase))
+        {
+            string inner = rel["modded/".Length..];
+            return SaveImportStore.IsProfileFile(inner) && SaveImportStore.IsImportable(inner);
+        }
+        return SaveImportStore.IsImportable(rel);
+    }
+
+    private static string ComputeRestorableProgressDigest(string accountDir, out int restorableCount)
+    {
+        restorableCount = 0;
+        var files = new List<(string Rel, System.IO.FileInfo Info)>();
+        foreach (var file in SaveBackupStore.EnumerateRegularFiles(accountDir))
+        {
+            string rel = System.IO.Path.GetRelativePath(accountDir, file.FullName).Replace(System.IO.Path.DirectorySeparatorChar, '/');
+            if (IsRestorableProgressRelativePath(rel))
+                files.Add((rel, file));
+        }
+        if (files.Count == 0)
+            return "empty";
+
+        files.Sort((a, b) => StringComparer.Ordinal.Compare(a.Rel, b.Rel));
+        using var hasher = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
+        byte[] buffer = new byte[16384];
+        foreach (var (rel, info) in files)
+        {
+            byte[] header = System.Text.Encoding.UTF8.GetBytes($"{rel}\0{info.Length}\0");
+            hasher.AppendData(header);
+            using var fs = new System.IO.FileStream(info.FullName, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.ReadWrite);
+            int read;
+            while ((read = fs.Read(buffer, 0, buffer.Length)) > 0)
+                hasher.AppendData(buffer, 0, read);
+            hasher.AppendData([0]);
+            restorableCount++;
+        }
+        return System.Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
     }
 
     private sealed class HallGuardBridge(Launcher owner, CancellationToken cancel) : ISteamGuardPrompt

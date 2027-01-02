@@ -181,6 +181,12 @@ internal sealed class PhoneChoiceConfirm
                         if (_screens.TryGetValue(id, out ScreenState? activeState))
                         {
                             ClearSelection(activeState);
+                            if (activeState.Choose is { } choose && GodotObject.IsInstanceValid(choose))
+                            {
+                                choose.GetParent()?.RemoveChild(choose);
+                                choose.QueueFree();
+                                activeState.Choose = null;
+                            }
                             if (node is Control exitingScreen && activeState.Kind != Kind.Grid)
                             {
                                 foreach (Control item in Items(exitingScreen, activeState.Kind))

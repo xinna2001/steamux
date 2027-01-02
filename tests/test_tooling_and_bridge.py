@@ -4172,6 +4172,7 @@ class Launcher {
     void HallPrimaryPlayOrDownload(uint id, bool cellularConfirmed) { if (HallIsAppInstalled(id)) Play(); }
     void CreatePreUpdateBackupFailClosed(uint id, string? targetBranch = null, ulong targetManifest = 0) {}
     void EnsurePendingPreUpdateBackupVerified(PendingGameDownload pending) {}
+    void BindPreUpdateBackupManifest(string branch, ulong manifestId) {}
     Task<(bool, string, bool)> HallInstallWorkshopItemCoreAsync(uint a, ulong b, CancellationToken t) => throw new NotSupportedException();
     Task<string?> HallRunDownloadMultiGameAsync(uint id, string? forceBranch, bool showReadySheetAfter, bool quietSuccess) => throw new NotSupportedException();
 ''' + extracted_launcher + r'''
