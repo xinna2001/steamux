@@ -5625,7 +5625,34 @@ public final class SteaMuxCatalogAndStore {
         return importGameOrDlcArchive(APP_BROTATO, uri, true);
     }
 
+    private final java.util.concurrent.ConcurrentHashMap<Integer, java.util.concurrent.locks.ReentrantLock> depotOpLocks = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private java.util.concurrent.locks.ReentrantLock depotOpLock(int appId) {
+        java.util.concurrent.locks.ReentrantLock existing = depotOpLocks.get(appId);
+        if (existing != null) return existing;
+        java.util.concurrent.locks.ReentrantLock created = new java.util.concurrent.locks.ReentrantLock();
+        java.util.concurrent.locks.ReentrantLock raced = depotOpLocks.putIfAbsent(appId, created);
+        return raced != null ? raced : created;
+    }
+
+    public boolean isDepotImportInFlight(int appId) {
+        java.util.concurrent.locks.ReentrantLock lock = depotOpLock(appId);
+        return lock.isLocked() && !lock.isHeldByCurrentThread();
+    }
+
     private String importGameOrDlcArchive(int appId, Uri uri, boolean additiveDlcOnly) throws Exception {
+        java.util.concurrent.locks.ReentrantLock lock = depotOpLock(appId);
+        if (!lock.tryLock()) {
+            throw new java.io.IOException("当前游戏正在执行导入或卸载操作，请等待完成后再试");
+        }
+        try {
+            return importGameOrDlcArchiveLocked(appId, uri, additiveDlcOnly);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private String importGameOrDlcArchiveLocked(int appId, Uri uri, boolean additiveDlcOnly) throws Exception {
         File root = gameRoot(appId);
         File destDepot = new File(root, "depot");
         File staging = new File(root, additiveDlcOnly ? "dlc_staging" : "depot_staging");
@@ -5980,6 +6007,9 @@ public final class SteaMuxCatalogAndStore {
 
     public void preflightCleanupSelection(int appId, boolean clearMods, boolean clearSaves, String expectedAccountKey)
             throws java.io.IOException {
+        if (isDepotImportInFlight(appId)) {
+            throw new java.io.IOException("当前游戏正在导入资源文件，请等待导入完成后再卸载");
+        }
         if (clearSaves) {
             verifySaveDeleteTargetMatches(expectedAccountKey);
             ensureAccountSavesDeletable(appId, expectedAccountKey);
@@ -6012,42 +6042,50 @@ public final class SteaMuxCatalogAndStore {
      * all account saves, backups, and installed mods untouched.
      */
     public long uninstallGameFilesKeepSaves(int appId) {
-        File root = gameRoot(appId);
-        File depot = new File(root, "depot");
-        File gameDir = new File(root, "game");
-        File rtCache = new File(root, "runtime-cache");
-        List<File> tempDirs = listDepotTempDirs(root);
-        ensureTreeDeletableUnchecked(depot, "游戏本体目录");
-        ensureTreeDeletableUnchecked(gameDir, "游戏目录");
-        ensureTreeDeletableUnchecked(rtCache, "运行缓存目录");
-        for (File tmp : tempDirs) {
-            ensureTreeDeletableUnchecked(tmp, "导入暂存与回滚目录");
+        java.util.concurrent.locks.ReentrantLock lock = depotOpLock(appId);
+        if (!lock.tryLock()) {
+            throw new IllegalStateException("当前游戏正在导入资源文件，请等待导入完成后再卸载");
         }
-        long before = measureGameFilesBytes(appId);
-        deleteRecursive(depot);
-        deleteRecursive(gameDir);
-        deleteRecursive(rtCache);
-        for (File tmp : tempDirs) {
-            deleteRecursive(tmp);
-        }
-        File dlcManifest = new File(root, MERGED_DLC_MANIFEST_NAME);
-        if (dlcManifest.exists() && !dlcManifest.delete()) {
-            throw new IllegalStateException("DLC 合并清单受只读保护，无法删除");
-        }
-        long after = measureGameFilesBytes(appId);
-        boolean tempStillExists = false;
-        for (File tmp : listDepotTempDirs(root)) {
-            if (tmp.exists()) {
-                tempStillExists = true;
-                break;
+        try {
+            File root = gameRoot(appId);
+            File depot = new File(root, "depot");
+            File gameDir = new File(root, "game");
+            File rtCache = new File(root, "runtime-cache");
+            List<File> tempDirs = listDepotTempDirs(root);
+            ensureTreeDeletableUnchecked(depot, "游戏本体目录");
+            ensureTreeDeletableUnchecked(gameDir, "游戏目录");
+            ensureTreeDeletableUnchecked(rtCache, "运行缓存目录");
+            for (File tmp : tempDirs) {
+                ensureTreeDeletableUnchecked(tmp, "导入暂存与回滚目录");
             }
+            long before = measureGameFilesBytes(appId);
+            deleteRecursive(depot);
+            deleteRecursive(gameDir);
+            deleteRecursive(rtCache);
+            for (File tmp : tempDirs) {
+                deleteRecursive(tmp);
+            }
+            File dlcManifest = new File(root, MERGED_DLC_MANIFEST_NAME);
+            if (dlcManifest.exists() && !dlcManifest.delete()) {
+                throw new IllegalStateException("DLC 合并清单受只读保护，无法删除");
+            }
+            long after = measureGameFilesBytes(appId);
+            boolean tempStillExists = false;
+            for (File tmp : listDepotTempDirs(root)) {
+                if (tmp.exists()) {
+                    tempStillExists = true;
+                    break;
+                }
+            }
+            if (depot.exists() || gameDir.exists() || rtCache.exists() || tempStillExists || after > 0L) {
+                throw new IllegalStateException("游戏本体文件受系统保护，未能完全删除");
+            }
+            verifiedAppFingerprintMap.remove(appId);
+            verifiedAppOnlineMap.remove(appId);
+            return Math.max(0L, before - after);
+        } finally {
+            lock.unlock();
         }
-        if (depot.exists() || gameDir.exists() || rtCache.exists() || tempStillExists || after > 0L) {
-            throw new IllegalStateException("游戏本体文件受系统保护，未能完全删除");
-        }
-        verifiedAppFingerprintMap.remove(appId);
-        verifiedAppOnlineMap.remove(appId);
-        return Math.max(0L, before - after);
     }
 
     /**

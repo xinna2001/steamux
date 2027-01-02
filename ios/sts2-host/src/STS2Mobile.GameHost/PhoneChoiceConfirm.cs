@@ -67,6 +67,8 @@ internal sealed class PhoneChoiceConfirm
     private readonly Dictionary<ulong, ScreenState> _screens = new();
     private readonly Dictionary<ulong, Callable> _wired = new();
     private readonly Dictionary<ulong, (ulong HitboxId, Callable Handler)> _wiredSlots = new();
+    private readonly Dictionary<ulong, bool> _originalManualConfirm = new();
+    private readonly HashSet<ulong> _exitHooked = new();
     private readonly Type? _cardHolderType;
     private readonly Type? _clickableType;
     private readonly Type? _merchantSlotType;
@@ -170,16 +172,24 @@ internal sealed class PhoneChoiceConfirm
                         }
                 }
                 _screens[id] = state;
-                node.TreeExiting += () =>
+                if (_exitHooked.Add(id))
                 {
-                    ClearSelection(state);
-                    if (node is Control exitingScreen && state.Kind != Kind.Grid)
+                    node.TreeExiting += () =>
                     {
-                        foreach (Control item in Items(exitingScreen, state.Kind))
-                            PhoneTouchStyle.RemoveOutline(item);
-                    }
-                    _screens.Remove(id);
-                };
+                        _exitHooked.Remove(id);
+                        _originalManualConfirm.Remove(id);
+                        if (_screens.TryGetValue(id, out ScreenState? activeState))
+                        {
+                            ClearSelection(activeState);
+                            if (node is Control exitingScreen && activeState.Kind != Kind.Grid)
+                            {
+                                foreach (Control item in Items(exitingScreen, activeState.Kind))
+                                    PhoneTouchStyle.RemoveOutline(item);
+                            }
+                        }
+                        _screens.Remove(id);
+                    };
+                }
                 if (k == Kind.Grid) RequireConfirm(node);
                 else if (k != Kind.Treasure && node is Control screen) PrepareSkip(screen, state);
             }
@@ -286,7 +296,14 @@ internal sealed class PhoneChoiceConfirm
             Callable onPressed = Callable.From((InputEvent e) => OnItemPressed(screenId, itemId, e));
             if (press.Connect("MousePressed", onPressed) != Error.Ok) continue;
             _wired[pressId] = onPressed;
-            press.Connect(Node.SignalName.TreeExiting, Callable.From(() => UnwireItem(pressId, itemId)), (uint)GodotObject.ConnectFlags.OneShot);
+            if (_exitHooked.Add(pressId))
+            {
+                press.TreeExiting += () =>
+                {
+                    _exitHooked.Remove(pressId);
+                    UnwireItem(pressId, itemId);
+                };
+            }
         }
         bool ready = state.Kind != Kind.ChooseCard || IsChooseCardReady(screen);
         if (state.Selected != 0 && (!ready || !items.Any(i => i.GetInstanceId() == state.Selected && IsItemSelectable(state.Kind, i))))
@@ -637,15 +654,28 @@ internal sealed class PhoneChoiceConfirm
     }
 
     /// <summary>The grid waits for its own confirm button rather than closing as soon as enough cards are picked.</summary>
-    private static void RequireConfirm(Node screen)
+    private void RequireConfirm(Node screen)
     {
         FieldInfo? prefsField = screen.GetType().GetField("_prefs", InstAll);
         if (prefsField?.GetValue(screen) is not { } prefs) return;
         PropertyInfo? manual = prefs.GetType().GetProperty("RequireManualConfirmation", InstAll);
-        if (manual == null || manual.GetValue(prefs) is true) return;
+        if (manual == null) return;
+        bool current = manual.GetValue(prefs) is true;
+        _originalManualConfirm.TryAdd(screen.GetInstanceId(), current);
+        if (current) return;
         manual.SetValue(prefs, true);
         prefsField.SetValue(screen, prefs);
         GD.Print($"Phone choice confirm: {screen.GetType().Name} waits for its confirm button.");
+    }
+
+    private static void SetManualConfirm(Node screen, bool value)
+    {
+        FieldInfo? prefsField = screen.GetType().GetField("_prefs", InstAll);
+        if (prefsField?.GetValue(screen) is not { } prefs) return;
+        PropertyInfo? manual = prefs.GetType().GetProperty("RequireManualConfirmation", InstAll);
+        if (manual == null || manual.GetValue(prefs) is bool existing && existing == value) return;
+        manual.SetValue(prefs, value);
+        prefsField.SetValue(screen, prefs);
     }
 
     private void WireGrid(Control screen)
@@ -657,7 +687,14 @@ internal sealed class PhoneChoiceConfirm
         Callable onPressed = Callable.From((Control holder) => OnGridHolderPressed(screenId, holder));
         if (grid.Connect("HolderPressed", onPressed) != Error.Ok) return;
         _wired[gridId] = onPressed;
-        grid.Connect(Node.SignalName.TreeExiting, Callable.From(() => UnwireGrid(gridId)), (uint)GodotObject.ConnectFlags.OneShot);
+        if (_exitHooked.Add(gridId))
+        {
+            grid.TreeExiting += () =>
+            {
+                _exitHooked.Remove(gridId);
+                UnwireGrid(gridId);
+            };
+        }
     }
 
     private void UnwireGrid(ulong gridId)
@@ -705,7 +742,29 @@ internal sealed class PhoneChoiceConfirm
         Callable onPressed = Callable.From((InputEvent e) => OnSlotPressed(slotId, e));
         if (hitbox.Connect("MousePressed", onPressed) != Error.Ok) return;
         _wiredSlots[slotId] = (hitboxId, onPressed);
-        slot.TreeExiting += () => _wiredSlots.Remove(slotId);
+        if (_exitHooked.Add(slotId))
+        {
+            slot.TreeExiting += () =>
+            {
+                _exitHooked.Remove(slotId);
+                UnwireSlot(slotId);
+            };
+        }
+    }
+
+    private void UnwireSlot(ulong slotId)
+    {
+        if (!_wiredSlots.Remove(slotId, out var entry)) return;
+        if (GodotObject.InstanceFromId(entry.HitboxId) is Control hb && GodotObject.IsInstanceValid(hb) &&
+            hb.IsConnected("MousePressed", entry.Handler))
+        {
+            hb.Disconnect("MousePressed", entry.Handler);
+        }
+        if (GodotObject.InstanceFromId(slotId) is Control slot && GodotObject.IsInstanceValid(slot))
+        {
+            _ignoreMouseRelease?.SetValue(slot, false);
+            PhoneTouchStyle.RemoveOutline(slot.GetNodeOrNull<Control>("%Hitbox"));
+        }
     }
 
     public void ReleaseLandscapeState()
@@ -713,19 +772,8 @@ internal sealed class PhoneChoiceConfirm
         ClearSlot();
         _pressSeen = _slotPressed = false;
 
-        foreach ((ulong slotId, (ulong hitboxId, Callable onPressed)) in _wiredSlots)
-        {
-            if (GodotObject.InstanceFromId(hitboxId) is Control hb && GodotObject.IsInstanceValid(hb) &&
-                hb.IsConnected("MousePressed", onPressed))
-            {
-                hb.Disconnect("MousePressed", onPressed);
-            }
-            if (GodotObject.InstanceFromId(slotId) is Control slot && GodotObject.IsInstanceValid(slot))
-            {
-                _ignoreMouseRelease?.SetValue(slot, false);
-                PhoneTouchStyle.RemoveOutline(slot.GetNodeOrNull<Control>("%Hitbox"));
-            }
-        }
+        foreach (ulong slotId in _wiredSlots.Keys.ToList())
+            UnwireSlot(slotId);
         _wiredSlots.Clear();
 
         foreach ((ulong targetId, Callable handler) in _wired)
@@ -739,6 +787,12 @@ internal sealed class PhoneChoiceConfirm
             }
         }
         _wired.Clear();
+
+        foreach ((ulong screenId, bool origManual) in _originalManualConfirm)
+        {
+            if (GodotObject.InstanceFromId(screenId) is Node gridNode && GodotObject.IsInstanceValid(gridNode))
+                SetManualConfirm(gridNode, origManual);
+        }
 
         foreach ((ulong screenId, ScreenState state) in _screens)
         {

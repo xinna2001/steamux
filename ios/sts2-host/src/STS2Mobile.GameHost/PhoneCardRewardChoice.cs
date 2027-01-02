@@ -21,6 +21,7 @@ internal sealed class PhoneCardRewardChoice
 
     private readonly Dictionary<ulong, ScreenState> _screens = new();
     private readonly Dictionary<ulong, Callable> _wiredHitboxes = new();
+    private readonly HashSet<ulong> _exitHooked = new();
     private readonly FieldInfo? _source;
     private readonly FieldInfo? _currentPressedAction;
     private readonly FieldInfo? _options;
@@ -90,12 +91,17 @@ internal sealed class PhoneCardRewardChoice
         if (_screens.ContainsKey(id)) return;
         var state = new ScreenState();
         _screens[id] = state;
-        screen.TreeExiting += () =>
+        if (_exitHooked.Add(id))
         {
-            ClearSelection(state);
-            ClearRowOutlines(screen);
-            _screens.Remove(id);
-        };
+            screen.TreeExiting += () =>
+            {
+                _exitHooked.Remove(id);
+                if (_screens.TryGetValue(id, out ScreenState? activeState))
+                    ClearSelection(activeState);
+                ClearRowOutlines(screen);
+                _screens.Remove(id);
+            };
+        }
         // Add Choose before AfterOverlayOpened slides the alternatives row in so Skip does not shift mid-tween.
         if (screen.IsNodeReady())
         {
@@ -308,7 +314,14 @@ internal sealed class PhoneCardRewardChoice
             if (hitbox.Connect("MousePressed", onPressed) != Error.Ok) continue;
             _wiredHitboxes[hitboxId] = onPressed;
             // Card holders are pooled via NodePool: strip any outline and disconnect before the holder returns to the pool.
-            hitbox.Connect(Node.SignalName.TreeExiting, Callable.From(() => UnwireHitbox(hitboxId, holderId)), (uint)GodotObject.ConnectFlags.OneShot);
+            if (_exitHooked.Add(hitboxId))
+            {
+                hitbox.TreeExiting += () =>
+                {
+                    _exitHooked.Remove(hitboxId);
+                    UnwireHitbox(hitboxId, holderId);
+                };
+            }
         }
     }
 

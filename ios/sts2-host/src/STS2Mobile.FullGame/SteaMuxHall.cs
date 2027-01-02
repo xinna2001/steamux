@@ -4571,6 +4571,12 @@ public sealed partial class SteaMuxHall : Control
     public void OpenSteamLoginPromptSheet(uint? contextAppId, string? prefillAccount = null)
     {
         _ = contextAppId;
+        if (_launcher.HallHasActiveTransferOrOp)
+        {
+            CloseSheet();
+            ShowBannerToast("当前有下载或资源准备任务进行中，请等待完成或取消后再切换账号", isError: true);
+            return;
+        }
         CloseSheet();
         _isAuthSheetOpen = true;
         _authKeepSignedIn = true;
@@ -4928,10 +4934,27 @@ public sealed partial class SteaMuxHall : Control
 
         var actions = new HBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
         actions.AddThemeConstantOverride("separation", 18);
-        var switchBtn = MakeFullPrimaryButton("切换账号", BgElevated, Cyan, () => OpenSteamLoginPromptSheet(null), height: 120f, radius: 26);
+        var switchBtn = MakeFullPrimaryButton("切换账号", BgElevated, Cyan, () =>
+        {
+            if (_launcher.HallHasActiveTransferOrOp)
+            {
+                CloseSheet();
+                ShowBannerToast("当前有下载或资源准备任务进行中，请等待完成或取消后再切换账号", isError: true);
+                return;
+            }
+            OpenSteamLoginPromptSheet(null);
+        }, height: 120f, radius: 26);
         switchBtn.SizeFlagsHorizontal = SizeFlags.ExpandFill;
-        var outBtn = MakeFullPrimaryButton("退出登录", new Color("2c1518"), Danger,
-            () => _launcher.HallSignOutAsync().FireAndForget("Sign out"), height: 120f, radius: 26);
+        var outBtn = MakeFullPrimaryButton("退出登录", new Color("2c1518"), Danger, () =>
+        {
+            if (_launcher.HallHasActiveTransferOrOp)
+            {
+                CloseSheet();
+                ShowBannerToast("当前有下载或资源准备任务进行中，请等待完成或取消后再退出账号", isError: true);
+                return;
+            }
+            _launcher.HallSignOutAsync().FireAndForget("Sign out");
+        }, height: 120f, radius: 26);
         outBtn.SizeFlagsHorizontal = SizeFlags.ExpandFill;
         actions.AddChild(switchBtn);
         actions.AddChild(outBtn);

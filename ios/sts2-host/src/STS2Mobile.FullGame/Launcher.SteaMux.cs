@@ -136,6 +136,7 @@ public partial class Launcher
     internal string HallAccountKey => SteaMuxMultiGameManager.SanitizeAccountKey(ActiveAccountId ?? HallAccountName ?? "local");
 
     internal uint? HallDownloadingAppId => _hallDownloadingAppId;
+    internal bool HallHasActiveTransferOrOp => _hallOp != null || _hallDownloadingAppId != null || _modInstalling;
     internal double HallDownloadFraction => _hallDownloadFraction;
     internal string HallDownloadTitle => _hallDownloadTitle;
     internal string HallDownloadDetail =>
@@ -597,7 +598,14 @@ public partial class Launcher
         try
         {
             var (multiGameMod, multiSaves) = multiMgr.SplitUsedBytes();
-            long gameModBytes = StrictDirBytes(gameDir) + StrictDirBytes(modInputs) + multiGameMod;
+            string cleanGameDir = gameDir.TrimEnd(System.IO.Path.DirectorySeparatorChar);
+            long gameModBytes = StrictDirBytes(cleanGameDir)
+                              + StrictDirBytes(cleanGameDir + ".staging")
+                              + StrictDirBytes(cleanGameDir + ".rollback")
+                              + StrictDirBytes(cleanGameDir + GameInstaller.CheckSuffix)
+                              + StrictDirBytes(cleanGameDir + ".staging" + GameInstaller.CheckSuffix)
+                              + StrictDirBytes(modInputs)
+                              + multiGameMod;
             long saveBytes = StrictDirBytes(System.IO.Path.Combine(userRoot, "steam"))
                            + StrictDirBytes(System.IO.Path.Combine(userRoot, "save-backups"))
                            + multiSaves;
@@ -961,7 +969,8 @@ public partial class Launcher
         long gBytes = StrictDirBytes(gameDir)
                     + StrictDirBytes(gameDir + ".staging")
                     + StrictDirBytes(gameDir + ".rollback")
-                    + StrictDirBytes(gameDir + GameInstaller.CheckSuffix);
+                    + StrictDirBytes(gameDir + GameInstaller.CheckSuffix)
+                    + StrictDirBytes(gameDir + ".staging" + GameInstaller.CheckSuffix);
         long mBytes = StrictDirBytes(ActiveModInputs);
         long sBytes = 0;
         string? acct = targetSaveAccountKey ?? ActiveAccountId;
@@ -1157,7 +1166,8 @@ public partial class Launcher
                     long f = StrictDirBytes(gameDir)
                            + StrictDirBytes(gameDir + ".staging")
                            + StrictDirBytes(gameDir + ".rollback")
-                           + StrictDirBytes(gameDir + GameInstaller.CheckSuffix);
+                           + StrictDirBytes(gameDir + GameInstaller.CheckSuffix)
+                           + StrictDirBytes(gameDir + ".staging" + GameInstaller.CheckSuffix);
 
                     // Preflight ALL game, staging, rollback, record, mod-input, and published-mod targets BEFORE deleting a single file!
                     foreach (string target in new[]
@@ -1166,6 +1176,7 @@ public partial class Launcher
                         gameDir + ".staging",
                         gameDir + ".rollback",
                         gameDir + GameInstaller.CheckSuffix,
+                        gameDir + ".staging" + GameInstaller.CheckSuffix,
                         gameDir + ".staging" + GameInstaller.RecordSuffix,
                         gameDir + GameInstaller.RecordSuffix,
                     })
@@ -1184,7 +1195,13 @@ public partial class Launcher
                     else if (System.IO.Directory.Exists(gameDir))
                         System.IO.Directory.Delete(gameDir, recursive: true);
 
-                    foreach (string extra in new[] { gameDir + ".staging", gameDir + ".rollback", gameDir + GameInstaller.CheckSuffix })
+                    foreach (string extra in new[]
+                    {
+                        gameDir + ".staging",
+                        gameDir + ".rollback",
+                        gameDir + GameInstaller.CheckSuffix,
+                        gameDir + ".staging" + GameInstaller.CheckSuffix,
+                    })
                     {
                         if (System.IO.Directory.Exists(extra))
                             System.IO.Directory.Delete(extra, recursive: true);
@@ -1551,6 +1568,13 @@ public partial class Launcher
 
     internal async Task HallSignInPasswordAsync(string account, string password, bool keepSignedIn = true)
     {
+        if (_hallOp != null || _hallDownloadingAppId != null)
+        {
+            _hall?.SetAuthInputsEditable(true);
+            _hall?.UpdateAuthSheetStatus("当前有下载或资源准备任务进行中，请等待完成或取消后再切换账号。", spinning: false, isError: true);
+            RefreshHall("当前有下载或资源准备任务进行中，已阻止切换 Steam 账号以保护存档。", isError: true);
+            return;
+        }
         HallCancelAuthIfPending();
         int authGen = Interlocked.Increment(ref _hallAuthGeneration);
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
@@ -1637,7 +1661,11 @@ public partial class Launcher
 
     internal async Task HallSignOutAsync()
     {
-        if (_hallOp != null) return;
+        if (_hallOp != null || _hallDownloadingAppId != null || _modInstalling)
+        {
+            RefreshHall("当前有下载或资源准备任务进行中，请等待完成或取消后再退出账号。", isError: true);
+            return;
+        }
         HallCancelAuthIfPending();
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
         _hallOp = cts;
@@ -1710,10 +1738,33 @@ public partial class Launcher
         {
             await _login.ConnectAndVerifyAsync(cts.Token);
             SyncHallAccountContext(clearTransientCaches: false);
-            if (!string.IsNullOrEmpty(expectedAccountId) &&
-                !string.Equals(ActiveAccountId, expectedAccountId, StringComparison.Ordinal))
+            void EnsureAccountUnchanged()
             {
-                throw new InvalidOperationException("已登录 Steam 账号与切换前备份账号不一致，已中止下载以保护存档。");
+                if (!string.IsNullOrEmpty(expectedAccountId) &&
+                    !string.Equals(ActiveAccountId, expectedAccountId, StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException("已登录 Steam 账号与切换前备份账号不一致，已中止下载以保护存档。");
+                }
+            }
+            EnsureAccountUnchanged();
+            if (string.IsNullOrEmpty(expectedAccountId) && _installer.Pending != null &&
+                ActiveLauncherFolder is { Length: > 0 } lf)
+            {
+                string preUpdateSnap = System.IO.Path.Combine(lf, "mod-config-pre-update.json");
+                if (System.IO.File.Exists(preUpdateSnap))
+                {
+                    string? priorBackupAcct = null;
+                    try
+                    {
+                        priorBackupAcct = JsonNode.Parse(System.IO.File.ReadAllText(preUpdateSnap))?["accountId"]?.GetValue<string>();
+                    }
+                    catch { }
+                    if (!string.Equals(priorBackupAcct, ActiveAccountId, StringComparison.Ordinal))
+                    {
+                        await Task.Run(() => CreatePreUpdateBackupFailClosed(2868840), cts.Token);
+                        expectedAccountId = ActiveAccountId;
+                    }
+                }
             }
             UpdateInlineProgress(0.03, "正在读取仓库清单", "正在获取《杀戮尖塔 2》最新构建...");
 
@@ -1725,7 +1776,7 @@ public partial class Launcher
             else
             {
                 var builds = await _install.ReadBuildsAsync(cts.Token);
-                try { SteamBuildsSeen.Write(LauncherFolder, builds); } catch { }
+                try { SteamBuildsSeen.Write(ActiveLauncherFolder, builds); } catch { }
                 string branch = (forceBranch ?? Installed?.Branch) is { Length: > 0 } b ? b : GameInstaller.NormalBranch;
                 var candidate = forceBranch is { Length: > 0 }
                     ? builds.For(forceBranch)
@@ -1826,6 +1877,7 @@ public partial class Launcher
                     throw new InvalidOperationException("该游戏版本暂不兼容：" + chosenCheck.Reason);
             }
 
+            EnsureAccountUnchanged();
             await Task.Run(() =>
             {
                 activeInstaller.Begin(chosenCheck.Build!.Branch, chosenCheck.Build.ManifestId, chosenCheck.Build.BuildId);
@@ -1851,6 +1903,7 @@ public partial class Launcher
             }
             _hallTransferRate = null;
 
+            EnsureAccountUnchanged();
             if (useStagedInstaller)
             {
                 SwapStagedSpire2GameFolderWithRollback(liveGameFolder, stagedGameFolder);
@@ -1878,6 +1931,7 @@ public partial class Launcher
 
             if (cts.IsCancellationRequested && swappedWithRollback)
                 throw new OperationCanceledException(cts.Token);
+            EnsureAccountUnchanged();
 
             if (prepared.Status != PreparationStatus.Prepared && prepared.Status != PreparationStatus.Cached)
                 throw new InvalidOperationException(prepared.Message ?? "游戏资源准备失败，请重试。");
@@ -1966,11 +2020,12 @@ public partial class Launcher
                 RefreshHall("下载授权未就绪：" + authError.Message, isError: true);
                 string? retryBranch = targetBranchForRetry;
                 bool retryLowSpace = userConfirmedLowSpaceOverwrite;
+                string? retryAccount = expectedAccountId;
                 bool incompleteLocal = !HallIsAppInstalled(2868840) && _installer.Pending != null;
                 _hall?.OpenQueryFailureRetrySheet(
                     2868840,
                     authError.Message,
-                    () => HallRetrySpire2Download(autoEnterAfter, retryBranch, retryLowSpace),
+                    () => HallRetrySpire2Download(autoEnterAfter, retryBranch, retryLowSpace, expectedAccountId: retryAccount),
                     incompleteDownloadPending: incompleteLocal);
                 return authError.Message;
             }
@@ -2008,10 +2063,11 @@ public partial class Launcher
             {
                 string? retryBranch = targetBranchForRetry;
                 bool retryLowSpace = userConfirmedLowSpaceOverwrite;
+                string? retryAccount = expectedAccountId;
                 _hall?.OpenQueryFailureRetrySheet(
                     2868840,
                     error.Message,
-                    () => HallRetrySpire2Download(autoEnterAfter, retryBranch, retryLowSpace),
+                    () => HallRetrySpire2Download(autoEnterAfter, retryBranch, retryLowSpace, expectedAccountId: retryAccount),
                     incompleteDownloadPending: incompleteLocalGame);
             }
             return error.Message;
@@ -2032,7 +2088,8 @@ public partial class Launcher
         bool autoEnterAfter,
         string? retryBranch,
         bool allowInPlaceOverwriteWhenLowSpace,
-        bool cellularConfirmed = false)
+        bool cellularConfirmed = false,
+        string? expectedAccountId = null)
     {
         if (!cellularConfirmed && ShouldAskBeforeCellular())
         {
@@ -2040,7 +2097,7 @@ public partial class Launcher
             _hall?.OpenCellularConfirmSheet(
                 $"使用移动数据继续《{entry.TitleZh}》下载？",
                 $"当前未连接 Wi-Fi，继续下载预计消耗移动数据流量（约 {entry.SizeEstimate} 以内，已下载分块将自动续传）。",
-                () => HallRetrySpire2Download(autoEnterAfter, retryBranch, allowInPlaceOverwriteWhenLowSpace, cellularConfirmed: true));
+                () => HallRetrySpire2Download(autoEnterAfter, retryBranch, allowInPlaceOverwriteWhenLowSpace, cellularConfirmed: true, expectedAccountId: expectedAccountId));
             return;
         }
 
@@ -2048,7 +2105,8 @@ public partial class Launcher
             autoEnterAfter,
             retryBranch,
             quietSuccess: false,
-            allowInPlaceOverwriteWhenLowSpace: allowInPlaceOverwriteWhenLowSpace)
+            allowInPlaceOverwriteWhenLowSpace: allowInPlaceOverwriteWhenLowSpace,
+            expectedAccountId: expectedAccountId)
             .FireAndForget("Retry Spire 2 download");
     }
 
@@ -3681,6 +3739,7 @@ public partial class Launcher
             var snapObj = new JsonObject
             {
                 ["appId"] = 2868840,
+                ["accountId"] = ActiveAccountId,
                 ["capturedUtc"] = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture),
                 ["modsMasterEnabled"] = masterOn,
                 ["disabledCount"] = selection.DisabledIds.Count,

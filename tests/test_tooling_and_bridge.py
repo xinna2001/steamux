@@ -4151,6 +4151,7 @@ class Launcher {
     double _hallDownloadFraction;
     bool _hallDownloadCanPause = true, _hallSpireRollbackAvailable;
     string _hallDownloadTitle = "", _hallDownloadDetail = "", LauncherFolder = "launcher", NoGame = "no game", Damaged = "mount failed", Reopen = "reopen", HallAccountKey = "test";
+    string ActiveLauncherFolder => LauncherFolder;
     string? _noGameReason, _tourSandboxUserRoot = null, HallAccountName = "test_acct", ActiveAccountId = "76561198000000001";
     bool _modsPrepared, _gameStarted = false;
     public Ui? _hall = new(); public Ui _view = new(), _warmup = new(), MultiGames = new();

@@ -22,6 +22,7 @@ internal sealed class PhoneRewardTapGuard
     private const float JumpDistance = 8f;
 
     private readonly Dictionary<ulong, ScreenState> _screens = new();
+    private readonly HashSet<ulong> _exitHooked = new();
     private bool _failed;
 
     private sealed class ScreenState
@@ -72,7 +73,14 @@ internal sealed class PhoneRewardTapGuard
         ulong id = node.GetInstanceId();
         if (_screens.ContainsKey(id)) return;
         _screens[id] = new ScreenState();
-        node.TreeExiting += () => _screens.Remove(id);
+        if (_exitHooked.Add(id))
+        {
+            node.TreeExiting += () =>
+            {
+                _exitHooked.Remove(id);
+                _screens.Remove(id);
+            };
+        }
     }
 
     public void ReleaseLandscapeState()

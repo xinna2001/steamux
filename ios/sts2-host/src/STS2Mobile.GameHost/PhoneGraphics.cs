@@ -129,6 +129,7 @@ public sealed partial class PhoneGraphics : Node
         _touchCards.ReleaseLandscapeState();
         _touchScroll.ReleaseLandscapeState();
         _hoverTips.Release();
+        PhoneSelectionCount.ReleaseLandscapeState();
         _cardRewardChoice.ReleaseLandscapeState();
         _choiceConfirm.ReleaseLandscapeState();
         _rewardTapGuard.ReleaseLandscapeState();
@@ -288,15 +289,20 @@ public sealed partial class PhoneGraphics : Node
         {
             if (!_rewardsCloseHooked && HarmonyLib.HostDetour.Apply != null)
             {
-                _rewardsCloseHooked = true;
                 try
                 {
                     MethodInfo? target = node.GetType().GetMethod("AfterOverlayClosed", InstAll);
                     MethodInfo? prefix = typeof(PhoneGraphics).GetMethod(nameof(StopRewardsScreenClose), BindingFlags.Static | BindingFlags.NonPublic);
                     if (target != null && prefix != null)
+                    {
                         new HarmonyLib.Harmony("steamux.native.rewards_close").Patch(target, prefix: new HarmonyLib.HarmonyMethod(prefix));
+                        _rewardsCloseHooked = true;
+                    }
                 }
-                catch { }
+                catch (Exception error)
+                {
+                    GD.Print("Phone graphics: rewards close prefix fell back to TreeExiting: " + error.Message);
+                }
             }
             node.TreeExiting += () => StopRewardsScreenClose(node);
         }
