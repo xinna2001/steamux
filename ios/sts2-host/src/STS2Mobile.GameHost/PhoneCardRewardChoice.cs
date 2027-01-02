@@ -93,14 +93,14 @@ internal sealed class PhoneCardRewardChoice
         _screens[id] = state;
         if (_exitHooked.Add(id))
         {
-            screen.TreeExiting += () =>
+            screen.Connect(Node.SignalName.TreeExiting, Callable.From(() =>
             {
                 _exitHooked.Remove(id);
                 if (_screens.TryGetValue(id, out ScreenState? activeState))
                     ClearSelection(activeState);
                 ClearRowOutlines(screen);
                 _screens.Remove(id);
-            };
+            }), (uint)GodotObject.ConnectFlags.OneShot);
         }
         // Add Choose before AfterOverlayOpened slides the alternatives row in so Skip does not shift mid-tween.
         if (screen.IsNodeReady())
@@ -316,11 +316,11 @@ internal sealed class PhoneCardRewardChoice
             // Card holders are pooled via NodePool: strip any outline and disconnect before the holder returns to the pool.
             if (_exitHooked.Add(hitboxId))
             {
-                hitbox.TreeExiting += () =>
+                hitbox.Connect(Node.SignalName.TreeExiting, Callable.From(() =>
                 {
                     _exitHooked.Remove(hitboxId);
                     UnwireHitbox(hitboxId, holderId);
-                };
+                }), (uint)GodotObject.ConnectFlags.OneShot);
             }
         }
     }

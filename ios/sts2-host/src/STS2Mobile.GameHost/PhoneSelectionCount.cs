@@ -16,6 +16,7 @@ internal static class PhoneSelectionCount
         public required Func<int> ReadCount;
         public required int MaxSelect;
         public Action RefreshHandler = null!;
+        public Action ExitHandler = null!;
         public bool Subscribed;
         public int LastCount = -1;
     }
@@ -69,9 +70,9 @@ internal static class PhoneSelectionCount
         SceneTree tree = screen.GetTree();
         tree.ProcessFrame += state.RefreshHandler;
         state.Subscribed = true;
-        Attached[id] = state;
-        screen.TreeExiting += () =>
+        state.ExitHandler = () =>
         {
+            screen.TreeExiting -= state.ExitHandler;
             if (state.Subscribed && GodotObject.IsInstanceValid(tree))
             {
                 tree.ProcessFrame -= state.RefreshHandler;
@@ -79,21 +80,26 @@ internal static class PhoneSelectionCount
             }
             Attached.Remove(id);
         };
+        screen.TreeExiting += state.ExitHandler;
+        Attached[id] = state;
         state.RefreshHandler();
     }
 
     public static void ReleaseLandscapeState()
     {
+        if (Attached.Count == 0) return;
         foreach (AttachedState state in Attached.Values)
         {
-            if (state.Subscribed && GodotObject.IsInstanceValid(state.Screen) && state.Screen.IsInsideTree())
+            if (GodotObject.IsInstanceValid(state.Screen))
             {
-                state.Screen.GetTree().ProcessFrame -= state.RefreshHandler;
+                state.Screen.TreeExiting -= state.ExitHandler;
+                if (state.Subscribed && state.Screen.IsInsideTree())
+                    state.Screen.GetTree().ProcessFrame -= state.RefreshHandler;
             }
             state.Subscribed = false;
-            state.LastCount = -1;
             if (GodotObject.IsInstanceValid(state.Label))
                 state.Label.Text = state.OriginalPrompt;
         }
+        Attached.Clear();
     }
 }

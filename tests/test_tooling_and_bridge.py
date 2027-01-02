@@ -4152,6 +4152,7 @@ class Launcher {
     bool _hallDownloadCanPause = true, _hallSpireRollbackAvailable;
     string _hallDownloadTitle = "", _hallDownloadDetail = "", LauncherFolder = "launcher", NoGame = "no game", Damaged = "mount failed", Reopen = "reopen", HallAccountKey = "test";
     string ActiveLauncherFolder => LauncherFolder;
+    bool HallHasActiveTransferOrOp => _hallOp != null || _hallDownloadingAppId != null;
     string? _noGameReason, _tourSandboxUserRoot = null, HallAccountName = "test_acct", ActiveAccountId = "76561198000000001";
     bool _modsPrepared, _gameStarted = false;
     public Ui? _hall = new(); public Ui _view = new(), _warmup = new(), MultiGames = new();
@@ -4169,7 +4170,8 @@ class Launcher {
     bool ShouldAskBeforeCellular() => State.AskCellular;
     void Play() => State.Played = true;
     void HallPrimaryPlayOrDownload(uint id, bool cellularConfirmed) { if (HallIsAppInstalled(id)) Play(); }
-    void CreatePreUpdateBackupFailClosed(uint id) {}
+    void CreatePreUpdateBackupFailClosed(uint id, string? targetBranch = null, ulong targetManifest = 0) {}
+    void EnsurePendingPreUpdateBackupVerified(PendingGameDownload pending) {}
     Task<(bool, string, bool)> HallInstallWorkshopItemCoreAsync(uint a, ulong b, CancellationToken t) => throw new NotSupportedException();
     Task<string?> HallRunDownloadMultiGameAsync(uint id, string? forceBranch, bool showReadySheetAfter, bool quietSuccess) => throw new NotSupportedException();
 ''' + extracted_launcher + r'''
@@ -4224,6 +4226,7 @@ static class GamePreparation {
 enum PreparationStatus { Prepared, Cached, Refused }
 record PreparationResult(PreparationStatus Status, string? Message);
 static class GD { public static void PushError(string s) {} }
+static class GodotObject { public static bool IsInstanceValid(object? o) => o != null; }
 record Callable(Action Action) { public static Callable From(Action a) => new(a); public void CallDeferred() => Action(); }
 static class DeviceStorage { public static long Available; public static long FreeBytes(string path) => Available; public static void ExcludeFromBackup(string p) {} }
 static class AppStorage { public static string FormatBytes(long n) => n + " bytes"; }

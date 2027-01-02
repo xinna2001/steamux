@@ -174,7 +174,7 @@ internal sealed class PhoneChoiceConfirm
                 _screens[id] = state;
                 if (_exitHooked.Add(id))
                 {
-                    node.TreeExiting += () =>
+                    node.Connect(Node.SignalName.TreeExiting, Callable.From(() =>
                     {
                         _exitHooked.Remove(id);
                         _originalManualConfirm.Remove(id);
@@ -188,7 +188,7 @@ internal sealed class PhoneChoiceConfirm
                             }
                         }
                         _screens.Remove(id);
-                    };
+                    }), (uint)GodotObject.ConnectFlags.OneShot);
                 }
                 if (k == Kind.Grid) RequireConfirm(node);
                 else if (k != Kind.Treasure && node is Control screen) PrepareSkip(screen, state);
@@ -298,11 +298,11 @@ internal sealed class PhoneChoiceConfirm
             _wired[pressId] = onPressed;
             if (_exitHooked.Add(pressId))
             {
-                press.TreeExiting += () =>
+                press.Connect(Node.SignalName.TreeExiting, Callable.From(() =>
                 {
                     _exitHooked.Remove(pressId);
                     UnwireItem(pressId, itemId);
-                };
+                }), (uint)GodotObject.ConnectFlags.OneShot);
             }
         }
         bool ready = state.Kind != Kind.ChooseCard || IsChooseCardReady(screen);
@@ -689,11 +689,11 @@ internal sealed class PhoneChoiceConfirm
         _wired[gridId] = onPressed;
         if (_exitHooked.Add(gridId))
         {
-            grid.TreeExiting += () =>
+            grid.Connect(Node.SignalName.TreeExiting, Callable.From(() =>
             {
                 _exitHooked.Remove(gridId);
                 UnwireGrid(gridId);
-            };
+            }), (uint)GodotObject.ConnectFlags.OneShot);
         }
     }
 
@@ -744,16 +744,18 @@ internal sealed class PhoneChoiceConfirm
         _wiredSlots[slotId] = (hitboxId, onPressed);
         if (_exitHooked.Add(slotId))
         {
-            slot.TreeExiting += () =>
+            slot.Connect(Node.SignalName.TreeExiting, Callable.From(() =>
             {
                 _exitHooked.Remove(slotId);
                 UnwireSlot(slotId);
-            };
+            }), (uint)GodotObject.ConnectFlags.OneShot);
         }
     }
 
     private void UnwireSlot(ulong slotId)
     {
+        if (_selectedSlot == slotId)
+            ClearSlot();
         if (!_wiredSlots.Remove(slotId, out var entry)) return;
         if (GodotObject.InstanceFromId(entry.HitboxId) is Control hb && GodotObject.IsInstanceValid(hb) &&
             hb.IsConnected("MousePressed", entry.Handler))
@@ -793,6 +795,7 @@ internal sealed class PhoneChoiceConfirm
             if (GodotObject.InstanceFromId(screenId) is Node gridNode && GodotObject.IsInstanceValid(gridNode))
                 SetManualConfirm(gridNode, origManual);
         }
+        _originalManualConfirm.Clear();
 
         foreach ((ulong screenId, ScreenState state) in _screens)
         {

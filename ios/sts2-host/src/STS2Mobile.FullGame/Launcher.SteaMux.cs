@@ -1186,6 +1186,8 @@ public partial class Launcher
                     if (alsoClearMods)
                     {
                         EnsureSpirePathWritableOrDeletable(launcherFolder, "启动器配置目录", directoryOnly: true);
+                        EnsureSpirePathWritableOrDeletable(System.IO.Path.Combine(launcherFolder, ModLaunchSettings.FileName + ".partial"), "启动器配置暂存文件");
+                        EnsureSpirePathWritableOrDeletable(System.IO.Path.Combine(launcherFolder, "mods-state.json.partial"), "模组配置暂存文件");
                         EnsureSpirePathWritableOrDeletable(inputs, "模组输入目录");
                         EnsureSpirePathWritableOrDeletable(System.IO.Path.Combine(userRoot, "mods"), "已发布模组目录");
                     }
@@ -1289,9 +1291,15 @@ public partial class Launcher
         if (!expired) return false;
 
         string? lastAccount = HallAccountName;
+        _hallDownloadingAppId = null;
+        _hallOp = null;
         _hall?.SetBusyOverlay(null);
         RefreshHall("Steam 登录状态已失效，请重新验证登录", isError: true);
-        _hall?.OpenSteamLoginPromptSheet(contextAppId, prefillAccount: lastAccount);
+        Callable.From(() =>
+        {
+            if (!HallHasActiveTransferOrOp && _hall != null && GodotObject.IsInstanceValid(_hall))
+                _hall.OpenSteamLoginPromptSheet(contextAppId, prefillAccount: lastAccount);
+        }).CallDeferred();
         return true;
     }
 
@@ -1430,7 +1438,7 @@ public partial class Launcher
                     backupCts.Token.ThrowIfCancellationRequested();
                     if (!string.Equals(ActiveAccountId, pinnedAccount, StringComparison.Ordinal))
                         throw new System.IO.IOException("当前登录账号已变更，已中止切换以保护存档。");
-                    CreatePreUpdateBackupFailClosed(2868840);
+                    CreatePreUpdateBackupFailClosed(2868840, targetBranch: branch);
                     backupCts.Token.ThrowIfCancellationRequested();
                     if (!string.Equals(ActiveAccountId, pinnedAccount, StringComparison.Ordinal))
                         throw new System.IO.IOException("当前登录账号已变更，已中止切换以保护存档。");
@@ -1734,9 +1742,12 @@ public partial class Launcher
             () => DeviceStorage.FreeBytes(System.IO.Path.GetDirectoryName(liveGameFolder)!),
             folder => DeviceStorage.ExcludeFromBackup(folder));
 
+        bool steamAuthPhase = false;
         try
         {
+            steamAuthPhase = true;
             await _login.ConnectAndVerifyAsync(cts.Token);
+            steamAuthPhase = false;
             SyncHallAccountContext(clearTransientCaches: false);
             void EnsureAccountUnchanged()
             {
@@ -1747,24 +1758,10 @@ public partial class Launcher
                 }
             }
             EnsureAccountUnchanged();
-            if (string.IsNullOrEmpty(expectedAccountId) && _installer.Pending != null &&
-                ActiveLauncherFolder is { Length: > 0 } lf)
+            if (string.IsNullOrEmpty(expectedAccountId) && _installer.Pending is { } pendingResume)
             {
-                string preUpdateSnap = System.IO.Path.Combine(lf, "mod-config-pre-update.json");
-                if (System.IO.File.Exists(preUpdateSnap))
-                {
-                    string? priorBackupAcct = null;
-                    try
-                    {
-                        priorBackupAcct = JsonNode.Parse(System.IO.File.ReadAllText(preUpdateSnap))?["accountId"]?.GetValue<string>();
-                    }
-                    catch { }
-                    if (!string.Equals(priorBackupAcct, ActiveAccountId, StringComparison.Ordinal))
-                    {
-                        await Task.Run(() => CreatePreUpdateBackupFailClosed(2868840), cts.Token);
-                        expectedAccountId = ActiveAccountId;
-                    }
-                }
+                await Task.Run(() => EnsurePendingPreUpdateBackupVerified(pendingResume), cts.Token);
+                expectedAccountId = ActiveAccountId;
             }
             UpdateInlineProgress(0.03, "正在读取仓库清单", "正在获取《杀戮尖塔 2》最新构建...");
 
@@ -1775,7 +1772,9 @@ public partial class Launcher
             }
             else
             {
+                steamAuthPhase = true;
                 var builds = await _install.ReadBuildsAsync(cts.Token);
+                steamAuthPhase = false;
                 try { SteamBuildsSeen.Write(ActiveLauncherFolder, builds); } catch { }
                 string branch = (forceBranch ?? Installed?.Branch) is { Length: > 0 } b ? b : GameInstaller.NormalBranch;
                 var candidate = forceBranch is { Length: > 0 }
@@ -1820,8 +1819,10 @@ public partial class Launcher
 
             targetBranchForRetry = forceBranch ?? chosenCheck.Build?.Branch;
 
+            steamAuthPhase = true;
             using var depot = await SteamDepot.OpenAsync(_login.Connection, SteamApp.Id, GameLayout.Depot,
                 chosenCheck.Build!.ManifestId, chosenCheck.Build.Branch, cts.Token);
+            steamAuthPhase = false;
 
             var livePlan = _installer.Plan(chosenCheck.Profile, depot.Manifest);
             chosenCheck = _installer.CheckSpace(chosenCheck, livePlan);
@@ -2000,7 +2001,7 @@ public partial class Launcher
             }
             return CancelledUpdateSentinel;
         }
-        catch (UnauthorizedAccessException authError)
+        catch (UnauthorizedAccessException authError) when (steamAuthPhase)
         {
             if (swappedWithRollback)
             {
@@ -2059,7 +2060,7 @@ public partial class Launcher
             {
                 _hall?.OpenInsufficientSpaceSheet(2868840, error.Message);
             }
-            else if (error is TimeoutException or System.IO.IOException or System.Net.Http.HttpRequestException)
+            else if (error is TimeoutException or System.IO.IOException or UnauthorizedAccessException or System.Net.Http.HttpRequestException)
             {
                 string? retryBranch = targetBranchForRetry;
                 bool retryLowSpace = userConfirmedLowSpaceOverwrite;
@@ -3621,7 +3622,10 @@ public partial class Launcher
                 await Task.Run(() =>
                 {
                     prepAndModCts.Token.ThrowIfCancellationRequested();
-                    CreatePreUpdateBackupFailClosed(plan.AppId);
+                    CreatePreUpdateBackupFailClosed(
+                        plan.AppId,
+                        plan.TargetGameBuild?.Branch,
+                        plan.TargetGameBuild?.ManifestId ?? 0);
                 }, prepAndModCts.Token);
 
                 prepAndModCts.Token.ThrowIfCancellationRequested();
@@ -3725,7 +3729,7 @@ public partial class Launcher
         RefreshHall($"已完成所选 {succeeded.Count} 项更新（存档与 Mod 配置已备份）", isError: false);
     }
 
-    private void CreatePreUpdateBackupFailClosed(uint appId)
+    private void CreatePreUpdateBackupFailClosed(uint appId, string? targetBranch = null, ulong targetManifest = 0)
     {
         if (appId == 2868840)
         {
@@ -3733,13 +3737,39 @@ public partial class Launcher
             string launcherFolder = ActiveLauncherFolder;
             System.IO.Directory.CreateDirectory(launcherFolder);
 
-            // Snapshot ModSelectionSettings + ModLaunchSettings fail-closed
+            string? account = ActiveAccountId;
+            if (string.IsNullOrEmpty(account) || !account.All(char.IsAsciiDigit) ||
+                (_login != null && (HallSteamPersistenceState == SteamAuthPersistenceState.TemporarilyLocked || _login.HasUnreadableCredentials)))
+            {
+                throw new System.IO.IOException("当前无法核实已登录 Steam 账号的数字 ID，无法创建切换前存档备份。");
+            }
+
+            string accountSavesDir = System.IO.Path.Combine(userRoot, "steam", account);
+            bool hasSaves = SaveBackupStore.EnumerateRegularFiles(accountSavesDir).Any();
+            string? backupId = null;
+            if (hasSaves)
+            {
+                backupId = new SaveBackupStore(userRoot).CreateSafetyBackup(account, DateTime.UtcNow, "-before-import");
+                if (string.IsNullOrEmpty(backupId) ||
+                    !System.IO.Directory.Exists(System.IO.Path.Combine(userRoot, "save-backups", backupId, "steam", account)))
+                {
+                    throw new System.IO.IOException("无法创建本机存档备份。");
+                }
+            }
+            if (!string.Equals(ActiveAccountId, account, StringComparison.Ordinal))
+                throw new System.IO.IOException("备份期间登录账号发生变化，已中止后续操作以保护存档。");
+
+            // Commit ModSelectionSettings + ModLaunchSettings + verified backup proof ONLY AFTER save snapshot & account re-check succeed!
             var selection = ModSelectionSettings.Read(launcherFolder);
             bool masterOn = ModLaunchSettings.Read(launcherFolder);
             var snapObj = new JsonObject
             {
                 ["appId"] = 2868840,
-                ["accountId"] = ActiveAccountId,
+                ["accountId"] = account,
+                ["targetBranch"] = targetBranch ?? "",
+                ["targetManifest"] = targetManifest > 0 ? targetManifest.ToString(CultureInfo.InvariantCulture) : "",
+                ["backupId"] = backupId,
+                ["verifiedNoSaves"] = !hasSaves,
                 ["capturedUtc"] = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture),
                 ["modsMasterEnabled"] = masterOn,
                 ["disabledCount"] = selection.DisabledIds.Count,
@@ -3758,20 +3788,6 @@ public partial class Launcher
             System.IO.File.Move(modSnapTmp, modSnapPath, overwrite: true);
             if (!System.IO.File.Exists(modSnapPath))
                 throw new System.IO.IOException("无法写入 Mod 配置备份快照。");
-
-            string? account = ActiveAccountId;
-            if (string.IsNullOrEmpty(account) || !account.All(char.IsAsciiDigit))
-                throw new System.IO.IOException("当前无法核实已登录 Steam 账号的数字 ID，无法创建切换前存档备份。");
-
-            string accountSavesDir = System.IO.Path.Combine(userRoot, "steam", account);
-            if (SaveBackupStore.EnumerateRegularFiles(accountSavesDir).Any())
-            {
-                string? backupId = new SaveBackupStore(userRoot).CreateSafetyBackup(account, DateTime.UtcNow, "-before-import");
-                if (string.IsNullOrEmpty(backupId))
-                    throw new System.IO.IOException("无法创建本机存档备份。");
-            }
-            if (!string.Equals(ActiveAccountId, account, StringComparison.Ordinal))
-                throw new System.IO.IOException("备份期间登录账号发生变化，已中止后续操作以保护存档。");
             return;
         }
 
@@ -3798,6 +3814,77 @@ public partial class Launcher
             var slot = MultiGames.CreateBackup(appId, manual: false);
             if (slot == null)
                 throw new System.IO.IOException("无法创建本机存档备份。");
+        }
+    }
+
+    private void EnsurePendingPreUpdateBackupVerified(PendingGameDownload pending)
+    {
+        if (ActiveLauncherFolder is not { Length: > 0 } lf)
+            return;
+        string preUpdateSnap = System.IO.Path.Combine(lf, "mod-config-pre-update.json");
+        bool isSwitchOrUpdate = System.IO.File.Exists(preUpdateSnap) ||
+                                SteamBuildsSeen.Read(lf) != null ||
+                                GameLoader.GameIsPresent;
+        if (!isSwitchOrUpdate)
+            return;
+
+        string? account = ActiveAccountId;
+        if (string.IsNullOrEmpty(account) || !account.All(char.IsAsciiDigit) ||
+            (_login != null && (HallSteamPersistenceState == SteamAuthPersistenceState.TemporarilyLocked || _login.HasUnreadableCredentials)))
+        {
+            throw new System.IO.IOException("当前无法核实已登录 Steam 账号的数字 ID，无法验证切换前存档备份。");
+        }
+
+        string userRoot = ActiveUserRoot;
+        if (HasVerifiedPreUpdateBackup(preUpdateSnap, userRoot, account, pending))
+            return;
+
+        CreatePreUpdateBackupFailClosed(2868840, pending.Branch, pending.Manifest);
+    }
+
+    private static bool HasVerifiedPreUpdateBackup(string snapPath, string userRoot, string account, PendingGameDownload pending)
+    {
+        if (!System.IO.File.Exists(snapPath))
+            return false;
+        try
+        {
+            var node = JsonNode.Parse(System.IO.File.ReadAllText(snapPath));
+            if (node == null)
+                return false;
+            string? recordedAcct = node["accountId"]?.GetValue<string>();
+            if (!string.Equals(recordedAcct, account, StringComparison.Ordinal))
+                return false;
+
+            string? recordedBranch = node["targetBranch"]?.GetValue<string>();
+            if (string.IsNullOrEmpty(recordedBranch) ||
+                !string.Equals(recordedBranch, pending.Branch, StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            string? recordedManifest = node["targetManifest"]?.GetValue<string>();
+            if (!string.IsNullOrEmpty(recordedManifest) &&
+                !string.Equals(recordedManifest, pending.Manifest.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal))
+                return false;
+
+            string? backupId = node["backupId"]?.GetValue<string>();
+            if (!string.IsNullOrEmpty(backupId))
+            {
+                if (backupId.Contains('/') || backupId.Contains('\\') || backupId.Contains(".."))
+                    return false;
+                string backupAcctDir = System.IO.Path.Combine(userRoot, "save-backups", backupId, "steam", account);
+                return System.IO.Directory.Exists(backupAcctDir) &&
+                       SaveBackupStore.EnumerateRegularFiles(backupAcctDir).Any();
+            }
+
+            if (node["verifiedNoSaves"]?.GetValue<bool>() == true)
+            {
+                string accountSavesDir = System.IO.Path.Combine(userRoot, "steam", account);
+                return !SaveBackupStore.EnumerateRegularFiles(accountSavesDir).Any();
+            }
+            return false;
+        }
+        catch
+        {
+            return false;
         }
     }
 

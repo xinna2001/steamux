@@ -103,12 +103,14 @@ public sealed partial class PhoneGraphics : Node
     // phone touch/selection/layout overrides run only in Portrait Mode (or PortraitProof mode).
     internal static bool UsePhoneTouchOverrides => SafeAreaCanvas.IsPortrait || !PortraitLayout.UseNativeDesktopLandscape;
     private static bool UsePhoneSelectionOverrides => UsePhoneTouchOverrides;
+    private bool _landscapeReleased = true;
 
     private void OnTouchFrame()
     {
         if (!_gameRunning) return;
         if (UsePhoneSelectionOverrides)
         {
+            _landscapeReleased = false;
             SceneTree tree = GetTree();
             _touchCards.OnProcessFrame(tree);
             _hoverTips.OnProcessFrame(tree);
@@ -118,7 +120,7 @@ public sealed partial class PhoneGraphics : Node
             _relicPaging.OnProcessFrame();
             _touchCards.SetHandHiddenBehindRewards(_rewardTapGuard.HasVisibleScreen || _cardRewardChoice.HasVisibleScreen);
         }
-        else
+        else if (!_landscapeReleased)
         {
             ReleaseLandscapeOverrides();
         }
@@ -126,6 +128,7 @@ public sealed partial class PhoneGraphics : Node
 
     private void ReleaseLandscapeOverrides()
     {
+        _landscapeReleased = true;
         _touchCards.ReleaseLandscapeState();
         _touchScroll.ReleaseLandscapeState();
         _hoverTips.Release();
@@ -138,6 +141,7 @@ public sealed partial class PhoneGraphics : Node
     private void RescanPortraitSubtree(Node? root)
     {
         if (root == null || !IsInstanceValid(root) || !UsePhoneSelectionOverrides) return;
+        _landscapeReleased = false;
         if (root is Control selection && selection.GetType().BaseType?.Name == "NCardGridSelectionScreen")
         {
             if (selection.IsNodeReady()) PhoneSelectionCount.Attach(selection);
@@ -245,6 +249,7 @@ public sealed partial class PhoneGraphics : Node
         }
         if (UsePhoneSelectionOverrides)
         {
+            _landscapeReleased = false;
             if (node is Control selection && selection.GetType().BaseType?.Name == "NCardGridSelectionScreen")
                 selection.Connect(Node.SignalName.Ready, Callable.From(() => PhoneSelectionCount.Attach(selection)), (uint)ConnectFlags.OneShot);
             if (node is Control rewards && rewards.GetType().Name == "NRewardsScreen")
@@ -304,7 +309,15 @@ public sealed partial class PhoneGraphics : Node
                     GD.Print("Phone graphics: rewards close prefix fell back to TreeExiting: " + error.Message);
                 }
             }
-            node.TreeExiting += () => StopRewardsScreenClose(node);
+            if (!node.HasMeta("steamux_rewards_close_exit"))
+            {
+                node.SetMeta("steamux_rewards_close_exit", true);
+                node.Connect(Node.SignalName.TreeExiting, Callable.From(() =>
+                {
+                    if (IsInstanceValid(node)) node.RemoveMeta("steamux_rewards_close_exit");
+                    StopRewardsScreenClose(node);
+                }), (uint)ConnectFlags.OneShot);
+            }
         }
         else if (fullName == "MegaCrit.Sts2.Core.Nodes.Screens.MainMenu.NEarlyAccessDisclaimer" && node is Control disclaimer)
         {

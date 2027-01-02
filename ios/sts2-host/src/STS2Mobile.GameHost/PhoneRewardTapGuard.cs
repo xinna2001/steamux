@@ -75,11 +75,12 @@ internal sealed class PhoneRewardTapGuard
         _screens[id] = new ScreenState();
         if (_exitHooked.Add(id))
         {
-            node.TreeExiting += () =>
+            node.Connect(Node.SignalName.TreeExiting, Callable.From(() =>
             {
                 _exitHooked.Remove(id);
-                _screens.Remove(id);
-            };
+                if (_screens.Remove(id, out ScreenState? exitingState))
+                    Unblock(exitingState);
+            }), (uint)GodotObject.ConnectFlags.OneShot);
         }
     }
 
@@ -157,7 +158,14 @@ internal sealed class PhoneRewardTapGuard
             }
         }
         state.LastPositions = positions;
-        foreach (ulong gone in state.Blocked.Keys.Where(id => !positions.ContainsKey(id)).ToList()) state.Blocked.Remove(gone);
+        foreach (ulong gone in state.Blocked.Keys.Where(id => !positions.ContainsKey(id)).ToList())
+        {
+            if (state.Blocked.Remove(gone, out Control.MouseFilterEnum origFilter) &&
+                GodotObject.InstanceFromId(gone) is Control goneRow && GodotObject.IsInstanceValid(goneRow))
+            {
+                goneRow.MouseFilter = origFilter;
+            }
+        }
         foreach (ulong gone in state.HeldUntil.Keys.Where(id => !positions.ContainsKey(id)).ToList()) state.HeldUntil.Remove(gone);
     }
 

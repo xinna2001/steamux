@@ -5625,13 +5625,21 @@ public final class SteaMuxCatalogAndStore {
         return importGameOrDlcArchive(APP_BROTATO, uri, true);
     }
 
-    private final java.util.concurrent.ConcurrentHashMap<Integer, java.util.concurrent.locks.ReentrantLock> depotOpLocks = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.locks.ReentrantLock> DEPOT_OP_LOCKS =
+            new java.util.concurrent.ConcurrentHashMap<>();
 
     private java.util.concurrent.locks.ReentrantLock depotOpLock(int appId) {
-        java.util.concurrent.locks.ReentrantLock existing = depotOpLocks.get(appId);
+        File root = gameRoot(appId);
+        String key;
+        try {
+            key = root.getCanonicalPath();
+        } catch (java.io.IOException e) {
+            key = root.getAbsolutePath();
+        }
+        java.util.concurrent.locks.ReentrantLock existing = DEPOT_OP_LOCKS.get(key);
         if (existing != null) return existing;
         java.util.concurrent.locks.ReentrantLock created = new java.util.concurrent.locks.ReentrantLock();
-        java.util.concurrent.locks.ReentrantLock raced = depotOpLocks.putIfAbsent(appId, created);
+        java.util.concurrent.locks.ReentrantLock raced = DEPOT_OP_LOCKS.putIfAbsent(key, created);
         return raced != null ? raced : created;
     }
 

@@ -416,6 +416,7 @@ public sealed class SteaMuxMultiGameManager
                 throw new System.IO.IOException(ModRecoveryPendingMessage);
             EnsureTreeDeletablePreflight(GetModsFolder(appId), "模组目录");
             EnsureDirectoryWritablePreflight(gameRoot, "游戏配置目录");
+            EnsureTreeDeletablePreflight(System.IO.Path.Combine(gameRoot, ModsSettingsFile + ".partial"), "模组配置暂存文件");
         }
         if (alsoDeleteSaves && !string.IsNullOrWhiteSpace(expectedAccountKey))
         {
