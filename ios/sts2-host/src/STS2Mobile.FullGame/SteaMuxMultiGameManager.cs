@@ -352,6 +352,96 @@ public sealed class SteaMuxMultiGameManager
         return (gameBytes, modBytes, saveBytes);
     }
 
+    public static void EnsureDirectoryWritablePreflight(string dirPath, string label)
+    {
+        if (string.IsNullOrWhiteSpace(dirPath)) return;
+        string check = dirPath;
+        while (!System.IO.Directory.Exists(check))
+        {
+            string? parent = System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath(check));
+            if (string.IsNullOrEmpty(parent) || string.Equals(parent, check, StringComparison.Ordinal)) break;
+            check = parent;
+        }
+        if (!System.IO.Directory.Exists(check)) return;
+        var info = new System.IO.DirectoryInfo(check);
+        if ((info.Attributes & System.IO.FileAttributes.ReadOnly) != 0)
+            throw new UnauthorizedAccessException($"{label}受只读保护，无法写入或清理。");
+        if (!OperatingSystem.IsWindows())
+        {
+            const System.IO.UnixFileMode need = System.IO.UnixFileMode.UserWrite | System.IO.UnixFileMode.UserExecute;
+            if ((System.IO.File.GetUnixFileMode(check) & need) != need)
+                throw new UnauthorizedAccessException($"{label}受只读保护，无法写入或清理。");
+        }
+    }
+
+    public static void EnsureTreeDeletablePreflight(string path, string label)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return;
+        string full = System.IO.Path.GetFullPath(path.TrimEnd(System.IO.Path.DirectorySeparatorChar));
+        var fsi = new System.IO.FileInfo(full);
+        bool isSymlink = fsi.LinkTarget != null || new System.IO.DirectoryInfo(full).LinkTarget != null;
+        bool isFile = !isSymlink && System.IO.File.Exists(full);
+        bool isDir = !isSymlink && System.IO.Directory.Exists(full);
+        if (!isSymlink && !isFile && !isDir) return;
+
+        if (System.IO.Path.GetDirectoryName(full) is { Length: > 0 } parentDir && System.IO.Directory.Exists(parentDir))
+            EnsureDirectoryWritablePreflight(parentDir, label);
+
+        if (isFile)
+        {
+            if ((fsi.Attributes & System.IO.FileAttributes.ReadOnly) != 0)
+                throw new UnauthorizedAccessException($"{label}受只读保护，无法删除。");
+            return;
+        }
+        if (!isDir) return;
+
+        EnsureDirectoryWritablePreflight(full, label);
+        foreach (string entry in System.IO.Directory.EnumerateFileSystemEntries(full))
+        {
+            var childDir = new System.IO.DirectoryInfo(entry);
+            if (childDir.LinkTarget == null && System.IO.Directory.Exists(entry))
+                EnsureTreeDeletablePreflight(entry, label);
+            else if (new System.IO.FileInfo(entry) is { LinkTarget: null } cf && System.IO.File.Exists(entry) &&
+                     (cf.Attributes & System.IO.FileAttributes.ReadOnly) != 0)
+                throw new UnauthorizedAccessException($"{label}受只读保护，无法删除。");
+        }
+    }
+
+    public void PreflightUninstall(uint appId, bool alsoClearMods, bool alsoDeleteSaves = false, string? expectedAccountKey = null)
+    {
+        string gameRoot = GetGameRoot(appId);
+        if (alsoClearMods)
+        {
+            if (IsModRecoveryPending(appId))
+                throw new System.IO.IOException(ModRecoveryPendingMessage);
+            EnsureTreeDeletablePreflight(GetModsFolder(appId), "模组目录");
+            EnsureDirectoryWritablePreflight(gameRoot, "游戏配置目录");
+        }
+        if (alsoDeleteSaves && !string.IsNullOrWhiteSpace(expectedAccountKey))
+        {
+            string pinned = SanitizeAccountKey(expectedAccountKey);
+            EnsureTreeDeletablePreflight(System.IO.Path.Combine(gameRoot, "accounts", pinned), "存档目录");
+            if (pinned == "local")
+            {
+                EnsureTreeDeletablePreflight(System.IO.Path.Combine(gameRoot, "saves"), "访客存档目录");
+                EnsureTreeDeletablePreflight(System.IO.Path.Combine(gameRoot, "backups"), "访客快照目录");
+            }
+        }
+        string depot = GetDepotFolder(appId);
+        EnsureTreeDeletablePreflight(depot, "游戏本体目录");
+        EnsureTreeDeletablePreflight(depot + ".staging", "下载暂存目录");
+        EnsureTreeDeletablePreflight(depot + ".rollback", "版本回滚目录");
+        foreach (string metaFile in new[]
+        {
+            System.IO.Path.Combine(gameRoot, InstalledBuildFile),
+            System.IO.Path.Combine(gameRoot, InstalledMarkerCompatFile),
+            System.IO.Path.Combine(gameRoot, MergedDlcsFile),
+        })
+        {
+            EnsureTreeDeletablePreflight(metaFile, "游戏安装记录");
+        }
+    }
+
     /// <summary>
     /// Deletes the downloaded/imported game depot and staging files for <paramref name="appId"/> while keeping
     /// all local saves, backup snapshots, and installed mods untouched.
@@ -360,6 +450,8 @@ public sealed class SteaMuxMultiGameManager
     {
         string gameRoot = GetGameRoot(appId);
         if (!System.IO.Directory.Exists(gameRoot)) return 0;
+
+        PreflightUninstall(appId, alsoClearMods: false);
 
         string depot = GetDepotFolder(appId);
         string staging = depot + ".staging";
@@ -399,6 +491,9 @@ public sealed class SteaMuxMultiGameManager
             {
                 throw new System.IO.IOException(ModRecoveryPendingMessage);
             }
+
+            EnsureTreeDeletablePreflight(modsFolder, "模组目录");
+            EnsureDirectoryWritablePreflight(GetGameRoot(appId), "游戏配置目录");
 
             int removedCount = 0;
             long freedBytes = SumDirectoryBytes(modsFolder);

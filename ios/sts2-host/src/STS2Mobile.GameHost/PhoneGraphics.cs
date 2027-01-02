@@ -120,8 +120,39 @@ public sealed partial class PhoneGraphics : Node
         }
         else
         {
-            _touchCards.ReleaseLandscapeState();
+            ReleaseLandscapeOverrides();
         }
+    }
+
+    private void ReleaseLandscapeOverrides()
+    {
+        _touchCards.ReleaseLandscapeState();
+        _touchScroll.ReleaseLandscapeState();
+        _hoverTips.Release();
+        _cardRewardChoice.ReleaseLandscapeState();
+        _choiceConfirm.ReleaseLandscapeState();
+        _rewardTapGuard.ReleaseLandscapeState();
+    }
+
+    private void RescanPortraitSubtree(Node? root)
+    {
+        if (root == null || !IsInstanceValid(root) || !UsePhoneSelectionOverrides) return;
+        if (root is Control selection && selection.GetType().BaseType?.Name == "NCardGridSelectionScreen")
+        {
+            if (selection.IsNodeReady()) PhoneSelectionCount.Attach(selection);
+            else selection.Connect(Node.SignalName.Ready, Callable.From(() => PhoneSelectionCount.Attach(selection)), (uint)ConnectFlags.OneShot);
+        }
+        if (root is Control rewards && rewards.GetType().Name == "NRewardsScreen")
+        {
+            if (rewards.IsNodeReady()) PhoneRewardTapGuard.LabelSkipRewards(rewards);
+            else rewards.Connect(Node.SignalName.Ready, Callable.From(() => PhoneRewardTapGuard.LabelSkipRewards(rewards)), (uint)ConnectFlags.OneShot);
+        }
+        _choiceConfirm.OnNodeAdded(root);
+        _cardRewardChoice.OnNodeAdded(root);
+        _rewardTapGuard.OnNodeAdded(root);
+        _relicPaging.OnNodeAdded(root);
+        foreach (Node child in root.GetChildren())
+            RescanPortraitSubtree(child);
     }
 
     /// <summary>Called once the real game has started and its settings save is loaded.</summary>
@@ -226,9 +257,27 @@ public sealed partial class PhoneGraphics : Node
             screen.Connect(Node.SignalName.Ready, Callable.From(() => AddRows(screen)), (uint)ConnectFlags.OneShot);
     }
 
+    private static bool _rewardsCloseHooked;
+
+    private static void StopRewardsScreenClose(object? __instance)
+    {
+        try
+        {
+            if (__instance is not Node node || !IsInstanceValid(node)) return;
+            node.SetProcess(false);
+            FieldInfo? fadeField = node.GetType().GetField("_fadeTween", InstAll);
+            if (fadeField?.GetValue(node) is Tween tween && tween.IsValid())
+            {
+                tween.Kill();
+                fadeField.SetValue(node, null);
+            }
+        }
+        catch { }
+    }
+
     /// <summary>
     /// Proven surgical adaptations from Ekyso/StS2-Launcher for standard native landscape:
-    /// 1. Stop fade tween race when NRewardsScreen exits the tree (CardRewardPatches).
+    /// 1. Stop fade tween race when NRewardsScreen closes or exits the tree (CardRewardPatches: AfterOverlayClosed prefix + TreeExiting fallback).
     /// 2. Convert NEarlyAccessDisclaimer fixed 1680x1080 VBox offsets to proportional anchors on wide viewports (EarlyAccessDisclaimerPatches).
     /// 3. Scale NCombatRoom / NMainMenu background containers on taller aspect ratios so no black bars show (CombatBackgroundPatches &amp; MobileLayoutPatches).
     /// </summary>
@@ -237,21 +286,19 @@ public sealed partial class PhoneGraphics : Node
         string? fullName = node.GetType().FullName;
         if (fullName == "MegaCrit.Sts2.Core.Nodes.Screens.NRewardsScreen")
         {
-            node.TreeExiting += () =>
+            if (!_rewardsCloseHooked && HarmonyLib.HostDetour.Apply != null)
             {
+                _rewardsCloseHooked = true;
                 try
                 {
-                    if (!IsInstanceValid(node)) return;
-                    node.SetProcess(false);
-                    FieldInfo? fadeField = node.GetType().GetField("_fadeTween", InstAll);
-                    if (fadeField?.GetValue(node) is Tween tween && tween.IsValid())
-                    {
-                        tween.Kill();
-                        fadeField.SetValue(node, null);
-                    }
+                    MethodInfo? target = node.GetType().GetMethod("AfterOverlayClosed", InstAll);
+                    MethodInfo? prefix = typeof(PhoneGraphics).GetMethod(nameof(StopRewardsScreenClose), BindingFlags.Static | BindingFlags.NonPublic);
+                    if (target != null && prefix != null)
+                        new HarmonyLib.Harmony("steamux.native.rewards_close").Patch(target, prefix: new HarmonyLib.HarmonyMethod(prefix));
                 }
                 catch { }
-            };
+            }
+            node.TreeExiting += () => StopRewardsScreenClose(node);
         }
         else if (fullName == "MegaCrit.Sts2.Core.Nodes.Screens.MainMenu.NEarlyAccessDisclaimer" && node is Control disclaimer)
         {
@@ -398,13 +445,11 @@ public sealed partial class PhoneGraphics : Node
                 {
                     Store(_settings.WithPortraitMode(choice == 1));
                     RefreshOrientationRows();
-                    _hoverTips.Release();
-                    if (!_settings.PortraitMode && PortraitLayout.UseNativeDesktopLandscape)
-                    {
-                        _touchCards.ReleaseLandscapeState();
-                        _touchScroll.ReleaseLandscapeState();
-                    }
                     _portraitLayout.Apply(GetTree(), _settings.PortraitMode);
+                    if (!_settings.PortraitMode && PortraitLayout.UseNativeDesktopLandscape)
+                        ReleaseLandscapeOverrides();
+                    else if (_settings.PortraitMode)
+                        RescanPortraitSubtree(GetTree()?.Root);
                 },
                 out _, out _, out _, subtitle: "Off keeps the game in landscape. On switches to portrait now.");
             index = AddRow(content, template, divider, index, "Set Portrait as Default", () => OffOn,

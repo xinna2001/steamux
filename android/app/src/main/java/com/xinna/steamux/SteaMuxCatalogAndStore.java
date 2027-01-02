@@ -5838,12 +5838,31 @@ public final class SteaMuxCatalogAndStore {
         return formatBytes(sum);
     }
 
+    private List<File> listDepotTempDirs(File root) {
+        List<File> dirs = new ArrayList<>();
+        dirs.add(new File(root, "depot_staging"));
+        dirs.add(new File(root, "dlc_staging"));
+        File[] children = root.listFiles();
+        if (children != null) {
+            for (File child : children) {
+                String nm = child.getName();
+                if (nm.startsWith("depot_rollback_") || nm.startsWith("game_rollback_")) {
+                    dirs.add(child);
+                }
+            }
+        }
+        return dirs;
+    }
+
     public long measureGameFilesBytes(int appId) {
         File root = gameRoot(appId);
-        return dirBytesRecursive(new File(root, "depot"))
+        long sum = dirBytesRecursive(new File(root, "depot"))
                 + dirBytesRecursive(new File(root, "game"))
-                + dirBytesRecursive(new File(root, "dlc_staging"))
                 + dirBytesRecursive(new File(root, "runtime-cache"));
+        for (File tmp : listDepotTempDirs(root)) {
+            sum += dirBytesRecursive(tmp);
+        }
+        return sum;
     }
 
     public long measureModsBytes(int appId) {
@@ -5972,8 +5991,10 @@ public final class SteaMuxCatalogAndStore {
         File root = gameRoot(appId);
         ensureTreeDeletable(new File(root, "depot"), "游戏本体目录");
         ensureTreeDeletable(new File(root, "game"), "游戏目录");
-        ensureTreeDeletable(new File(root, "dlc_staging"), "DLC 暂存目录");
         ensureTreeDeletable(new File(root, "runtime-cache"), "运行缓存目录");
+        for (File tmp : listDepotTempDirs(root)) {
+            ensureTreeDeletable(tmp, "导入暂存与回滚目录");
+        }
     }
 
     public long clearModsVerifiedForUninstall(int appId, boolean verifyAccount, String expectedAccountKey)
@@ -5994,23 +6015,34 @@ public final class SteaMuxCatalogAndStore {
         File root = gameRoot(appId);
         File depot = new File(root, "depot");
         File gameDir = new File(root, "game");
-        File dlcStaging = new File(root, "dlc_staging");
         File rtCache = new File(root, "runtime-cache");
+        List<File> tempDirs = listDepotTempDirs(root);
         ensureTreeDeletableUnchecked(depot, "游戏本体目录");
         ensureTreeDeletableUnchecked(gameDir, "游戏目录");
-        ensureTreeDeletableUnchecked(dlcStaging, "DLC 暂存目录");
         ensureTreeDeletableUnchecked(rtCache, "运行缓存目录");
+        for (File tmp : tempDirs) {
+            ensureTreeDeletableUnchecked(tmp, "导入暂存与回滚目录");
+        }
         long before = measureGameFilesBytes(appId);
         deleteRecursive(depot);
         deleteRecursive(gameDir);
-        deleteRecursive(dlcStaging);
         deleteRecursive(rtCache);
+        for (File tmp : tempDirs) {
+            deleteRecursive(tmp);
+        }
         File dlcManifest = new File(root, MERGED_DLC_MANIFEST_NAME);
         if (dlcManifest.exists() && !dlcManifest.delete()) {
             throw new IllegalStateException("DLC 合并清单受只读保护，无法删除");
         }
         long after = measureGameFilesBytes(appId);
-        if (depot.exists() || gameDir.exists() || dlcStaging.exists() || rtCache.exists() || after > 0L) {
+        boolean tempStillExists = false;
+        for (File tmp : listDepotTempDirs(root)) {
+            if (tmp.exists()) {
+                tempStillExists = true;
+                break;
+            }
+        }
+        if (depot.exists() || gameDir.exists() || rtCache.exists() || tempStillExists || after > 0L) {
             throw new IllegalStateException("游戏本体文件受系统保护，未能完全删除");
         }
         verifiedAppFingerprintMap.remove(appId);

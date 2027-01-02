@@ -66,7 +66,7 @@ internal sealed class PhoneChoiceConfirm
 
     private readonly Dictionary<ulong, ScreenState> _screens = new();
     private readonly Dictionary<ulong, Callable> _wired = new();
-    private readonly HashSet<ulong> _wiredSlots = new();
+    private readonly Dictionary<ulong, (ulong HitboxId, Callable Handler)> _wiredSlots = new();
     private readonly Type? _cardHolderType;
     private readonly Type? _clickableType;
     private readonly Type? _merchantSlotType;
@@ -143,7 +143,7 @@ internal sealed class PhoneChoiceConfirm
 
     public void OnNodeAdded(Node node)
     {
-        if (_failed) return;
+        if (!PhoneGraphics.UsePhoneTouchOverrides || _failed) return;
         string? name = node.GetType().FullName;
         Kind? kind = name switch
         {
@@ -198,6 +198,7 @@ internal sealed class PhoneChoiceConfirm
     /// <summary>Every press, before the game's controls see it: a shop press that lands on no slot or Buy button lets the selection go.</summary>
     public void OnWindowInput(InputEvent input)
     {
+        if (!PhoneGraphics.UsePhoneTouchOverrides) return;
         Vector2? windowPos = input switch
         {
             InputEventScreenTouch { Pressed: true } touch => touch.Position,
@@ -219,7 +220,7 @@ internal sealed class PhoneChoiceConfirm
 
     public void OnProcessFrame()
     {
-        if (_failed) return;
+        if (!PhoneGraphics.UsePhoneTouchOverrides || _failed) return;
         try
         {
             if (_pressSeen && !_slotPressed) ClearSlot();
@@ -356,7 +357,7 @@ internal sealed class PhoneChoiceConfirm
 
     private void OnItemPressed(ulong screenId, ulong itemId, InputEvent e)
     {
-        if (_failed || e is not InputEventMouseButton { ButtonIndex: MouseButton.Left, Pressed: true } ||
+        if (!PhoneGraphics.UsePhoneTouchOverrides || _failed || e is not InputEventMouseButton { ButtonIndex: MouseButton.Left, Pressed: true } ||
             e.Device != InputEvent.DeviceIdEmulation) return;
         if (!_screens.TryGetValue(screenId, out ScreenState? state) || state.Taken) return;
         if (GodotObject.InstanceFromId(screenId) is not Control screen || !GodotObject.IsInstanceValid(screen)) return;
@@ -673,7 +674,7 @@ internal sealed class PhoneChoiceConfirm
     /// </summary>
     private void OnGridHolderPressed(ulong screenId, Control holder)
     {
-        if (_failed || GodotObject.InstanceFromId(screenId) is not Control screen || !GodotObject.IsInstanceValid(screen)) return;
+        if (!PhoneGraphics.UsePhoneTouchOverrides || _failed || GodotObject.InstanceFromId(screenId) is not Control screen || !GodotObject.IsInstanceValid(screen)) return;
         try
         {
             Type type = screen.GetType();
@@ -697,16 +698,76 @@ internal sealed class PhoneChoiceConfirm
 
     private void WireSlot(Control slot)
     {
-        if (_failed || !GodotObject.IsInstanceValid(slot) || slot.GetNodeOrNull<Control>("%Hitbox") is not { } hitbox) return;
+        if (!PhoneGraphics.UsePhoneTouchOverrides || _failed || !GodotObject.IsInstanceValid(slot) || slot.GetNodeOrNull<Control>("%Hitbox") is not { } hitbox) return;
         ulong slotId = slot.GetInstanceId();
-        if (!_wiredSlots.Add(slotId)) return;
-        hitbox.Connect("MousePressed", Callable.From((InputEvent e) => OnSlotPressed(slotId, e)));
+        if (_wiredSlots.ContainsKey(slotId)) return;
+        ulong hitboxId = hitbox.GetInstanceId();
+        Callable onPressed = Callable.From((InputEvent e) => OnSlotPressed(slotId, e));
+        if (hitbox.Connect("MousePressed", onPressed) != Error.Ok) return;
+        _wiredSlots[slotId] = (hitboxId, onPressed);
         slot.TreeExiting += () => _wiredSlots.Remove(slotId);
+    }
+
+    public void ReleaseLandscapeState()
+    {
+        ClearSlot();
+        _pressSeen = _slotPressed = false;
+
+        foreach ((ulong slotId, (ulong hitboxId, Callable onPressed)) in _wiredSlots)
+        {
+            if (GodotObject.InstanceFromId(hitboxId) is Control hb && GodotObject.IsInstanceValid(hb) &&
+                hb.IsConnected("MousePressed", onPressed))
+            {
+                hb.Disconnect("MousePressed", onPressed);
+            }
+            if (GodotObject.InstanceFromId(slotId) is Control slot && GodotObject.IsInstanceValid(slot))
+            {
+                _ignoreMouseRelease?.SetValue(slot, false);
+                PhoneTouchStyle.RemoveOutline(slot.GetNodeOrNull<Control>("%Hitbox"));
+            }
+        }
+        _wiredSlots.Clear();
+
+        foreach ((ulong targetId, Callable handler) in _wired)
+        {
+            if (GodotObject.InstanceFromId(targetId) is Control ctrl && GodotObject.IsInstanceValid(ctrl))
+            {
+                if (ctrl.IsConnected("MousePressed", handler))
+                    ctrl.Disconnect("MousePressed", handler);
+                if (ctrl.IsConnected("HolderPressed", handler))
+                    ctrl.Disconnect("HolderPressed", handler);
+            }
+        }
+        _wired.Clear();
+
+        foreach ((ulong screenId, ScreenState state) in _screens)
+        {
+            ClearSelection(state);
+            if (state.Choose is { } choose && GodotObject.IsInstanceValid(choose))
+            {
+                choose.GetParent()?.RemoveChild(choose);
+                choose.QueueFree();
+                state.Choose = null;
+            }
+            if (state.MovedSkip && state.TreasureProceed is { } proceed && GodotObject.IsInstanceValid(proceed))
+            {
+                PortraitBetweenLayout.RestoreProceedButtonLandscape(proceed);
+                state.MovedSkip = false;
+            }
+            if (GodotObject.InstanceFromId(screenId) is Control screen && GodotObject.IsInstanceValid(screen) && state.Kind != Kind.Grid)
+            {
+                if (state.Home != Vector2.Zero && screen.GetNodeOrNull<Control>("SkipButton") is { } skip && GodotObject.IsInstanceValid(skip))
+                    CentreAt(skip, state.Home, ButtonSize(skip));
+                foreach (Control item in Items(screen, state.Kind))
+                    PhoneTouchStyle.RemoveOutline(item);
+            }
+        }
+        _screens.Clear();
     }
 
     private void OnSlotPressed(ulong slotId, InputEvent e)
     {
-        if (_failed || e is not InputEventMouseButton { ButtonIndex: MouseButton.Left, Pressed: true } ||
+        if (!PhoneGraphics.UsePhoneTouchOverrides || _failed || e is not InputEventMouseButton { ButtonIndex: MouseButton.Left, Pressed: true } ||
             e.Device != InputEvent.DeviceIdEmulation) return;
         if (GodotObject.InstanceFromId(slotId) is not Control slot || !GodotObject.IsInstanceValid(slot)) return;
         try
@@ -920,7 +981,7 @@ internal sealed class PhoneChoiceConfirm
     {
         float bottom = inventory.GetNodeOrNull<Control>("%BlitzSelectionText") is { } count && count.IsVisibleInTree()
             ? count.GetGlobalRect().End.Y : 0f;
-        foreach (ulong id in _wiredSlots)
+        foreach (ulong id in _wiredSlots.Keys)
         {
             if (GodotObject.InstanceFromId(id) is not Control item || !item.IsVisibleInTree() || !inventory.IsAncestorOf(item)) continue;
             bottom = Math.Max(bottom, (item.GetNodeOrNull<Control>("%Hitbox") ?? item).GetGlobalRect().End.Y);

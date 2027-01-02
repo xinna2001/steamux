@@ -2823,6 +2823,9 @@ public class AndroidFullRegressionRunner {
                 extract_cs_member("public void EnsureIsolatedFolders(uint appId)"),
                 extract_cs_member("public void ApplyBackupPolicyForGame(uint appId)"),
                 extract_cs_member("public (long GameBytes, long ModBytes, long SaveBytes) MeasureAppStorageBytes(uint appId, string? targetAccountKey = null)"),
+                extract_cs_member("public static void EnsureDirectoryWritablePreflight(string dirPath, string label)"),
+                extract_cs_member("public static void EnsureTreeDeletablePreflight(string path, string label)"),
+                extract_cs_member("public void PreflightUninstall(uint appId, bool alsoClearMods, bool alsoDeleteSaves = false, string? expectedAccountKey = null)"),
                 extract_cs_member("public long UninstallGameFilesKeepSaves(uint appId)"),
                 extract_cs_member("public (int RemovedMods, long FreedBytes) ClearAllMods(uint appId)"),
                 extract_cs_member("public long DeleteLocalSavesForAccountVerified(uint appId, string expectedAccountKey)"),
@@ -4148,7 +4151,7 @@ class Launcher {
     double _hallDownloadFraction;
     bool _hallDownloadCanPause = true, _hallSpireRollbackAvailable;
     string _hallDownloadTitle = "", _hallDownloadDetail = "", LauncherFolder = "launcher", NoGame = "no game", Damaged = "mount failed", Reopen = "reopen", HallAccountKey = "test";
-    string? _noGameReason, _tourSandboxUserRoot = null, HallAccountName = "test_acct";
+    string? _noGameReason, _tourSandboxUserRoot = null, HallAccountName = "test_acct", ActiveAccountId = "76561198000000001";
     bool _modsPrepared, _gameStarted = false;
     public Ui? _hall = new(); public Ui _view = new(), _warmup = new(), MultiGames = new();
     Ui _install = new(), _login = new();

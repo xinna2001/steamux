@@ -68,16 +68,23 @@ internal sealed class PhoneRewardTapGuard
 
     public void OnNodeAdded(Node node)
     {
-        if (_failed || node.GetType().FullName != ScreenTypeName) return;
+        if (!PhoneGraphics.UsePhoneTouchOverrides || _failed || node.GetType().FullName != ScreenTypeName) return;
         ulong id = node.GetInstanceId();
         if (_screens.ContainsKey(id)) return;
         _screens[id] = new ScreenState();
         node.TreeExiting += () => _screens.Remove(id);
     }
 
+    public void ReleaseLandscapeState()
+    {
+        foreach (ScreenState state in _screens.Values)
+            Unblock(state);
+        _screens.Clear();
+    }
+
     public void OnProcessFrame()
     {
-        if (_failed || _screens.Count == 0) return;
+        if (!PhoneGraphics.UsePhoneTouchOverrides || _failed || _screens.Count == 0) return;
         try
         {
             List<ulong>? dead = null;

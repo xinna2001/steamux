@@ -314,7 +314,7 @@ public static class LauncherPreview
             await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
 
         int stopControls = CountStopControls(view.PageContent);
-        Button? target = FindButtonByText(view.PageContent, SettingsScreen.LowerIdleButton);
+        Button? target = FindButtonByText(view.PageContent, SettingsScreen.ScreenFitOptions[0]);
         int before = view.ScrollPosition;
         if (target == null)
         {

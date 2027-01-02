@@ -307,29 +307,49 @@ public partial class Launcher
         return MultiGames.ReadInstalledMeta(appId)?.VersionLabel ?? "已就绪";
     }
 
-    internal (string CurrentBranch, string BetaSubtitle, string StableSubtitle) HallReadSpireBranchHints()
+    internal (string CurrentBranch, string? BetaBadge, string? StableBadge, string BetaSubtitle, string StableSubtitle) HallReadSpireBranchHints()
     {
         var inst = InstalledBuild.Read(ActiveGameFolder);
         var seen = SteamBuildsSeen.Read(ActiveLauncherFolder);
         string current = inst?.Branch ?? "";
+        string stagedPath = ActiveGameFolder.TrimEnd(System.IO.Path.DirectorySeparatorChar) + ".staging";
+        var stagedPending = new GameInstaller(stagedPath, GameProfile.Known, () => 0, _ => { }).Pending;
 
-        static string DescribeBranch(BranchBuild? build, InstalledBuild? installed, string branchKey, string baseDesc)
+        static string DescribeBranch(BranchBuild? build, InstalledBuild? installed, PendingGameDownload? pendingStage, string branchKey, string baseDesc)
         {
+            string pendingNote = pendingStage != null && pendingStage.Branch == branchKey &&
+                                 (build == null || pendingStage.Manifest == build.ManifestId)
+                ? " · 含待续传进度"
+                : "";
             if (build is not { BuildId: > 0 })
                 return installed != null && installed.Branch == branchKey && installed.Version.Length > 0
-                    ? $"v{installed.Version} · {baseDesc}"
-                    : baseDesc;
+                    ? $"当前 v{installed.Version} · {baseDesc}{pendingNote}"
+                    : baseDesc + pendingNote;
             if (installed != null && installed.Branch == branchKey && installed.Manifest == build.ManifestId && installed.Version.Length > 0)
-                return $"v{installed.Version} · {baseDesc}";
+                return $"当前 v{installed.Version} · {baseDesc}{pendingNote}";
             if (GameProfile.ForManifest(build.ManifestId) is { } prof)
-                return $"v{prof.Version} · {baseDesc}";
-            return $"Build #{build.BuildId.ToString(CultureInfo.InvariantCulture)} · {baseDesc}";
+                return $"v{prof.Version} · {baseDesc}{pendingNote}";
+            return $"Build #{build.BuildId.ToString(CultureInfo.InvariantCulture)} · {baseDesc}{pendingNote}";
+        }
+
+        static string? BadgeFor(string branchKey, string currentBranch, InstalledBuild? installed, BranchBuild? branchSeen, BranchBuild? otherSeen)
+        {
+            if (currentBranch == branchKey)
+            {
+                bool hasNewer = installed != null && branchSeen is { BuildId: > 0 } && branchSeen.ManifestId != installed.Manifest;
+                return hasNewer ? "当前 · 有更新" : "当前已装";
+            }
+            if (branchSeen is { BuildId: > 0 } && otherSeen is { BuildId: > 0 } && branchSeen.BuildId > otherSeen.BuildId)
+                return "较新构建";
+            return null;
         }
 
         return (
             current,
-            DescribeBranch(seen?.Beta, inst, GameInstaller.BetaBranch, "Steam 官方公开测试分支"),
-            DescribeBranch(seen?.Normal, inst, GameInstaller.NormalBranch, "Steam 默认稳定分支"));
+            BadgeFor(GameInstaller.BetaBranch, current, inst, seen?.Beta, seen?.Normal),
+            BadgeFor(GameInstaller.NormalBranch, current, inst, seen?.Normal, seen?.Beta),
+            DescribeBranch(seen?.Beta, inst, stagedPending, GameInstaller.BetaBranch, "Steam 官方公开测试分支"),
+            DescribeBranch(seen?.Normal, inst, stagedPending, GameInstaller.NormalBranch, "Steam 默认稳定分支"));
     }
 
     internal SteaMuxMergedDlcSummary HallReadMergedDlcs(uint appId) =>
@@ -697,6 +717,55 @@ public partial class Launcher
         });
     }
 
+    private static void EnsureSpirePathWritableOrDeletable(string path, string label, bool directoryOnly = false)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return;
+        string full = System.IO.Path.GetFullPath(path.TrimEnd(System.IO.Path.DirectorySeparatorChar));
+        if (directoryOnly)
+        {
+            string probe = full;
+            while (!System.IO.Directory.Exists(probe))
+            {
+                string? parent = System.IO.Path.GetDirectoryName(probe);
+                if (string.IsNullOrEmpty(parent) || string.Equals(parent, probe, StringComparison.Ordinal)) break;
+                probe = parent;
+            }
+            if (!System.IO.Directory.Exists(probe)) return;
+            if ((new System.IO.DirectoryInfo(probe).Attributes & System.IO.FileAttributes.ReadOnly) != 0)
+                throw new UnauthorizedAccessException($"{label}受只读保护，无法写入。");
+            if (!OperatingSystem.IsWindows())
+            {
+                const System.IO.UnixFileMode need = System.IO.UnixFileMode.UserWrite | System.IO.UnixFileMode.UserExecute;
+                if ((System.IO.File.GetUnixFileMode(probe) & need) != need)
+                    throw new UnauthorizedAccessException($"{label}受只读保护，无法写入。");
+            }
+            return;
+        }
+        var fi = new System.IO.FileInfo(full);
+        bool isLink = fi.LinkTarget != null || new System.IO.DirectoryInfo(full).LinkTarget != null;
+        bool isFile = !isLink && System.IO.File.Exists(full);
+        bool isDir = !isLink && System.IO.Directory.Exists(full);
+        if (!isLink && !isFile && !isDir) return;
+        if (System.IO.Path.GetDirectoryName(full) is { Length: > 0 } parentDir && System.IO.Directory.Exists(parentDir))
+            EnsureSpirePathWritableOrDeletable(parentDir, label, directoryOnly: true);
+        if (isFile)
+        {
+            if ((fi.Attributes & System.IO.FileAttributes.ReadOnly) != 0)
+                throw new UnauthorizedAccessException($"{label}受只读保护，无法删除。");
+            return;
+        }
+        if (!isDir) return;
+        EnsureSpirePathWritableOrDeletable(full, label, directoryOnly: true);
+        foreach (string child in System.IO.Directory.EnumerateFileSystemEntries(full))
+        {
+            if (new System.IO.DirectoryInfo(child).LinkTarget == null && System.IO.Directory.Exists(child))
+                EnsureSpirePathWritableOrDeletable(child, label);
+            else if (new System.IO.FileInfo(child) is { LinkTarget: null } cf && System.IO.File.Exists(child) &&
+                     (cf.Attributes & System.IO.FileAttributes.ReadOnly) != 0)
+                throw new UnauthorizedAccessException($"{label}受只读保护，无法删除。");
+        }
+    }
+
     private static long StrictDirBytes(string path)
     {
         if (!System.IO.Directory.Exists(path)) return 0;
@@ -1031,8 +1100,7 @@ public partial class Launcher
 
                 totalFreed = await Task.Run(() =>
                 {
-                    if (alsoClearMods && MultiGames.IsModRecoveryPending(appId))
-                        throw new System.IO.IOException(SteaMuxMultiGameManager.ModRecoveryPendingMessage);
+                    MultiGames.PreflightUninstall(appId, alsoClearMods, alsoDeleteSaves, confirmedSaveAccountKey);
                     if (alsoDeleteSaves)
                     {
                         var liveInWorker = HallResolveSaveDeleteTarget(appId);
@@ -1090,6 +1158,27 @@ public partial class Launcher
                            + StrictDirBytes(gameDir + ".staging")
                            + StrictDirBytes(gameDir + ".rollback")
                            + StrictDirBytes(gameDir + GameInstaller.CheckSuffix);
+
+                    // Preflight ALL game, staging, rollback, record, mod-input, and published-mod targets BEFORE deleting a single file!
+                    foreach (string target in new[]
+                    {
+                        gameDir,
+                        gameDir + ".staging",
+                        gameDir + ".rollback",
+                        gameDir + GameInstaller.CheckSuffix,
+                        gameDir + ".staging" + GameInstaller.RecordSuffix,
+                        gameDir + GameInstaller.RecordSuffix,
+                    })
+                    {
+                        EnsureSpirePathWritableOrDeletable(target, "游戏本体或暂存目录");
+                    }
+                    if (alsoClearMods)
+                    {
+                        EnsureSpirePathWritableOrDeletable(launcherFolder, "启动器配置目录", directoryOnly: true);
+                        EnsureSpirePathWritableOrDeletable(inputs, "模组输入目录");
+                        EnsureSpirePathWritableOrDeletable(System.IO.Path.Combine(userRoot, "mods"), "已发布模组目录");
+                    }
+
                     if (isLiveInstaller)
                         _installer.Delete();
                     else if (System.IO.Directory.Exists(gameDir))
@@ -1305,6 +1394,14 @@ public partial class Launcher
     private async Task HallSwitchSpireBranchAsync(string branch)
     {
         if (_hallOp != null || _hallDownloadingAppId != null) return;
+        string? pinnedAccount = ActiveAccountId;
+        if (string.IsNullOrEmpty(pinnedAccount) || !pinnedAccount.All(char.IsAsciiDigit) ||
+            (_login != null && (HallSteamPersistenceState == SteamAuthPersistenceState.TemporarilyLocked || _login.HasUnreadableCredentials)))
+        {
+            RefreshHall("切换版本已中止：当前尚未核实登录的 Steam 账号数字 ID，请先完成账号验证以保护本机存档。", isError: true);
+            return;
+        }
+
         using (var backupCts = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token))
         {
             _hallOp = backupCts;
@@ -1314,12 +1411,19 @@ public partial class Launcher
                 await Task.Run(() =>
                 {
                     backupCts.Token.ThrowIfCancellationRequested();
+                    if (!string.Equals(ActiveAccountId, pinnedAccount, StringComparison.Ordinal))
+                        throw new System.IO.IOException("当前登录账号已变更，已中止切换以保护存档。");
                     CreatePreUpdateBackupFailClosed(2868840);
+                    backupCts.Token.ThrowIfCancellationRequested();
+                    if (!string.Equals(ActiveAccountId, pinnedAccount, StringComparison.Ordinal))
+                        throw new System.IO.IOException("当前登录账号已变更，已中止切换以保护存档。");
                 }, backupCts.Token);
+                backupCts.Token.ThrowIfCancellationRequested();
             }
             catch (OperationCanceledException)
             {
                 _hall?.SetBusyOverlay(null);
+                RefreshHall("已取消版本切换（原版本与本机存档保持不变）", isError: false);
                 return;
             }
             catch (Exception error)
@@ -1334,7 +1438,12 @@ public partial class Launcher
             }
         }
         _hall?.SetBusyOverlay(null);
-        string? err = await HallRunDownloadSpire2Async(autoEnterAfter: false, forceBranch: branch, quietSuccess: false);
+        if (_stop.IsCancellationRequested || !string.Equals(ActiveAccountId, pinnedAccount, StringComparison.Ordinal))
+        {
+            RefreshHall("切换版本已中止：当前账号状态已变更，原版本与本机存档保持不变。", isError: true);
+            return;
+        }
+        string? err = await HallRunDownloadSpire2Async(autoEnterAfter: false, forceBranch: branch, quietSuccess: false, expectedAccountId: pinnedAccount);
         if (err == null && _view.Step != SetupStep.Reopen)
             InvalidateHallDiskCaches();
     }
@@ -1571,7 +1680,7 @@ public partial class Launcher
 
     /// <summary>Runs Spire 2 (2868840) Steam depot download + ASTC texture conversion with in-place button progress (Screen 05).</summary>
     internal async Task<string?> HallRunDownloadSpire2Async(bool autoEnterAfter, string? forceBranch = null, bool quietSuccess = false,
-        bool allowInPlaceOverwriteWhenLowSpace = false, string? modWarning = null)
+        bool allowInPlaceOverwriteWhenLowSpace = false, string? modWarning = null, string? expectedAccountId = null)
     {
         if (_hallDownloadingAppId != null || _hallOp != null) return "当前已有下载任务进行中";
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
@@ -1601,18 +1710,17 @@ public partial class Launcher
         {
             await _login.ConnectAndVerifyAsync(cts.Token);
             SyncHallAccountContext(clearTransientCaches: false);
+            if (!string.IsNullOrEmpty(expectedAccountId) &&
+                !string.Equals(ActiveAccountId, expectedAccountId, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException("已登录 Steam 账号与切换前备份账号不一致，已中止下载以保护存档。");
+            }
             UpdateInlineProgress(0.03, "正在读取仓库清单", "正在获取《杀戮尖塔 2》最新构建...");
 
             GameVersionCheck chosenCheck;
-            if (_installer.Pending is { } pending &&
-                (forceBranch == null || string.Equals(pending.Branch, forceBranch, StringComparison.OrdinalIgnoreCase)))
+            if (_installer.Pending is { } pending && forceBranch == null)
             {
                 chosenCheck = _installer.CheckPending(pending);
-            }
-            else if (hadInstalledPlayableGame && stagedInstaller.Pending is { } stagedPending &&
-                     (forceBranch == null || string.Equals(stagedPending.Branch, forceBranch, StringComparison.OrdinalIgnoreCase)))
-            {
-                chosenCheck = stagedInstaller.CheckPending(stagedPending);
             }
             else
             {
@@ -1622,7 +1730,39 @@ public partial class Launcher
                 var candidate = forceBranch is { Length: > 0 }
                     ? builds.For(forceBranch)
                     : (builds.For(branch) ?? builds.Normal ?? builds.Beta);
-                chosenCheck = _installer.Check(candidate);
+                if (candidate == null)
+                    throw new InvalidOperationException("当前所选 Steam 分支暂无可用构建。");
+
+                if (hadInstalledPlayableGame && stagedInstaller.Pending is { } stagedPending)
+                {
+                    if (stagedPending.Manifest == candidate.ManifestId &&
+                        string.Equals(stagedPending.Branch, candidate.Branch, StringComparison.OrdinalIgnoreCase))
+                    {
+                        chosenCheck = stagedInstaller.CheckPending(stagedPending);
+                    }
+                    else
+                    {
+                        stagedInstaller.Delete();
+                        chosenCheck = _installer.Check(candidate);
+                    }
+                }
+                else if (!hadInstalledPlayableGame && _installer.Pending is { } livePending)
+                {
+                    if (livePending.Manifest == candidate.ManifestId &&
+                        string.Equals(livePending.Branch, candidate.Branch, StringComparison.OrdinalIgnoreCase))
+                    {
+                        chosenCheck = _installer.CheckPending(livePending);
+                    }
+                    else
+                    {
+                        _installer.Delete();
+                        chosenCheck = _installer.Check(candidate);
+                    }
+                }
+                else
+                {
+                    chosenCheck = _installer.Check(candidate);
+                }
                 if (chosenCheck.Problem != GameVersionProblem.None)
                     throw new InvalidOperationException("当前所选 Steam 分支暂无可用构建。");
             }
@@ -3561,16 +3701,18 @@ public partial class Launcher
                 throw new System.IO.IOException("无法写入 Mod 配置备份快照。");
 
             string? account = ActiveAccountId;
-            if (!string.IsNullOrEmpty(account) && account.All(char.IsAsciiDigit))
+            if (string.IsNullOrEmpty(account) || !account.All(char.IsAsciiDigit))
+                throw new System.IO.IOException("当前无法核实已登录 Steam 账号的数字 ID，无法创建切换前存档备份。");
+
+            string accountSavesDir = System.IO.Path.Combine(userRoot, "steam", account);
+            if (SaveBackupStore.EnumerateRegularFiles(accountSavesDir).Any())
             {
-                string accountSavesDir = System.IO.Path.Combine(userRoot, "steam", account);
-                if (SaveBackupStore.EnumerateRegularFiles(accountSavesDir).Any())
-                {
-                    string? backupId = new SaveBackupStore(userRoot).CreateSafetyBackup(account, DateTime.UtcNow, "-before-import");
-                    if (string.IsNullOrEmpty(backupId))
-                        throw new System.IO.IOException("无法创建本机存档备份。");
-                }
+                string? backupId = new SaveBackupStore(userRoot).CreateSafetyBackup(account, DateTime.UtcNow, "-before-import");
+                if (string.IsNullOrEmpty(backupId))
+                    throw new System.IO.IOException("无法创建本机存档备份。");
             }
+            if (!string.Equals(ActiveAccountId, account, StringComparison.Ordinal))
+                throw new System.IO.IOException("备份期间登录账号发生变化，已中止后续操作以保护存档。");
             return;
         }
 

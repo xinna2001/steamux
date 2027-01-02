@@ -36,7 +36,7 @@ public static class SettingsScreen
         $"Lowers frame rate when this {device} gets warm";
 
     public const string DisplayFooter =
-        "You can also switch Portrait Mode, Screen Fit, and Haptics live in-game under Settings > Graphics.";
+        "You can also switch Portrait Mode and Screen Fit live in-game under Settings > Graphics.";
 
     public static string ScreenFitHelp(PhoneGraphicsSettings settings) =>
         settings.StartInPortrait

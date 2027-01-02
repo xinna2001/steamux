@@ -1911,8 +1911,11 @@ public sealed partial class SteaMuxHall : Control
         metaCol.AddChild(MakeLabel(game.TitleZh, 54, InkPrimary, bold: true, wrap: true));
 
         var mergedDlcs = _launcher.HallReadMergedDlcs(game.AppId);
-        string subLine = installed && mergedDlcs.MergedDlcCount > 0
-            ? $"{game.TitleEn}  ·  已自动合并 {mergedDlcs.MergedDlcCount} 个 DLC"
+        string verLabel = installed ? _launcher.HallInstalledVersionLabel(game.AppId) : "";
+        string subLine = installed
+            ? (mergedDlcs.MergedDlcCount > 0
+                ? $"{game.TitleEn}  ·  {verLabel}  ·  已自动合并 {mergedDlcs.MergedDlcCount} 个 DLC"
+                : $"{game.TitleEn}  ·  {verLabel}")
             : game.TitleEn;
         metaCol.AddChild(MakeLabel(subLine, 32, InkSecondary, wrap: true));
 
@@ -3997,7 +4000,7 @@ public sealed partial class SteaMuxHall : Control
     public void OpenSpireBranchSelectSheet(bool switchingInstalled = false)
     {
         CloseSheet();
-        var (currentBranch, betaSub, stableSub) = _launcher.HallReadSpireBranchHints();
+        var (currentBranch, betaBadge, stableBadge, betaSub, stableSub) = _launcher.HallReadSpireBranchHints();
         var spire = SteaMuxCatalog.Find(2868840);
         string selectedBranch = switchingInstalled && currentBranch == STS2Mobile.Launcher.GameInstaller.BetaBranch
             ? STS2Mobile.Launcher.GameInstaller.NormalBranch
@@ -4088,10 +4091,8 @@ public sealed partial class SteaMuxHall : Control
             return tapWrap;
         }
 
-        string? betaBadge = switchingInstalled && currentBranch == STS2Mobile.Launcher.GameInstaller.BetaBranch ? "当前 · 最新" : "最新";
-        string? stableBadge = switchingInstalled && currentBranch == STS2Mobile.Launcher.GameInstaller.NormalBranch ? "当前" : null;
-        optionsCol.AddChild(BuildBranchOption(STS2Mobile.Launcher.GameInstaller.BetaBranch, "Beta 测试版", betaBadge, badgeEmerald: true, betaSub));
-        optionsCol.AddChild(BuildBranchOption(STS2Mobile.Launcher.GameInstaller.NormalBranch, "正式版", stableBadge, badgeEmerald: false, stableSub));
+        optionsCol.AddChild(BuildBranchOption(STS2Mobile.Launcher.GameInstaller.BetaBranch, "Beta 测试版", betaBadge, badgeEmerald: betaBadge != null, betaSub));
+        optionsCol.AddChild(BuildBranchOption(STS2Mobile.Launcher.GameInstaller.NormalBranch, "正式版", stableBadge, badgeEmerald: currentBranch == STS2Mobile.Launcher.GameInstaller.NormalBranch, stableSub));
         foreach (var sync in syncers) sync();
         _sheetContent.AddChild(optionsCol);
 

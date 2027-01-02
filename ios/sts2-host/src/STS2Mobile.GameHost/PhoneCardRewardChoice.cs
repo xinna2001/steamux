@@ -84,6 +84,7 @@ internal sealed class PhoneCardRewardChoice
 
     public void OnNodeAdded(Node node)
     {
+        if (!PhoneGraphics.UsePhoneTouchOverrides) return;
         if (_failed || node is not Control screen || node.GetType().FullName != ScreenTypeName) return;
         ulong id = screen.GetInstanceId();
         if (_screens.ContainsKey(id)) return;
@@ -104,10 +105,38 @@ internal sealed class PhoneCardRewardChoice
         {
             screen.Connect(Node.SignalName.Ready, Callable.From(() =>
             {
-                if (!_failed && GodotObject.IsInstanceValid(screen) && screen.IsInsideTree())
+                if (!_failed && PhoneGraphics.UsePhoneTouchOverrides && GodotObject.IsInstanceValid(screen) && screen.IsInsideTree())
                     TryEnsureChooseButton(screen, state);
             }), (uint)GodotObject.ConnectFlags.OneShot);
         }
+    }
+
+    public void ReleaseLandscapeState()
+    {
+        foreach ((ulong hitboxId, Callable onPressed) in _wiredHitboxes)
+        {
+            if (GodotObject.InstanceFromId(hitboxId) is Control hitbox && GodotObject.IsInstanceValid(hitbox))
+            {
+                if (hitbox.IsConnected("MousePressed", onPressed))
+                    hitbox.Disconnect("MousePressed", onPressed);
+                PhoneTouchStyle.RemoveOutline(hitbox.GetParent());
+            }
+        }
+        _wiredHitboxes.Clear();
+
+        foreach ((ulong screenId, ScreenState state) in _screens)
+        {
+            ClearSelection(state);
+            if (GodotObject.InstanceFromId(screenId) is Control screen && GodotObject.IsInstanceValid(screen))
+                ClearRowOutlines(screen);
+            if (state.Choose is { } choose && GodotObject.IsInstanceValid(choose))
+            {
+                choose.GetParent()?.RemoveChild(choose);
+                choose.QueueFree();
+                state.Choose = null;
+            }
+        }
+        _screens.Clear();
     }
 
     private void TryEnsureChooseButton(Control screen, ScreenState state)
@@ -125,7 +154,7 @@ internal sealed class PhoneCardRewardChoice
 
     public void OnWindowInput(InputEvent input)
     {
-        if (_failed || _screens.Count == 0) return;
+        if (!PhoneGraphics.UsePhoneTouchOverrides || _failed || _screens.Count == 0) return;
         if (input.Device != InputEvent.DeviceIdEmulation &&
             (input is InputEventMouseButton || input is InputEventMouseMotion motion && motion.Relative != Vector2.Zero))
         {
@@ -158,7 +187,7 @@ internal sealed class PhoneCardRewardChoice
 
     public void OnProcessFrame()
     {
-        if (_failed || _screens.Count == 0) return;
+        if (!PhoneGraphics.UsePhoneTouchOverrides || _failed || _screens.Count == 0) return;
         try
         {
             List<ulong>? dead = null;
@@ -294,6 +323,7 @@ internal sealed class PhoneCardRewardChoice
 
     private void OnCardPressed(ulong screenId, Control row, ulong holderId, InputEvent e)
     {
+        if (!PhoneGraphics.UsePhoneTouchOverrides) return;
         if (e is not InputEventMouseButton { ButtonIndex: MouseButton.Left, Pressed: true } ||
             e.Device != InputEvent.DeviceIdEmulation || !GodotObject.IsInstanceValid(row)) return;
         if (GodotObject.InstanceFromId(holderId) is not Control pressedHolder || !GodotObject.IsInstanceValid(pressedHolder)) return;
