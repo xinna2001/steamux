@@ -102,7 +102,7 @@ public static class LauncherPreview
                 view.ShowMods([new("QuickRestart", "Quick Restart", "Prepared for this launch", HasCode: true)], true, pending: false, fromWorkshop: true,
                     lastStartStopped: "The last start with mods stopped before the main menu while loading Quick Restart.",
                     lastStartRefused: "Refused connections outside Steam and Mega Crit: telemetry.example.",
-                    signInNote: ModSignIn.NoPasscodeFor(device));
+                    signInNote: null);
                 break;
             case "mods-refused":
                 view.ShowMods([new("QuickRestart", "Quick Restart", "The manifest could not be read. Import its zip again.", true)], true, pending: false,
@@ -178,7 +178,7 @@ public static class LauncherPreview
                 view.ShowBackupDetail(PreviewBackups[3]);
                 break;
             case "account":
-                view.ShowAccount("player_one", lockToken: true, tokenLocked: true);
+                view.ShowAccount("player_one");
                 break;
             case "settings":
                 view.ShowSettings(LauncherAppearanceMode.System, PhoneGraphicsSettings.Default, appliedFactor: PhoneGraphicsSettings.Default.ResolutionFactor);

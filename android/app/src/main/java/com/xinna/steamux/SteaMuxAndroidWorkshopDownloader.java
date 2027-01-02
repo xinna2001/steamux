@@ -1082,7 +1082,7 @@ public final class SteaMuxAndroidWorkshopDownloader {
                     conn = (HttpURLConnection) new URL(sb.toString()).openConnection();
                     conn.setConnectTimeout(8000);
                     conn.setReadTimeout(10000);
-                    conn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.4");
+                    conn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.5");
                     if (conn.getResponseCode() == 200) {
                         List<ResolvedItemMeta> parsed = parseWebApiDetailsResponse(readUtf8(conn.getInputStream()), appId);
                         if (!parsed.isEmpty()) return parsed;

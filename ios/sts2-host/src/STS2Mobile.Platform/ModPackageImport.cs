@@ -12,8 +12,8 @@ public static class ModPackageImport
     /// <summary>The name a mod's pack is stored under once it is prepared for mounting, beside the mod's own files.</summary>
     public const string PreparedPack = "prepared.pck";
 
-    /// <summary>What the player is told before mods with code are added: they run with the app's access, as on a desktop, what each
-    /// one's assemblies reach, and which Face ID prompts can only come from a mod.</summary>
+    /// <summary>What the player is told before mods with code are added: they run with the app's access, as on a desktop, and what each
+    /// one's assemblies reach.</summary>
     public static string CodeWarning(IReadOnlyList<(string Id, ModCodeReach Reach)> mods) => CodeWarning(mods, "", new Dictionary<string, string[]>());
 
     /// <summary>The code question, which first names what each update in <paramref name="added"/> has that the installed copy's code
@@ -36,8 +36,7 @@ public static class ModPackageImport
         }
         if (mods.Any(mod => mod.Reach.HasFlag(ModCodeReach.Network)))
             text.Append("\n\nThe app turns away a mod's connections to sites other than Steam and Mega Crit, but it cannot stop code written to get around that.");
-        text.Append("\n\nPlaying with code mods needs your Steam sign-in behind Face ID or the passcode. The app asks for it only when you press Play "
-            + "with Steam multiplayer on.\nCancel any Face ID or passcode prompt after the game starts. It can only come from a mod."
+        text.Append("\n\nThe app clears its in-memory Steam sign-in token before loading code mods."
             + "\n\nA code mod can change the app's copy of the game and keep running after you turn it off or delete it, even with code mods off. "
             + "Only deleting the app removes it for certain.");
         return text.Append($"\nOnly add {(one ? "it" : "them")} if you trust where {(one ? "it" : "they")} came from.").ToString();

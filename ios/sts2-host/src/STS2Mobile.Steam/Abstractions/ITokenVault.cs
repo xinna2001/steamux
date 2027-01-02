@@ -1,8 +1,8 @@
 namespace STS2Mobile.Steam.Abstractions;
 
 /// <summary>
-/// Encrypts one secret under a key of its own that is made new on each <see cref="Seal"/>, so storing a secret never has to unlock the
-/// last key. A key can be locked to the device owner, so that reading it asks for Face ID, Touch ID or the passcode.
+/// Encrypts one secret under a key of its own that is made new on each <see cref="Seal"/>, so storing a secret never has to read the
+/// last key. Keys are stored in the device's silent hardware Keychain without biometric or passcode prompts.
 /// </summary>
 public interface ITokenVault
 {

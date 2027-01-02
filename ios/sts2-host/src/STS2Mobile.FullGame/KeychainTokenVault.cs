@@ -26,7 +26,7 @@ public sealed class KeychainTokenVault : ITokenVault
             bool keyStored = false;
             try
             {
-                if (!_keychain.TryReplace(nextAccount, key, lockToOwner, allowUnlockedFallback: !requireLock, out locked))
+                if (!_keychain.TryReplace(nextAccount, key, askOwner: false, allowUnlockedFallback: true, out locked))
                     return false;
                 keyStored = true;
                 string sealedToken = SteamKeychain.Seal(key, nextSlot, plaintext);
@@ -46,7 +46,7 @@ public sealed class KeychainTokenVault : ITokenVault
         }
     }
 
-    // A locked key shows the system's Face ID or passcode prompt here and blocks until the player answers, so callers stay off the UI thread.
+    // Silent device-local Keychain read (kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly; never prompts Face ID or passcode).
     public string? Open(string ciphertext)
     {
         lock (_gate) return SteamKeychain.Open(_keychain, LegacyKeyAccount, slot => SlotAccounts[slot], ciphertext);

@@ -212,7 +212,6 @@ public partial class Launcher : Control
         };
         _view.SignOutRequested += () => RunAsync(null, "", _ => Task.CompletedTask, SignOutAsync).FireAndForget("Sign out");
         _view.AccountRequested += ShowAccount;
-        _view.TokenLockRequested += () => RunAsync(null, "", _ => Task.CompletedTask, SwitchTokenLockAsync).FireAndForget("Token lock");
         _view.SteamMultiplayerToggled += () =>
         {
             _steamMultiplayer = !_steamMultiplayer;
@@ -254,54 +253,11 @@ public partial class Launcher : Control
     private async Task PlayAsync(CancellationToken attempt)
     {
         if (!await ApplyModChangesAsync()) return;
-        if (_codeMods && _login.HasStoredCredentials)
-        {
-            if (!_login.LockToken)
-            {
-                if (!await LockForCodeModsAsync(attempt)) return;
-            }
-            else if (!_login.TokenLocked)
-            {
-                bool locked = await _login.TryRelockTokenAsync(attempt);
-                GD.Print($"Steam sign-in silent lock attempt before code mods (in use: {locked}).");
-            }
-        }
         attempt.ThrowIfCancellationRequested();
         _hall?.ShowGameLaunch("正在核对游戏授权");
         await _login.PrepareToPlayAsync(attempt);
         attempt.ThrowIfCancellationRequested();
         await StartGameAsync(attempt);
-    }
-
-    /// <summary>
-    /// Code mods are on and the player had turned off the lock on the Steam sign-in, which playing with them needs: asks to turn it back
-    /// on. A phone with no passcode cannot lock it, so it plays and is told why. False, back on the first screen, when it stays off.
-    /// </summary>
-    private async Task<bool> LockForCodeModsAsync(CancellationToken attempt)
-    {
-        bool confirmed = _hall != null
-            ? await _hall.ConfirmModLockAsync(attempt)
-            : await _view.AskAsync(ModSignIn.LockQuestion, ModSignIn.LockConfirm, ModSignIn.LockCancel, canGoBack: true, heading: ModSignIn.Heading, cancel: attempt);
-        if (!confirmed)
-        {
-            ShowEntry();
-            return false;
-        }
-        _hall?.ShowGameLaunch("正在开启登录保护", cancellable: false);
-        _view.ShowWorking(SteamAccount.Working);
-        bool done;
-        try { done = await _login.SetTokenLockAsync(true, attempt); }
-        catch (SteamTokenUnavailableException error) when (error.InnerException != null) { done = false; }
-        if (!done)
-        {
-            _view.SetNotice(Notice.Failure("Not changed", SteamAccount.NotChanged));
-            ShowEntry("未能开启登录保护，已取消启动。请重试或停用代码模组。", failed: true);
-            return false;
-        }
-        GD.Print($"Steam sign-in lock turned on to play with code mods (in use: {_login.TokenLocked}).");
-        if (!_login.TokenLocked) _view.SetNotice(Notice.Failure("No passcode", ModSignIn.NoPasscodeFor(LauncherTheme.DeviceNoun())));
-        _view.ShowProgress(Starting, -1, canGoBack: true);
-        return true;
     }
 
     /// <summary>Makes the game's assembly and pack from what is in the folder, offering to try again if that fails.</summary>
@@ -572,23 +528,10 @@ public partial class Launcher : Control
         ShowEntry();
     }
 
-    /// <summary>Turns the Face ID or passcode lock on the stored sign-in on or off, then shows the account again with how it went.</summary>
-    private async Task SwitchTokenLockAsync(CancellationToken attempt)
-    {
-        bool wanted = !_login.LockToken;
-        _view.ShowWorking(SteamAccount.Working);
-        bool done;
-        try { done = await _login.SetTokenLockAsync(wanted, attempt); }
-        catch (SteamTokenUnavailableException error) when (error.InnerException != null) { done = false; }
-        if (!done) _view.SetNotice(Notice.Failure("Not changed", SteamAccount.NotChanged));
-        else if (wanted && !_login.TokenLocked) _view.SetNotice(Notice.Failure("No passcode", SteamAccount.NoPasscodeFor(LauncherTheme.DeviceNoun())));
-        ShowAccount();
-    }
-
     private void ShowAccount()
     {
         LeaveSubScreens();
-        _view.ShowAccount(_login.AccountName, _login.LockToken, _login.TokenLocked);
+        _view.ShowAccount(_login.AccountName);
     }
 
     private async Task StartGameAsync(CancellationToken attempt)
@@ -675,9 +618,8 @@ public partial class Launcher : Control
     }
 
     /// <summary>
-    /// A launch with code mods and Steam multiplayer signs in before the game starts, so its one Face ID prompt comes right after Play,
-    /// and keeps the connection open for the launch: it does not read the token again, so a connection that closed would stay closed.
-    /// False, back on the first screen with why, when the sign-in failed or was not unlocked.
+    /// A launch with code mods and Steam multiplayer signs in before the game starts and keeps the connection open for the launch:
+    /// it drops the stored token from memory and does not read it again while code mods run.
     /// </summary>
     private async Task<bool> SignInForMultiplayerAsync(SteamConnection connection, CancellationToken attempt)
     {

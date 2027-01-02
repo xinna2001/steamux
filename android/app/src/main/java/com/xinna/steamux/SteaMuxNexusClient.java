@@ -427,8 +427,8 @@ public final class SteaMuxNexusClient {
             conn.setRequestProperty("apikey", key);
             conn.setRequestProperty("Accept", "application/json");
             conn.setRequestProperty("Application-Name", "SteaMux");
-            conn.setRequestProperty("Application-Version", "1.0.4");
-            conn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.4");
+            conn.setRequestProperty("Application-Version", "1.0.5");
+            conn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.5");
             int code = conn.getResponseCode();
             if (code == 401 || code == 403) {
                 // Only clear local binding if the rejected API key is STILL the active stored key!
@@ -520,8 +520,8 @@ public final class SteaMuxNexusClient {
             conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
             conn.setRequestProperty("Accept", "application/json");
             conn.setRequestProperty("Application-Name", "SteaMux");
-            conn.setRequestProperty("Application-Version", "1.0.4");
-            conn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.4");
+            conn.setRequestProperty("Application-Version", "1.0.5");
+            conn.setRequestProperty("User-Agent", "SteaMux-Android/1.0.5");
             String apiKey = getEffectiveApiKey();
             if (apiKey != null && !apiKey.trim().isEmpty()) {
                 conn.setRequestProperty("apikey", apiKey.trim());
@@ -646,7 +646,7 @@ public final class SteaMuxNexusClient {
             conn.setInstanceFollowRedirects(false);
             conn.setConnectTimeout(10000);
             conn.setReadTimeout(25000);
-            conn.setRequestProperty("User-Agent", (userAgent != null && !userAgent.isEmpty()) ? userAgent : "SteaMux-Android/1.0.4");
+            conn.setRequestProperty("User-Agent", (userAgent != null && !userAgent.isEmpty()) ? userAgent : "SteaMux-Android/1.0.5");
             if (cookieHeader != null && !cookieHeader.isEmpty()) {
                 conn.setRequestProperty("Cookie", cookieHeader);
             }

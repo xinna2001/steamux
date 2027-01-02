@@ -99,7 +99,6 @@ public sealed partial class LauncherView
     public event Action? DeleteRequested;
     public event Action? SignInAgainRequested;
     public event Action? AccountRequested;
-    public event Action? TokenLockRequested;
     public event Action? SteamMultiplayerToggled;
     public event Action? SignOutRequested;
     public event Action? CloudSavesRequested;
@@ -420,7 +419,7 @@ public sealed partial class LauncherView
         else Show("Sign in to Steam", status, form: false, navTitle: AppName, visible: [_useAccount, _useQr, _navRight]);
     }
 
-    public void ShowAccount(string account, bool lockToken, bool tokenLocked)
+    public void ShowAccount(string account)
     {
         _dynamicButtons.Clear();
         ClearChildren(_accountSection);
@@ -434,28 +433,12 @@ public sealed partial class LauncherView
         var idText = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, SizeFlagsVertical = Control.SizeFlags.ShrinkCenter };
         idText.AddThemeConstantOverride("separation", 6);
         idText.AddChild(LauncherTheme.Text(account, LauncherTheme.BodyStrong, LauncherTheme.CardTitleSize, LauncherTheme.Ink));
-        var note = LauncherTheme.Text($"Kept encrypted under a key in this {device}'s Keychain. Password is not saved.", LauncherTheme.Body, LauncherTheme.SmallSize, LauncherTheme.InkSecondary);
+        var note = LauncherTheme.Text(SteamAccount.Describe(device), LauncherTheme.Body, LauncherTheme.SmallSize, LauncherTheme.InkSecondary);
         note.AutowrapMode = TextServer.AutowrapMode.WordSmart;
         idText.AddChild(note);
         idRow.AddChild(idText);
         accountCard.AddChild(idRow);
         _accountSection.AddChild(accountCard);
-
-        string? lockSub = lockToken && !tokenLocked ? $"No passcode set on this {device}" : null;
-        var security = LauncherControls.Section("Security", out var secRows, SteamAccount.Describe(lockToken, tokenLocked, device));
-        var lockRow = LauncherControls.MakeToggleRow(
-            SteamAccount.LockButton(lockToken),
-            "Face ID or passcode lock",
-            lockSub,
-            lockToken && tokenLocked,
-            LauncherIconKind.Lock,
-            lockToken && tokenLocked ? LauncherTheme.Success : LauncherTheme.NeutralWell,
-            LauncherTheme.OnAccent,
-            () => TokenLockRequested?.Invoke(),
-            out var lockBtn);
-        secRows.AddChild(lockRow);
-        _dynamicButtons.Add(lockBtn);
-        _accountSection.AddChild(security);
 
         var actionsGroup = LauncherControls.Section("Account", out var actRows,
             "Signing in with another account keeps the game and each account's saves separate.");
@@ -477,7 +460,7 @@ public sealed partial class LauncherView
         _accountSection.AddChild(actionsGroup);
 
         Show(null, "", form: false, navTitle: SignOut.Heading, visible: [_accountSection, _back]);
-        _lastDynamicRebuild = () => ShowAccount(account, lockToken, tokenLocked);
+        _lastDynamicRebuild = () => ShowAccount(account);
     }
 
     public void ShowProgress(string status, double fraction, bool canGoBack = false)

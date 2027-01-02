@@ -132,7 +132,6 @@ public partial class Launcher
     internal bool HallDidDownloadFail(uint appId) => _failedDownloadApps.Contains(appId);
     internal string? HallAccountName => _tourSandboxAccountName ?? (_login?.HasStoredCredentials == true ? _login.AccountName : null);
     internal string HallPersonaName => _tourSandboxAccountName ?? (_login?.HasStoredCredentials == true ? _login.PlayerName : "未登录");
-    internal bool HallTokenLockEnabled => _login?.HasStoredCredentials == true && _login.LockToken;
     internal string HallAccountKey => SteaMuxMultiGameManager.SanitizeAccountKey(ActiveAccountId ?? HallAccountName ?? "local");
 
     internal uint? HallDownloadingAppId => _hallDownloadingAppId;
@@ -1290,7 +1289,9 @@ public partial class Launcher
                        (error is SteamLoginFailedException slf && SteamLoginSession.IsSessionExpiredOrRevoked(slf.Result));
         if (!expired) return false;
 
-        string? lastAccount = HallAccountName;
+        string? lastAccount = HallAccountName ?? _login?.LastKnownAccountName;
+        if (!HallHasActiveTransferOrOp && !HallIsSignedIn)
+            SyncHallAccountContext(clearTransientCaches: false);
         RefreshHall("Steam 登录状态已失效，请重新验证登录", isError: true);
         Callable.From(() =>
         {
@@ -1687,24 +1688,6 @@ public partial class Launcher
             }
             _hall?.CloseSheet();
             RefreshHall("已退出当前 Steam 账号（各账号本地存档已独立保留）");
-        }
-        finally { _hallOp = null; }
-    }
-
-    internal async Task HallToggleTokenLockAsync()
-    {
-        if (!HallIsSignedIn || _hallOp != null) return;
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
-        _hallOp = cts;
-        try
-        {
-            bool wanted = !_login.LockToken;
-            bool ok = await _login.SetTokenLockAsync(wanted, cts.Token);
-            RefreshHall(ok ? (wanted ? "已开启面容 / 密码锁保护" : "已关闭登录凭证锁") : "系统钥匙串状态未变更", isError: !ok);
-        }
-        catch (Exception error)
-        {
-            RefreshHall("切换失败：" + error.Message, isError: true);
         }
         finally { _hallOp = null; }
     }

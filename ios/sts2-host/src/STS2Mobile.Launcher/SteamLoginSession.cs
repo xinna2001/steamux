@@ -74,6 +74,8 @@ public sealed class SteamLoginSession : IDisposable
 
     private string? ActiveAccountName => _ephemeralAccountName ?? _credentials.AccountName;
 
+    public string? LastKnownAccountName => ActiveAccountName ?? _credentials.LastKnownAccountName;
+
     /// <summary>
     /// The connection on the stored sign-in. Made here without connecting when nothing has connected yet in this launch (a Play that
     /// needed no Steam): it reads the token and connects when first used, for example by a lobby.
@@ -96,7 +98,7 @@ public sealed class SteamLoginSession : IDisposable
         _authenticatedPersonaName = null;
     }
 
-    /// <summary>Blocks while the player answers a Face ID or passcode prompt, so it runs off the UI thread.</summary>
+    /// <summary>Reads the refresh token from silent device-local Keychain storage off the UI thread.</summary>
     private string ReadRefreshToken() => _ephemeralRefreshToken
         ?? _credentials.ReadRefreshToken()
         ?? throw new SteamTokenUnavailableException();
@@ -140,7 +142,7 @@ public sealed class SteamLoginSession : IDisposable
         ?? _credentials.OpenRefreshToken()
         ?? throw new SteamTokenUnavailableException();
 
-    /// <summary>The player wants Face ID, Touch ID or the passcode asked for before Steam is used. On unless they turned it off.</summary>
+    /// <summary>Biometric token lock is permanently disabled in SteaMux (silent hardware Keychain only).</summary>
     public bool LockToken => _ephemeralRefreshToken == null && _credentials.LockToken;
 
     /// <summary>The stored token does ask before it is read; false where the device has no passcode.</summary>
@@ -289,10 +291,8 @@ public sealed class SteamLoginSession : IDisposable
             return;
         }
 
-        // Default Hall "保持登录" to unlocked device-keychain token (AfterFirstUnlockThisDeviceOnly) unless the user
-        // explicitly opted into Face ID / passcode lock on this account, so app updates never prompt unexpectedly.
-        bool? lockOverride = _credentials.HasExplicitLockPreference ? null : false;
-        if (!_credentials.Save(accountName, refreshToken, lockOverride))
+        // Always store Hall persistent credentials in silent device-local Keychain (AfterFirstUnlockThisDeviceOnly), never biometric-locked.
+        if (!_credentials.Save(accountName, refreshToken, lockTokenOverride: false))
         {
             if (!_credentials.Delete())
             {

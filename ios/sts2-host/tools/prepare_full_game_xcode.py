@@ -27,11 +27,9 @@ VERBOSE_VARIABLE = "STS2_FULL_GAME_VERBOSE"
 APP_ICON = "AppIcon-1024.png"
 ICON_SIDE = 1024
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-UNUSED_PURPOSE_KEYS = ("NSCameraUsageDescription", "NSPhotoLibraryUsageDescription")
+UNUSED_PURPOSE_KEYS = ("NSCameraUsageDescription", "NSPhotoLibraryUsageDescription", "NSFaceIDUsageDescription")
 MICROPHONE_KEY = "NSMicrophoneUsageDescription"
 MICROPHONE_PURPOSE = "Mods can use the microphone for voice chat with other players."
-FACE_ID_KEY = "NSFaceIDUsageDescription"
-FACE_ID_PURPOSE = "Face ID unlocks your Steam sign-in before the app uses Steam."
 
 # Host-owned native sources under src/STS2Mobile.FullGame/native that the app must define.
 NATIVE_SOURCES = ("fmod_static_plugins.cpp",)
@@ -241,7 +239,6 @@ def fill_purpose_strings(properties: dict) -> None:
     for key in UNUSED_PURPOSE_KEYS:
         properties.pop(key, None)
     properties[MICROPHONE_KEY] = MICROPHONE_PURPOSE
-    properties[FACE_ID_KEY] = FACE_ID_PURPOSE
 
 
 def keep_exported_symbols(text: str) -> str:

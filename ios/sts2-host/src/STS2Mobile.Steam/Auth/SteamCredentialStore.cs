@@ -4,10 +4,10 @@ using STS2Mobile.Steam.Abstractions;
 namespace STS2Mobile.Steam.Auth;
 
 /// <summary>
-/// The signed-in account, kept in two encrypted files. The profile (account name, and once Steam has confirmed that this sign-in owns the
-/// game, its Steam ID and Steam name) is read at every launch with no prompt, so the game can start without a connection. The refresh
-/// token is sealed apart by <see cref="ITokenVault"/>, by default under a key locked to the device owner, and read only when something
-/// needs Steam.
+/// The signed-in account, kept in two encrypted files under silent device-local Keychain keys (<c>AfterFirstUnlockThisDeviceOnly</c>).
+/// The profile (account name, and once Steam has confirmed that this sign-in owns the game, its Steam ID and Steam name) is read at
+/// every launch with no prompt, so the game can start without a connection. The refresh token is sealed apart by <see cref="ITokenVault"/>
+/// and read silently only when something connects to Steam, with any in-memory copy cleared before loading third-party game assemblies.
 /// </summary>
 public sealed class SteamCredentialStore
 {
@@ -22,6 +22,7 @@ public sealed class SteamCredentialStore
     private readonly object _tokenGate = new();
     private SteamProfile? _profile;
     private string? _token;
+    private string? _lastRetiredAccountName;
     private bool _temporarilyLocked;
     private bool _unreadableCredentials;
 
@@ -76,6 +77,12 @@ public sealed class SteamCredentialStore
 
     public string? AccountName => HasCredentials ? _profile!.AccountName : null;
 
+    /// <summary>
+    /// Last known account name for pre-filling the Steam sign-in sheet when an expired or retired token requires re-authentication.
+    /// Cleared on explicit sign-out (<see cref="Delete"/>).
+    /// </summary>
+    public string? LastKnownAccountName => AccountName ?? _profile?.AccountName ?? _lastRetiredAccountName;
+
     public bool HasCredentials
     {
         get
@@ -100,17 +107,10 @@ public sealed class SteamCredentialStore
     /// <summary>A sign-in is stored and Steam has confirmed, with it, that the account owns the game.</summary>
     public bool OwnershipConfirmed => SteamId != null;
 
-    /// <summary>The player's choice that reading the token asks for Face ID, Touch ID or the passcode. On unless they turned it off.</summary>
-    public bool LockToken
-    {
-        get
-        {
-            RetryLoadIfTemporarilyLocked();
-            return _profile?.LockToken ?? true;
-        }
-    }
+    /// <summary>Biometric / passcode token lock is permanently disabled in SteaMux (silent hardware Keychain only).</summary>
+    public bool LockToken => false;
 
-    /// <summary>Whether reading the stored token does ask: false when the player turned it off or the device has no passcode.</summary>
+    /// <summary>True only when an unmigrated pre-v1.0.5 profile recorded an owner-locked token slot before first online read.</summary>
     public bool TokenLocked
     {
         get
@@ -120,7 +120,7 @@ public sealed class SteamCredentialStore
         }
     }
 
-    public bool HasExplicitLockPreference => _profile?.LockToken != null;
+    public bool HasExplicitLockPreference => true;
 
     public void Load()
     {
@@ -133,7 +133,7 @@ public sealed class SteamCredentialStore
         }
         catch (InvalidOperationException error)
         {
-            // Keychain temporarily locked (e.g. device locked before unlock): keep encrypted files untouched and retry on next access!
+            // Keychain temporarily locked (e.g. device locked before first unlock): keep encrypted files untouched and retry on next access!
             _logger.Warn(Tag, "Stored credentials temporarily locked in Keychain", error);
             _profile = null;
             _temporarilyLocked = File.Exists(_profilePath) || File.Exists(_legacyPath);
@@ -157,7 +157,7 @@ public sealed class SteamCredentialStore
         return null;
     }
 
-    /// <summary>Moves a sign-in stored in the single-file form into the two files. Until that succeeds, the single file stays.</summary>
+    /// <summary>Moves a sign-in stored in the single-file form into the two files under silent device Keychain storage.</summary>
     private void Migrate()
     {
         string? json = _secure.Decrypt(File.ReadAllText(_legacyPath));
@@ -173,20 +173,21 @@ public sealed class SteamCredentialStore
             AccountName = legacy.AccountName,
             SteamId = legacy.SteamId,
             AccountSteamId = legacy.AccountSteamId ?? legacy.SteamId,
-            PersonaName = legacy.PersonaName
+            PersonaName = legacy.PersonaName,
+            LockToken = false,
+            TokenLocked = false,
         };
         _profile = profile;
         _token = legacy.RefreshToken;
         if (SealToken(legacy.RefreshToken, profile) is not { } sealedProfile || !WriteProfile(sealedProfile)) return;
         _profile = sealedProfile;
         File.Delete(_legacyPath);
-        _logger.Info(Tag, $"Moved the sign-in to its profile and token files (token locked: {sealedProfile.TokenLocked})");
+        _logger.Info(Tag, "Moved the sign-in to its profile and silent token files");
     }
 
     /// <summary>
-    /// The refresh token: this launch's copy, or read from its file, which may show the system's Face ID or passcode prompt and blocks
-    /// until the player answers. Null when no sign-in is stored, or the token can no longer be read, in which case it is removed. Throws
-    /// <see cref="SteamTokenUnavailableException"/> when the player did not unlock it.
+    /// The refresh token: this launch's copy, or read silently from its file. Null when no sign-in is stored or when a dead/legacy-locked
+    /// token was retired so the player can sign in cleanly without biometric prompts.
     /// </summary>
     public string? ReadRefreshToken()
     {
@@ -194,8 +195,7 @@ public sealed class SteamCredentialStore
     }
 
     /// <summary>
-    /// The refresh token read from its file every time, keeping no copy here, for a connection that holds the token only while it
-    /// signs in. Prompts, returns null and throws as <see cref="ReadRefreshToken"/> does.
+    /// Reads the refresh token from its file without caching it in memory. Never triggers biometric or passcode prompts.
     /// </summary>
     public string? OpenRefreshToken()
     {
@@ -212,6 +212,12 @@ public sealed class SteamCredentialStore
             {
                 token = _vault.Open(File.ReadAllText(_tokenPath));
             }
+            catch (InvalidOperationException error) when (IsLegacyOwnerLockedTokenFailure(error))
+            {
+                _logger.Info(Tag, "Retiring legacy biometric-locked Steam token key so Face ID is never prompted");
+                RetireUnusableToken();
+                return null;
+            }
             catch (InvalidOperationException error)
             {
                 throw new SteamTokenUnavailableException(error);
@@ -224,11 +230,52 @@ public sealed class SteamCredentialStore
             if (token == null)
             {
                 _logger.Warn(Tag, "The stored token could not be decrypted; removing it");
-                File.Delete(_tokenPath);
+                RetireUnusableToken();
             }
-            else _logger.Info(Tag, $"Read the stored token (locked: {TokenLocked})");
+            else
+            {
+                if (_profile is { } current && (current.LockToken != false || current.TokenLocked))
+                {
+                    var normalized = current with { LockToken = false, TokenLocked = false };
+                    if (WriteProfile(normalized))
+                        _profile = normalized;
+                }
+                _logger.Info(Tag, "Read the stored token (locked: False)");
+            }
             return token;
         }
+    }
+
+    private bool IsLegacyOwnerLockedTokenFailure(InvalidOperationException error)
+    {
+        if (_profile?.TokenLocked != true && !string.Equals(error.GetType().Name, "KeychainLockedException", StringComparison.Ordinal))
+            return false;
+        return IsProfileKeyReadableRightNow();
+    }
+
+    private bool IsProfileKeyReadableRightNow()
+    {
+        try
+        {
+            return File.Exists(_profilePath) && _secure.Decrypt(File.ReadAllText(_profilePath)) != null;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void RetireUnusableToken()
+    {
+        _lastRetiredAccountName = _profile?.AccountName ?? _lastRetiredAccountName;
+        _profile = null;
+        _token = null;
+        _temporarilyLocked = false;
+        _unreadableCredentials = false;
+        TryDelete(_tokenPath);
+        TryDelete(_profilePath);
+        TryDelete(_legacyPath);
+        TryDeleteKey(_vault.DeleteKey);
     }
 
     /// <summary>Forgets this launch's copy of the token. The next <see cref="ReadRefreshToken"/> reads the file again.</summary>
@@ -238,20 +285,22 @@ public sealed class SteamCredentialStore
     }
 
     /// <summary>
-    /// Replaces the stored sign-in, keeping the player's choice about locking the token (unless <paramref name="lockTokenOverride"/> is provided).
-    /// A new sign-in has not been checked for the game yet, so no Steam ID is kept with it. False, with nothing stored, when it could not be encrypted or written.
+    /// Replaces the stored sign-in under silent device-local Keychain encryption. A new sign-in has not been checked for the game yet,
+    /// so no Steam ID is kept with it. False, with nothing stored, when it could not be encrypted or written.
     /// </summary>
-    public bool Save(string accountName, string refreshToken) => Save(accountName, refreshToken, lockTokenOverride: null);
+    public bool Save(string accountName, string refreshToken) => Save(accountName, refreshToken, lockTokenOverride: false);
 
     public bool Save(string accountName, string refreshToken, bool? lockTokenOverride)
     {
+        _ = lockTokenOverride;
         RetryLoadIfTemporarilyLocked();
         if (_temporarilyLocked) return false;
-        var profile = new SteamProfile { AccountName = accountName, LockToken = lockTokenOverride ?? _profile?.LockToken };
+        var profile = new SteamProfile { AccountName = accountName, LockToken = false, TokenLocked = false };
         if (SealToken(refreshToken, profile) is { } sealedProfile && WriteProfile(sealedProfile))
         {
             File.Delete(_legacyPath);
             _profile = sealedProfile;
+            _lastRetiredAccountName = null;
             _temporarilyLocked = false;
             _unreadableCredentials = false;
             lock (_tokenGate) _token = refreshToken;
@@ -262,19 +311,15 @@ public sealed class SteamCredentialStore
         return false;
     }
 
-    /// <summary>
-    /// Stores the token again under a new key, locked to the device owner or not. Turning the lock off reads the token from its file,
-    /// not this launch's copy, so it asks for Face ID or the passcode as reading a locked token does; this blocks. False when it could
-    /// not be read or stored.
-    /// </summary>
+    /// <summary>Re-seals the stored token under silent device-local Keychain storage (biometric lock is disabled).</summary>
     public bool SetTokenLock(bool lockToken)
     {
-        if ((lockToken ? ReadRefreshToken() : OpenRefreshToken()) is not { } token) return false;
+        _ = lockToken;
+        if (OpenRefreshToken() is not { } token) return false;
         var current = _profile!;
-        // The profile on disk never says the token is locked while it is not: if a later write fails, the next launch sees an
-        // unlocked token and offers to lock it, instead of letting code mods read it with no prompt while the launcher shows it locked.
-        if (!WriteProfile(current with { LockToken = lockToken, TokenLocked = false })) return false;
-        if (SealToken(token, current with { LockToken = lockToken }) is not { } profile)
+        var target = current with { LockToken = false, TokenLocked = false };
+        if (!WriteProfile(target)) return false;
+        if (SealToken(token, target) is not { } profile)
         {
             WriteProfile(current);
             return false;
@@ -283,29 +328,11 @@ public sealed class SteamCredentialStore
         return WriteProfile(profile);
     }
 
-    /// <summary>
-    /// When the player wants the token locked but it was stored unlocked (for example before a passcode was set),
-    /// tries to seal it again under a locked key without changing the player's choice. Returns whether the token is
-    /// now locked, and keeps no in-memory copy of the token if none was cached.
-    /// </summary>
-    public bool TryRelockToken()
-    {
-        if (!HasCredentials || !LockToken) return false;
-        if (TokenLocked) return true;
-        string? token;
-        lock (_tokenGate) token = _token ?? OpenRefreshToken();
-        if (token == null) return false;
-        if (SealToken(token, _profile! with { LockToken = true }, requireLock: true) is not { } profile) return false;
-        bool changed = profile.TokenLocked != _profile!.TokenLocked;
-        _profile = profile;
-        if (changed) WriteProfile(profile);
-        return profile.TokenLocked;
-    }
+    /// <summary>Biometric relocking is permanently disabled; always returns false without rotating keys.</summary>
+    public bool TryRelockToken() => false;
 
     /// <summary>
-    /// Steam has just confirmed that the stored sign-in owns the game: keeps the account's Steam ID and Steam name with it. A name Steam
-    /// did not send this time keeps the one stored for the same account. Kept in memory even if the file cannot be written, so this
-    /// launch can still play; the next launch then asks Steam again. False when the file was not written.
+    /// Steam has just confirmed that the stored sign-in owns the game: keeps the account's Steam ID and Steam name with it.
     /// </summary>
     public bool RecordOwnership(ulong steamId, string? personaName)
     {
@@ -313,8 +340,9 @@ public sealed class SteamCredentialStore
         if (steamId == 0) throw new ArgumentException("Authenticated Steam ID required.", nameof(steamId));
         var current = _profile!;
         string? name = !string.IsNullOrWhiteSpace(personaName) ? personaName : current.SteamId == steamId ? current.PersonaName : null;
-        if (current.SteamId == steamId && current.AccountSteamId == steamId && current.PersonaName == name) return true;
-        _profile = current with { SteamId = steamId, AccountSteamId = steamId, PersonaName = name };
+        if (current.SteamId == steamId && current.AccountSteamId == steamId && current.PersonaName == name && current.LockToken == false && !current.TokenLocked)
+            return true;
+        _profile = current with { SteamId = steamId, AccountSteamId = steamId, PersonaName = name, LockToken = false, TokenLocked = false };
         return WriteProfile(_profile);
     }
 
@@ -328,8 +356,9 @@ public sealed class SteamCredentialStore
         if (steamId == 0) throw new ArgumentException("Authenticated Steam ID required.", nameof(steamId));
         var current = _profile!;
         string? name = !string.IsNullOrWhiteSpace(personaName) ? personaName : current.PersonaName;
-        if (current.AccountSteamId == steamId && current.PersonaName == name) return true;
-        _profile = current with { AccountSteamId = steamId, PersonaName = name };
+        if (current.AccountSteamId == steamId && current.PersonaName == name && current.LockToken == false && !current.TokenLocked)
+            return true;
+        _profile = current with { AccountSteamId = steamId, PersonaName = name, LockToken = false, TokenLocked = false };
         return WriteProfile(_profile);
     }
 
@@ -344,16 +373,16 @@ public sealed class SteamCredentialStore
         return WriteProfile(_profile);
     }
 
-    /// <summary>The profile, recording whether the token's new key is locked; null when the token could not be sealed or written.</summary>
-    private SteamProfile? SealToken(string token, SteamProfile profile, bool requireLock = false)
+    /// <summary>Seals the refresh token under a silent device-local Keychain key (<c>lockToOwner: false</c>).</summary>
+    private SteamProfile? SealToken(string token, SteamProfile profile)
     {
         string? existingCiphertext = TryReadExistingToken();
         try
         {
-            if (!_vault.Seal(token, profile.LockToken ?? true, requireLock, existingCiphertext,
-                sealedToken => _writeAtomically(_tokenPath, sealedToken), out bool locked))
+            if (!_vault.Seal(token, lockToOwner: false, requireLock: false, existingCiphertext,
+                sealedToken => _writeAtomically(_tokenPath, sealedToken), out _))
                 return null;
-            return profile with { TokenLocked = locked };
+            return profile with { LockToken = false, TokenLocked = false };
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException)
         {
@@ -404,13 +433,12 @@ public sealed class SteamCredentialStore
     }
 
     /// <summary>
-    /// Forgets the sign-in: deletes the files, then the keys they were encrypted with. The sign-in is gone from memory either way. A
-    /// profile whose key is gone is never read again, and a profile without a token file is no sign-in, so this is false only when both
-    /// would be found at the next launch, which could then play offline.
+    /// Forgets the sign-in: deletes the files, then the keys they were encrypted with. The sign-in is gone from memory either way.
     /// </summary>
     public bool Delete()
     {
         _profile = null;
+        _lastRetiredAccountName = null;
         _temporarilyLocked = false;
         _unreadableCredentials = false;
         DropRefreshToken();
@@ -450,7 +478,7 @@ public sealed class SteamCredentialStore
         }
     }
 
-    /// <summary>What the profile file holds. <see cref="LockToken"/> is null until the player chooses, which means locked.</summary>
+    /// <summary>What the profile file holds. <see cref="LockToken"/> and <see cref="TokenLocked"/> are retained only for JSON schema compatibility.</summary>
     internal sealed record SteamProfile
     {
         public string? AccountName { get; init; }
@@ -466,10 +494,7 @@ public sealed class SteamCredentialStore
         public bool TokenLocked { get; init; }
     }
 
-    /// <summary>
-    /// A sign-in in the single-file form. It may carry a GuardData field, which reading skips, and may lack a Steam ID, in which case
-    /// the next Play asks Steam once and keeps it.
-    /// </summary>
+    /// <summary>A sign-in in the single-file form.</summary>
     internal sealed class LegacyCredentials
     {
         public string? AccountName { get; set; }

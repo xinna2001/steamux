@@ -93,15 +93,17 @@ public sealed class LauncherUiTests
 
         Assert.Contains("this iPad", SignOut.QuestionFor(device));
         Assert.Contains("this iPad", SignOut.Result(new(Revoked: true, Forgotten: true), device).Text);
-        Assert.Contains("This iPad", SteamAccount.NoPasscodeFor(device));
-        Assert.Contains("this iPad", SteamAccount.Describe(lockToken: true, tokenLocked: false, device));
+        Assert.Contains("this iPad", SteamAccount.Describe(device));
+        Assert.DoesNotContain("Face ID", SteamAccount.Describe(device));
         Assert.Contains("this iPad", ToolsScreen.QuestionFor(device));
         Assert.Contains("this iPad", ToolsScreen.ClearShaderCacheQuestionFor(device));
         Assert.Contains("this iPad", ToolsScreen.Status(UnlockAllState.Offered, device));
-        Assert.Contains("This iPad", ModSignIn.NoPasscodeFor(device));
+        Assert.DoesNotContain("Face ID", ModSignIn.MultiplayerOn);
         Assert.Contains("this iPad", AboutScreen.Status(("1.4.0", "1"), device));
         Assert.Contains("this iPad", SignInFailure.Describe(new SteamTokenUnavailableException(new InvalidOperationException("denied")), device));
+        Assert.DoesNotContain("Face ID", SignInFailure.Describe(new SteamTokenUnavailableException(new InvalidOperationException("denied")), device));
         Assert.Contains("this iPad", CloudDiagnostics.Describe(new SteamTokenUnavailableException(), "download", device));
+        Assert.DoesNotContain("Face ID", CloudDiagnostics.Describe(new SteamTokenUnavailableException(new InvalidOperationException("denied")), "download", device));
         Assert.Contains("This iPad ran out of storage space", CloudDiagnostics.Describe(new IOException("full", 28), "download", device));
         Assert.Contains("this iPad", SettingsScreen.CoolDownSubtitle(device));
         Assert.DoesNotContain("iPhone", SettingsScreen.CoolDownSubtitle(device));

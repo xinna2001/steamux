@@ -99,9 +99,6 @@ public partial class Launcher
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException) { return true; }
     }
 
-    /// <summary>What to say when a code mod could read the Steam sign-in without a prompt: the lock is wanted, but this device has no passcode.</summary>
-    private string? SignInNote(bool anyCode) => anyCode && _login.HasStoredCredentials && _login.LockToken && !_login.TokenLocked ? ModSignIn.NoPasscodeFor(LauncherTheme.DeviceNoun()) : null;
-
     private void ShowMods(int? preserveScroll = null)
     {
         _view.Step = null;
@@ -119,7 +116,7 @@ public partial class Launcher
             _view.ShowMods(items, enabled, ModChangesPending, ModChangesNeedReopen, _modRefusal, canGoBack: _modRefusal == null || ModChangesPending && !ModChangesNeedReopen,
                 fromWorkshop: selection.Workshop.Count > 0,
                 lastStartStopped: lastStart?.StopSummary, lastStartRefused: lastStart?.UnnamedRefusalSummary,
-                canShareLog: ShareSheet.Available && GameLog.HasLastLaunch(ProjectSettings.GlobalizePath("user://")), signInNote: SignInNote(items.Any(item => item.HasCode)),
+                canShareLog: ShareSheet.Available && GameLog.HasLastLaunch(ProjectSettings.GlobalizePath("user://")), signInNote: null,
                 preserveScroll: preserveScroll);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
@@ -314,7 +311,7 @@ public partial class Launcher
         }
         bool code = question.Status == ModImportStatus.NeedsCodeConfirmation;
         bool several = question.Ids.Count > 1;
-        if (!await AskModAsync(code ? question.Message + (SignInNote(true) is { } note ? " " + note : "") : question.Message + " Your saves are kept.",
+        if (!await AskModAsync(code ? question.Message : question.Message + " Your saves are kept.",
             code ? (several ? "Add code mods" : "Add code mod") : (several ? "Replace mods" : "Replace mod"))) return false;
         _view.ShowWorking(code ? (several ? "Adding the mods..." : "Adding the mod...") : (several ? "Replacing the mods..." : "Replacing the mod..."));
         return true;

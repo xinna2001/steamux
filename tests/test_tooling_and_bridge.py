@@ -4153,6 +4153,7 @@ class Launcher {
     string _hallDownloadTitle = "", _hallDownloadDetail = "", LauncherFolder = "launcher", NoGame = "no game", Damaged = "mount failed", Reopen = "reopen", HallAccountKey = "test";
     string ActiveLauncherFolder => LauncherFolder;
     bool HallHasActiveTransferOrOp => _hallOp != null || _hallDownloadingAppId != null;
+    bool HallIsSignedIn => true;
     string? _noGameReason, _tourSandboxUserRoot = null, HallAccountName = "test_acct", ActiveAccountId = "76561198000000001";
     bool _modsPrepared, _gameStarted = false;
     public Ui? _hall = new(); public Ui _view = new(), _warmup = new(), MultiGames = new();
@@ -4179,6 +4180,7 @@ class Launcher {
 }
 class Ui {
     public SetupStep Step; public bool Visible;
+    public string? LastKnownAccountName = "test_acct";
     public string CurrentAccountKey = "", Toast = "-";
     public bool ToastIsError, RetryOpened, RetryIncompleteFlag, SpaceSheetOpened;
     public int CellularPrompts;

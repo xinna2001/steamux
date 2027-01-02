@@ -29,7 +29,7 @@ public static class CloudDiagnostics
         if (error is SteamTokenUnavailableException token)
             return token.InnerException == null
                 ? $"The Steam sign-in on this {device} can no longer be read. Sign in again under Steam account."
-                : "Steam Cloud was not used because the stored sign-in was not unlocked. Try again and complete Face ID or passcode verification.";
+                : $"Steam Cloud could not read the stored sign-in because this {device}'s Keychain is temporarily unavailable. Unlock this {device} and try again.";
         if (error is SteamLoginFailedException login)
             return SignInFailure.Describe(login, device);
         if (error is CloudRequestException cloud)

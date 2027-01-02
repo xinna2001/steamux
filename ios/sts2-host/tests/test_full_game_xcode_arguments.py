@@ -5,7 +5,6 @@ import zlib
 from pathlib import Path
 
 from prepare_full_game_xcode import (
-    FACE_ID_PURPOSE,
     MICROPHONE_PURPOSE,
     NATIVE_UNITS,
     SCENE_DELEGATE_CLASS,
@@ -203,6 +202,7 @@ class InfoPropertyTests(unittest.TestCase):
         properties = {
             "NSCameraUsageDescription": "",
             "NSPhotoLibraryUsageDescription": "Unused",
+            "NSFaceIDUsageDescription": "Legacy Face ID string",
             "NSMicrophoneUsageDescription": "Unused",
             "UIRequiresFullScreen": True,
         }
@@ -210,7 +210,6 @@ class InfoPropertyTests(unittest.TestCase):
         self.assertEqual(properties, {
             "UIRequiresFullScreen": True,
             "NSMicrophoneUsageDescription": MICROPHONE_PURPOSE,
-            "NSFaceIDUsageDescription": FACE_ID_PURPOSE,
         })
 
 

@@ -15,8 +15,8 @@ public sealed class KeychainLockedException(int status)
     public int Status { get; } = status;
 }
 
-// All keys are device-local (AfterFirstUnlockThisDeviceOnly for persistent seamless background/update continuity,
-// or WhenPasscodeSetThisDeviceOnly + UserPresence when owner biometric lock is explicitly requested).
+// All keys are device-local hardware-encrypted items (kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly) for silent
+// persistent continuity across restarts and app updates without biometric or passcode prompts.
 public sealed unsafe partial class AppleKeychain
 {
     private const string Security = "/System/Library/Frameworks/Security.framework/Security";
@@ -29,7 +29,6 @@ public sealed unsafe partial class AppleKeychain
     private const int ErrSecItemNotFound = -25300;
     private const int ErrSecInteractionNotAllowed = -25308;
     private const int ErrSecDecode = -26275;
-    private const nuint SecAccessControlUserPresence = 1;
     private readonly string _service;
     private static readonly nint SecurityHandle = NativeLibrary.Load(Security);
     private static readonly nint CoreHandle = NativeLibrary.Load(CoreFoundation);
@@ -77,6 +76,12 @@ public sealed unsafe partial class AppleKeychain
         try
         {
             CFDictionarySetValue(query, Constant("kSecReturnData"), Marshal.ReadIntPtr(NativeLibrary.GetExport(CoreHandle, "kCFBooleanTrue")));
+            // Never trigger system biometric or passcode sheets during Keychain reads (even if an older install created a UserPresence item).
+            if (NativeLibrary.TryGetExport(SecurityHandle, "kSecUseAuthenticationUI", out nint authUiKey) &&
+                NativeLibrary.TryGetExport(SecurityHandle, "kSecUseAuthenticationUISkip", out nint authUiSkip))
+            {
+                CFDictionarySetValue(query, Marshal.ReadIntPtr(authUiKey), Marshal.ReadIntPtr(authUiSkip));
+            }
             int status = SecItemCopyMatching(query, out result);
             if (status == ErrSecItemNotFound) return (KeychainReadStatus.NotFound, null);
             if (IsTemporarilyLockedStatus(status)) return (KeychainReadStatus.TemporarilyLocked, null);
@@ -145,11 +150,8 @@ public sealed unsafe partial class AppleKeychain
         status is ErrSecAuthFailed or ErrSecNotAvailable or ErrSecParam or ErrSecDecode;
 
     /// <summary>
-    /// Stores a new item in place of any old one at <paramref name="account"/>, adding before deleting so a Keychain error other
-    /// than a duplicate leaves the existing item intact. With <paramref name="askOwner"/>, reading it back asks for Face ID,
-    /// Touch ID or the passcode. When <paramref name="askOwner"/> is true and <paramref name="allowUnlockedFallback"/>
-    /// is false, returns false without writing or deleting if the device has no passcode. Otherwise throws on Keychain failure and sets
-    /// <paramref name="locked"/> to whether reading the item back asks the owner.
+    /// Stores a new silent device-local Keychain item in place of any old one at <paramref name="account"/>, adding before deleting
+    /// so a Keychain error other than a duplicate leaves the existing item intact. Never attaches biometric or passcode UserPresence ACLs.
     /// </summary>
     public bool TryReplace(string account, byte[] bytes, bool askOwner, bool allowUnlockedFallback, out bool locked)
     {
@@ -159,9 +161,9 @@ public sealed unsafe partial class AppleKeychain
             fixed (byte* pointer = bytes) value = CFDataCreate(0, pointer, bytes.Length);
             return TryReplaceCore(
                 account,
-                askOwner,
-                allowUnlockedFallback,
-                (name, requireOwner) => Add(name, value, requireOwner),
+                askOwner: false,
+                allowUnlockedFallback: true,
+                (name, _) => Add(name, value),
                 Delete,
                 out locked);
         }
@@ -176,22 +178,8 @@ public sealed unsafe partial class AppleKeychain
         Action<string> delete,
         out bool locked)
     {
-        if (askOwner)
-        {
-            int lockedStatus = AddOrReplace(account, askOwner: true, add, delete);
-            if (lockedStatus == 0)
-            {
-                locked = true;
-                return true;
-            }
-            if (!IsPasscodeUnavailable(lockedStatus))
-                throw new InvalidOperationException("Keychain write failed with status " + lockedStatus);
-            if (!allowUnlockedFallback)
-            {
-                locked = false;
-                return false;
-            }
-        }
+        _ = askOwner;
+        _ = allowUnlockedFallback;
         int status = AddOrReplace(account, askOwner: false, add, delete);
         if (status != 0) throw new InvalidOperationException("Keychain write failed with status " + status);
         locked = false;
@@ -209,23 +197,16 @@ public sealed unsafe partial class AppleKeychain
         return status;
     }
 
-    private int Add(string account, nint value, bool askOwner)
+    private int Add(string account, nint value)
     {
-        nint query = Query(account), control = 0, error = 0;
+        nint query = Query(account);
         try
         {
             CFDictionarySetValue(query, Constant("kSecValueData"), value);
-            if (askOwner)
-            {
-                // The passcode class makes the add fail on a device without a passcode, where the caller then stores it unprotected.
-                control = SecAccessControlCreateWithFlags(0, Constant("kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly"), SecAccessControlUserPresence, out error);
-                if (control == 0) return ErrSecParam;
-                CFDictionarySetValue(query, Constant("kSecAttrAccessControl"), control);
-            }
-            else CFDictionarySetValue(query, Constant("kSecAttrAccessible"), Constant("kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly"));
+            CFDictionarySetValue(query, Constant("kSecAttrAccessible"), Constant("kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly"));
             return SecItemAdd(query, 0);
         }
-        finally { if (control != 0) CFRelease(control); if (error != 0) CFRelease(error); CFRelease(query); }
+        finally { CFRelease(query); }
     }
 
     public void Delete(string account)
@@ -250,5 +231,4 @@ public sealed unsafe partial class AppleKeychain
     [LibraryImport(Security)] private static partial int SecItemAdd(nint query, nint result);
     [LibraryImport(Security)] private static partial int SecItemUpdate(nint query, nint attributes);
     [LibraryImport(Security)] private static partial int SecItemDelete(nint query);
-    [LibraryImport(Security)] private static partial nint SecAccessControlCreateWithFlags(nint allocator, nint protection, nuint flags, out nint error);
 }

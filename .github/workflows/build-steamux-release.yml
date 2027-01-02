@@ -7,10 +7,10 @@ name: Build and Release SteaMux (iOS & Android Dual-Origin)
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version number without leading v (e.g. 1.0.4)'
+        description: 'Version number without leading v (e.g. 1.0.5)'
         required: false
         type: string
-        default: '1.0.4'
+        default: '1.0.5'
       publish_release:
         description: 'Publish verified artifacts to CNB Domestic Mirror & GitHub Releases'
         required: false
@@ -89,7 +89,7 @@ jobs:
           STEAMUX_ANDROID_KEYSTORE_PASS: ${{ secrets.STEAMUX_ANDROID_KEYSTORE_PASS }}
           STEAMUX_ANDROID_KEY_ALIAS: ${{ secrets.STEAMUX_ANDROID_KEY_ALIAS }}
           STEAMUX_ANDROID_KEY_PASS: ${{ secrets.STEAMUX_ANDROID_KEY_PASS }}
-          REQUESTED_VERSION: ${{ inputs.version || '1.0.4' }}
+          REQUESTED_VERSION: ${{ inputs.version || '1.0.5' }}
         run: |
           set -euo pipefail
           eval "$(python3 - "$REQUESTED_VERSION" <<'PY'
@@ -238,7 +238,7 @@ jobs:
       - name: Build arm64 iOS IPA, Verify lipo Arch & Generate SideStore Sources
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REQUESTED_VERSION: ${{ inputs.version || '1.0.4' }}
+          REQUESTED_VERSION: ${{ inputs.version || '1.0.5' }}
         run: |
           set -euo pipefail
           eval "$(python3 - "$REQUESTED_VERSION" <<'PY'
@@ -457,7 +457,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CNB_TOKEN: ${{ secrets.STEAMUX_CN_MIRROR_TOKEN }}
           STEAMUX_MANIFEST_ED25519_PRIV_B64: ${{ secrets.STEAMUX_MANIFEST_ED25519_PRIV_B64 }}
-          REQUESTED_VERSION: ${{ inputs.version || '1.0.4' }}
+          REQUESTED_VERSION: ${{ inputs.version || '1.0.5' }}
         run: |
           set -euo pipefail
           KEY_FILE="$RUNNER_TEMP/steamux-ed25519.pem"

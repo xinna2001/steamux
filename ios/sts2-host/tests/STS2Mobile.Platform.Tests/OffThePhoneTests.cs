@@ -67,13 +67,13 @@ public class OffThePhoneTests
         Assert.Equal(expected, AppleKeychain.IsPasscodeUnavailable(status));
 
     [Fact]
-    public void KeychainTryReplaceDoesNotDeleteExistingItemOnAddErrorOrLockOnlyPasscodeUnavailable()
+    public void KeychainTryReplaceNeverRequestsOwnerBiometricLockAndPreservesExistingItemOnError()
     {
         var calls = new List<string>();
         Assert.Throws<InvalidOperationException>(() => AppleKeychain.TryReplaceCore(
             "slot-0",
             askOwner: true,
-            allowUnlockedFallback: true,
+            allowUnlockedFallback: false,
             add: (account, askOwner) =>
             {
                 calls.Add($"add:{account}:{askOwner}");
@@ -81,27 +81,11 @@ public class OffThePhoneTests
             },
             delete: account => calls.Add($"delete:{account}"),
             out _));
-        Assert.Equal(["add:slot-0:True"], calls);
-
-        calls.Clear();
-        bool stored = AppleKeychain.TryReplaceCore(
-            "slot-1",
-            askOwner: true,
-            allowUnlockedFallback: false,
-            add: (account, askOwner) =>
-            {
-                calls.Add($"add:{account}:{askOwner}");
-                return -25291;
-            },
-            delete: account => calls.Add($"delete:{account}"),
-            out bool locked);
-        Assert.False(stored);
-        Assert.False(locked);
-        Assert.Equal(["add:slot-1:True"], calls);
+        Assert.Equal(["add:slot-0:False"], calls);
     }
 
     [Fact]
-    public void KeychainTryReplaceDeletesOnlyOnDuplicateAndFallsBackWhenAllowed()
+    public void KeychainTryReplaceDeletesOnlyOnDuplicateAndAlwaysStoresUnlocked()
     {
         var calls = new List<string>();
         bool exists = true;
@@ -112,7 +96,7 @@ public class OffThePhoneTests
             add: (account, askOwner) =>
             {
                 calls.Add($"add:{account}:{askOwner}");
-                if (askOwner) return -25291;
+                if (askOwner) throw new InvalidOperationException("Biometric UserPresence must never be requested");
                 if (exists) return -25299;
                 exists = true;
                 return 0;
@@ -125,6 +109,6 @@ public class OffThePhoneTests
             out bool locked);
         Assert.True(stored);
         Assert.False(locked);
-        Assert.Equal(["add:slot-0:True", "add:slot-0:False", "delete:slot-0", "add:slot-0:False"], calls);
+        Assert.Equal(["add:slot-0:False", "delete:slot-0", "add:slot-0:False"], calls);
     }
 }

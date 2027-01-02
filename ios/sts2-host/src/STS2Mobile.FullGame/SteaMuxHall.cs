@@ -970,32 +970,7 @@ public sealed partial class SteaMuxHall : Control
         }
     }
 
-    // The legacy launcher lives behind this hall. Its confirmation prompt must not
-    // leave the player waiting behind the full-screen launch surface.
-    public async Task<bool> ConfirmModLockAsync(System.Threading.CancellationToken attempt)
-    {
-        SetBusyOverlay(null);
-        CloseSheet();
-        var answer = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _onSheetDismissed = () => answer.TrySetResult(false);
-        _sheetContent.AddChild(MakeSheetHeader("保护 Steam 登录信息",
-            "代码模组会在应用内运行。请开启登录保护，使用面容 ID 或设备密码确认对 Steam 登录信息的访问。"));
-        _sheetContent.AddChild(MakeSheetPrimaryButton("开启保护并继续", () =>
-        {
-            _onSheetDismissed = null;
-            CloseSheet();
-            answer.TrySetResult(true);
-        }));
-        _sheetContent.AddChild(MakeSheetCancelTextButton("暂不启动", CloseSheet));
-        PresentSheet();
-        try { return await answer.Task.WaitAsync(attempt); }
-        finally
-        {
-            if (!answer.Task.IsCompleted && IsInsideTree()) CloseSheet();
-        }
-    }
-
-    public async Task<bool> ConfirmPreparationRetryAsync(string detailText, System.Threading.CancellationToken cancel)
+    public async Task<bool> ConfirmPreparationRetryAsync(System.String detailText, System.Threading.CancellationToken cancel)
     {
         SetBusyOverlay(null);
         CloseSheet();
@@ -4918,19 +4893,7 @@ public sealed partial class SteaMuxHall : Control
         CloseSheet();
         _sheetContent.AddChild(MakeSheetHeader(
             _launcher.HallAccountName ?? "Steam 账号",
-            "切换账号不会删除已下载的游戏本体，每个账号的存档各自独立保存。"));
-
-        var lockCard = MakeCardGroup(radius: 26);
-        lockCard.AddChild(MakeMonolineSwitchRow(
-            SteaMuxIconKind.ShieldCheck,
-            "使用面容 ID / 密码保护凭证",
-            _launcher.HallTokenLockEnabled,
-            () =>
-            {
-                CloseSheet();
-                _launcher.HallToggleTokenLockAsync().FireAndForget("Toggle lock");
-            }));
-        _sheetContent.AddChild(lockCard);
+            "登录凭证已通过本机硬件钥匙串静默加密保存；切换账号不会删除已下载的游戏本体，每个账号的存档各自独立保存。"));
 
         var actions = new HBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
         actions.AddThemeConstantOverride("separation", 18);
@@ -5340,12 +5303,12 @@ public sealed partial class SteaMuxHall : Control
             // Exercise only the renderer. These examples never mutate verified updater state or install anything.
             _tourVersionLabel = UpdateAction("ready", false);
             Rebuild();
-            RenderVersionResult("ready", false, "1.0.4", "1.0.4", CloseSheet);
+            RenderVersionResult("ready", false, "1.0.5", "1.0.5", CloseSheet);
             await CaptureAsync("19b-current.png");
             CloseSheet();
             _tourVersionLabel = UpdateAction("ready", true);
             Rebuild();
-            RenderVersionResult("ready", true, "1.0.3", "1.0.4", CloseSheet);
+            RenderVersionResult("ready", true, "1.0.4", "1.0.5", CloseSheet);
             await CaptureAsync("19c-available.png");
             CloseSheet();
             _tourVersionLabel = UpdateAction("error", false);
