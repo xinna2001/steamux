@@ -4154,6 +4154,8 @@ class Launcher {
     string ActiveLauncherFolder => LauncherFolder;
     bool HallHasActiveTransferOrOp => _hallOp != null || _hallDownloadingAppId != null;
     bool HallIsSignedIn => true;
+    bool HallIsAuthInFlight => false;
+    string? HallRememberedAccountName => HallAccountName;
     string? _noGameReason, _tourSandboxUserRoot = null, HallAccountName = "test_acct", ActiveAccountId = "76561198000000001";
     bool _modsPrepared, _gameStarted = false;
     public Ui? _hall = new(); public Ui _view = new(), _warmup = new(), MultiGames = new();
@@ -4179,7 +4181,7 @@ class Launcher {
 ''' + extracted_launcher + r'''
 }
 class Ui {
-    public SetupStep Step; public bool Visible;
+    public SetupStep Step; public bool Visible, IsAuthSheetOpen;
     public string? LastKnownAccountName = "test_acct";
     public string CurrentAccountKey = "", Toast = "-";
     public bool ToastIsError, RetryOpened, RetryIncompleteFlag, SpaceSheetOpened;

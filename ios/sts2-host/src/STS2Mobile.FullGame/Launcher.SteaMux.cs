@@ -131,6 +131,7 @@ public partial class Launcher
     internal bool HallIsAuthInFlight => _hallAuthCts != null;
     internal bool HallDidDownloadFail(uint appId) => _failedDownloadApps.Contains(appId);
     internal string? HallAccountName => _tourSandboxAccountName ?? (_login?.HasStoredCredentials == true ? _login.AccountName : null);
+    internal string? HallRememberedAccountName => _tourSandboxAccountName ?? HallAccountName ?? _login?.LastKnownAccountName;
     internal string HallPersonaName => _tourSandboxAccountName ?? (_login?.HasStoredCredentials == true ? _login.PlayerName : "未登录");
     internal string HallAccountKey => SteaMuxMultiGameManager.SanitizeAccountKey(ActiveAccountId ?? HallAccountName ?? "local");
 
@@ -239,6 +240,8 @@ public partial class Launcher
     private void PollHallUpdater(double delta)
     {
         if (_hall == null || !_hall.Visible || _gameStarted) return;
+        if (_pendingReloginPrompt && !HallHasActiveTransferOrOp)
+            TrySchedulePendingReloginFlush();
         _updaterPollElapsed += delta;
         if (_updaterPollElapsed < 1.0) return;
         _updaterPollElapsed = 0;
@@ -1283,21 +1286,71 @@ public partial class Launcher
         HallCancelAuthIfPending();
     }
 
+    private int _hallAccountEpoch;
+    private bool _pendingReloginPrompt;
+    private int _pendingReloginEpoch;
+    private uint? _pendingReloginAppId;
+    private string? _pendingReloginAccount;
+    private bool _pendingReloginDispatchQueued;
+
+    private void ClearPendingReloginPrompt()
+    {
+        _pendingReloginPrompt = false;
+        _pendingReloginAppId = null;
+        _pendingReloginAccount = null;
+        _pendingReloginDispatchQueued = false;
+    }
+
+    private void AdvanceHallAccountEpochAndClearPendingRelogin()
+    {
+        Interlocked.Increment(ref _hallAccountEpoch);
+        ClearPendingReloginPrompt();
+    }
+
+    private void TrySchedulePendingReloginFlush()
+    {
+        if (!_pendingReloginPrompt || _pendingReloginDispatchQueued) return;
+        if (HallHasActiveTransferOrOp) return;
+        _pendingReloginDispatchQueued = true;
+        Callable.From(FlushPendingReloginPromptIfIdle).CallDeferred();
+    }
+
+    private void FlushPendingReloginPromptIfIdle()
+    {
+        _pendingReloginDispatchQueued = false;
+        if (!_pendingReloginPrompt) return;
+        if (_pendingReloginEpoch != Volatile.Read(ref _hallAccountEpoch) || HallIsSignedIn || HallIsAuthInFlight)
+        {
+            ClearPendingReloginPrompt();
+            return;
+        }
+        if (HallHasActiveTransferOrOp)
+            return;
+
+        uint? appId = _pendingReloginAppId;
+        string? prefill = _pendingReloginAccount ?? HallRememberedAccountName;
+        ClearPendingReloginPrompt();
+        SyncHallAccountContext(clearTransientCaches: false);
+        if (_hall != null && GodotObject.IsInstanceValid(_hall) && !_hall.IsAuthSheetOpen)
+            _hall.OpenSteamLoginPromptSheet(appId, prefillAccount: prefill);
+    }
+
     private bool HandleExpiredSteamSessionIfApplicable(Exception error, uint? contextAppId)
     {
         bool expired = error is SteamTokenUnavailableException ||
                        (error is SteamLoginFailedException slf && SteamLoginSession.IsSessionExpiredOrRevoked(slf.Result));
         if (!expired) return false;
 
-        string? lastAccount = HallAccountName ?? _login?.LastKnownAccountName;
+        string? lastAccount = HallRememberedAccountName;
         if (!HallHasActiveTransferOrOp && !HallIsSignedIn)
             SyncHallAccountContext(clearTransientCaches: false);
+        _pendingReloginPrompt = true;
+        _pendingReloginEpoch = Volatile.Read(ref _hallAccountEpoch);
+        _pendingReloginAppId ??= contextAppId;
+        if (!string.IsNullOrWhiteSpace(lastAccount))
+            _pendingReloginAccount = lastAccount;
         RefreshHall("Steam 登录状态已失效，请重新验证登录", isError: true);
-        Callable.From(() =>
-        {
-            if (!HallHasActiveTransferOrOp && _hall != null && GodotObject.IsInstanceValid(_hall))
-                _hall.OpenSteamLoginPromptSheet(contextAppId, prefillAccount: lastAccount);
-        }).CallDeferred();
+        TrySchedulePendingReloginFlush();
         return true;
     }
 
@@ -1603,6 +1656,7 @@ public partial class Launcher
                 }).CallDeferred(),
                 keepSignedIn: keepSignedIn);
             if (authGen != Volatile.Read(ref _hallAuthGeneration)) return;
+            AdvanceHallAccountEpochAndClearPendingRelogin();
             _failedDownloadApps.Clear();
             SyncHallAccountContext(clearTransientCaches: true);
             _hall?.CloseSheet();
@@ -1686,6 +1740,7 @@ public partial class Launcher
                 RefreshHall("旧账号仍在（系统钥匙串暂无法清除旧登录态），请解锁设备后重试", isError: true);
                 return;
             }
+            AdvanceHallAccountEpochAndClearPendingRelogin();
             _hall?.CloseSheet();
             RefreshHall("已退出当前 Steam 账号（各账号本地存档已独立保留）");
         }

@@ -103,23 +103,33 @@ public sealed class SteamLoginSession : IDisposable
         ?? _credentials.ReadRefreshToken()
         ?? throw new SteamTokenUnavailableException();
 
-    /// <summary>Before the game starts: closes this launch's connection and forgets its copy of the refresh token.</summary>
+    /// <summary>Before the game starts: closes this launch's connection and drops all in-memory refresh tokens (both persistent cache and session-only), keeping only non-sensitive confirmed identity.</summary>
     public void ReleaseRefreshToken()
     {
         Dispose();
+        _ephemeralRefreshToken = null;
         _credentials.DropRefreshToken();
     }
 
     /// <summary>
-    /// Before the game starts with Steam lobbies: releases the token as <see cref="ReleaseRefreshToken"/> does and makes the game's
-    /// connection, unconnected. It reads the token from its file when a lobby first needs Steam, and the store keeps no copy of it.
+    /// Before the game starts with Steam lobbies: releases all in-memory refresh tokens on this session and makes the game's connection.
+    /// When <paramref name="signInOnce"/> is true (or for a session-only launch), a one-shot handoff token is consumed during pre-load sign-in
+    /// and cleared immediately so no refresh token remains in memory while game or mod assemblies run.
     /// </summary>
-    /// <param name="signInOnce">The connection drops the token too when its first sign-in ends and never reads it again, so once it
-    /// is lost Steam is unavailable until a new connection is made.</param>
     public SteamConnection ConnectionForGame(bool signInOnce)
     {
+        string account = AccountName;
+        string? oneShotEphemeral = _ephemeralRefreshToken;
         ReleaseRefreshToken();
-        return _connection = CreateTrackedConnection(AccountName, OpenRefreshToken, signInOnce);
+        if (oneShotEphemeral != null)
+        {
+            return _connection = CreateTrackedConnection(account, () =>
+            {
+                string? tok = Interlocked.Exchange(ref oneShotEphemeral, null);
+                return tok ?? throw new SteamTokenUnavailableException();
+            }, signInOnce: true);
+        }
+        return _connection = CreateTrackedConnection(account, OpenRefreshToken, signInOnce);
     }
 
     /// <summary>
@@ -186,10 +196,10 @@ public sealed class SteamLoginSession : IDisposable
     public bool HasStoredCredentials => _ephemeralRefreshToken != null || _credentials.HasCredentials;
 
     /// <summary>
-    /// The stored sign-in has passed Steam's ownership check, so Play and the game's own start check need no connection: the game on
-    /// this iPhone could only be downloaded after that check. Signing out, or a later check that fails, ends it.
+    /// The stored or verified session-only sign-in has passed Steam's ownership check, so Play and the game's own start check need no
+    /// connection even after <see cref="ReleaseRefreshToken"/> drops the refresh token before loading game assemblies.
     /// </summary>
-    public bool OwnershipConfirmed => _ephemeralRefreshToken != null ? _ephemeralOwnsSts2 : _credentials.OwnershipConfirmed;
+    public bool OwnershipConfirmed => _ephemeralAccountName != null ? _ephemeralOwnsSts2 : _credentials.OwnershipConfirmed;
 
     /// <summary>What Play does before the game starts: nothing once ownership is confirmed, otherwise connects and verifies once.</summary>
     public Task PrepareToPlayAsync(CancellationToken cancellationToken) =>
@@ -262,14 +272,13 @@ public sealed class SteamLoginSession : IDisposable
 
     private void Retain(AuthPollResult result)
     {
-        // Always close any previous account's live Steam connection BEFORE storing new credentials
-        // so ConnectAccountAsync / ConnectAndVerifyAsync never short-circuit on the old socket!
+        if (_credentials.IsTemporarilyLocked || (_credentials.HasPersistedFilesOnDisk && !_credentials.CanConfirmLiveProfileReadableIfPresent()))
+            throw new InvalidOperationException("Could not retain Steam authentication while prior Keychain credentials are temporarily locked.");
+        var outcome = _credentials.TrySave(result.AccountName, result.RefreshToken);
+        if (outcome != CredentialSaveOutcome.Saved)
+            throw new InvalidOperationException("Could not retain Steam authentication securely.");
         DisconnectActiveConnection();
         ClearEphemeralState();
-        // Only the account name and refresh token are kept. Steam's Guard data is not: nothing reads it, as a stored sign-in renews with the token alone.
-        // A new sign-in replaces any Steam ID kept for the last one, so it plays without Steam only after its own ownership check.
-        if (!_credentials.Save(result.AccountName, result.RefreshToken))
-            throw new InvalidOperationException("Could not retain Steam authentication securely.");
     }
 
     private void RetainGeneral(AuthPollResult result, bool keepSignedIn) =>
@@ -277,10 +286,12 @@ public sealed class SteamLoginSession : IDisposable
 
     internal void RetainGeneralCredentials(string accountName, string refreshToken, bool keepSignedIn)
     {
-        DisconnectActiveConnection();
-        ClearEphemeralState();
         if (!keepSignedIn)
         {
+            if (_credentials.IsTemporarilyLocked || (_credentials.HasPersistedFilesOnDisk && !_credentials.CanConfirmLiveProfileReadableIfPresent()))
+                throw new InvalidOperationException("旧账号仍在（系统钥匙串暂不可用，无法切换账号），请解锁设备后重试。");
+            DisconnectActiveConnection();
+            ClearEphemeralState();
             if (!_credentials.Delete())
             {
                 _credentials.Load();
@@ -292,17 +303,25 @@ public sealed class SteamLoginSession : IDisposable
         }
 
         // Always store Hall persistent credentials in silent device-local Keychain (AfterFirstUnlockThisDeviceOnly), never biometric-locked.
-        if (!_credentials.Save(accountName, refreshToken, lockTokenOverride: false))
+        // If a prior persisted account exists on disk and storage/Keychain is temporarily unavailable, defer switching rather than deleting the prior account!
+        bool hadPriorPersisted = _credentials.HasPersistedFilesOnDisk;
+        var outcome = _credentials.TrySave(accountName, refreshToken, lockTokenOverride: false);
+        if (outcome == CredentialSaveOutcome.Saved)
         {
-            if (!_credentials.Delete())
-            {
-                _credentials.Load();
-                throw new InvalidOperationException("旧账号仍在（系统钥匙串已锁定或无法更新登录态），请解锁设备后重试。");
-            }
-            _ephemeralAccountName = accountName;
-            _ephemeralRefreshToken = refreshToken;
-            _persistenceFallbackWarning = true;
+            DisconnectActiveConnection();
+            ClearEphemeralState();
+            return;
         }
+        if (outcome == CredentialSaveOutcome.TemporarilyUnavailable || hadPriorPersisted)
+        {
+            throw new InvalidOperationException("旧账号仍在（系统钥匙串暂不可用，无法更新登录态），请解锁设备后重试。");
+        }
+
+        DisconnectActiveConnection();
+        ClearEphemeralState();
+        _ephemeralAccountName = accountName;
+        _ephemeralRefreshToken = refreshToken;
+        _persistenceFallbackWarning = true;
     }
 
     private static bool IsInterruptedWait(Exception error, CancellationToken cancellationToken) =>

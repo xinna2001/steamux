@@ -93,6 +93,7 @@ public sealed partial class SteaMuxHall : Control
     private HashSet<int> _nexusInstalledIds = [];
 
     private bool _isAuthSheetOpen;
+    internal bool IsAuthSheetOpen => _isAuthSheetOpen && _sheetLayer.Visible;
     private bool _isSelfUpdateSheetOpen;
     private string? _tourVersionLabel;
 
@@ -4562,7 +4563,7 @@ public sealed partial class SteaMuxHall : Control
         var fieldFocus = Box(new Color("0a1019"), Cyan, 2, 24, 30, 22);
         var fieldReadOnly = Box(new Color("080d15"), new Color("182434"), 2, 24, 30, 22);
 
-        string initialUser = prefillAccount ?? _launcher.HallAccountName ?? "";
+        string initialUser = prefillAccount ?? _launcher.HallRememberedAccountName ?? "";
         var userEdit = new LineEdit
         {
             Text = initialUser,

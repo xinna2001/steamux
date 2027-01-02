@@ -10,7 +10,7 @@ public static class ModSignIn
 
     public const string MultiplayerButton = "Steam multiplayer this launch";
     public const string MultiplayerOn = "On: mods can use Steam lobbies. Signs in once before mods load, then drops the stored token from memory. If Steam disconnects, reopen the app";
-    public const string MultiplayerOff = "Off: the game gets no Steam connection, so mods cannot use your sign-in. Mods that use Steam lobbies need it on";
+    public const string MultiplayerOff = "Off: the game is not handed a Steam lobby connection, and in-memory refresh tokens are cleared before assemblies load. Mods that use Steam lobbies need it on";
 
     public const string SigningIn = "Signing in to Steam for multiplayer...";
     public const string NotSignedIn = "Not signed in to Steam";

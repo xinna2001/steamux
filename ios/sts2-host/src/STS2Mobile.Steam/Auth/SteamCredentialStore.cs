@@ -3,11 +3,18 @@ using STS2Mobile.Steam.Abstractions;
 
 namespace STS2Mobile.Steam.Auth;
 
+public enum CredentialSaveOutcome
+{
+    Saved = 0,
+    TemporarilyUnavailable = 1,
+    Failed = 2,
+}
+
 /// <summary>
 /// The signed-in account, kept in two encrypted files under silent device-local Keychain keys (<c>AfterFirstUnlockThisDeviceOnly</c>).
 /// The profile (account name, and once Steam has confirmed that this sign-in owns the game, its Steam ID and Steam name) is read at
 /// every launch with no prompt, so the game can start without a connection. The refresh token is sealed apart by <see cref="ITokenVault"/>
-/// and read silently only when something connects to Steam, with any in-memory copy cleared before loading third-party game assemblies.
+/// and read silently only when something connects to Steam, with any in-memory copy cleared before loading game or mod assemblies.
 /// </summary>
 public sealed class SteamCredentialStore
 {
@@ -57,6 +64,9 @@ public sealed class SteamCredentialStore
         }
     }
 
+    public bool HasPersistedFilesOnDisk =>
+        File.Exists(_profilePath) || File.Exists(_tokenPath) || File.Exists(_legacyPath);
+
     /// <summary>
     /// True when credential files exist on disk (or failed to read/parse due to I/O, permission, or corruption)
     /// while <see cref="HasCredentials"/> is false — never treat this state as an anonymous guest session!
@@ -65,8 +75,11 @@ public sealed class SteamCredentialStore
     {
         get
         {
-            if (_unreadableCredentials && _profile == null)
+            if ((_unreadableCredentials && _profile == null) ||
+                (_profile == null && File.Exists(_profilePath) && !File.Exists(_tokenPath) && !File.Exists(_legacyPath)))
+            {
                 Load();
+            }
             if (HasCredentials) return false;
             return _unreadableCredentials
                 || File.Exists(_profilePath)
@@ -128,8 +141,30 @@ public sealed class SteamCredentialStore
         _unreadableCredentials = false;
         try
         {
-            if (File.Exists(_profilePath)) _profile = ReadProfile();
-            else if (File.Exists(_legacyPath)) Migrate();
+            if (File.Exists(_profilePath))
+            {
+                var loaded = ReadProfile();
+                if (loaded != null && !File.Exists(_tokenPath) && !File.Exists(_legacyPath))
+                {
+                    // Interrupted prior retirement left an orphan steam_profile.enc after steam_refresh.enc was already removed: finish cleanup idempotently!
+                    _lastRetiredAccountName = loaded.AccountName ?? _lastRetiredAccountName;
+                    _profile = null;
+                    bool profileDeleted = TryDelete(_profilePath);
+                    TryDeleteKey(_vault.DeleteKey);
+                    if (profileDeleted)
+                        TryDeleteKey(_secure.DeleteKey);
+                    else
+                        _unreadableCredentials = true;
+                }
+                else
+                {
+                    _profile = loaded;
+                }
+            }
+            else if (File.Exists(_legacyPath))
+            {
+                Migrate();
+            }
         }
         catch (InvalidOperationException error)
         {
@@ -187,7 +222,8 @@ public sealed class SteamCredentialStore
 
     /// <summary>
     /// The refresh token: this launch's copy, or read silently from its file. Null when no sign-in is stored or when a dead/legacy-locked
-    /// token was retired so the player can sign in cleanly without biometric prompts.
+    /// token was retired after confirming live profile storage is readable. Throws <see cref="SteamTokenUnavailableException"/> on
+    /// transient Keychain/storage unavailability while preserving stored files and keys untouched.
     /// </summary>
     public string? ReadRefreshToken()
     {
@@ -207,75 +243,122 @@ public sealed class SteamCredentialStore
                     throw new SteamTokenUnavailableException(new InvalidOperationException("Steam credentials are temporarily locked."));
                 return null;
             }
+            var activeProfile = _profile!;
             string? token;
             try
             {
                 token = _vault.Open(File.ReadAllText(_tokenPath));
             }
-            catch (InvalidOperationException error) when (IsLegacyOwnerLockedTokenFailure(error))
-            {
-                _logger.Info(Tag, "Retiring legacy biometric-locked Steam token key so Face ID is never prompted");
-                RetireUnusableToken();
-                return null;
-            }
             catch (InvalidOperationException error)
             {
-                throw new SteamTokenUnavailableException(error);
+                // Modern silent slots (LockToken == false && !TokenLocked) NEVER retire on transient Keychain errors: preserve & retry!
+                if (!IsLegacyOwnerLockedProfile(activeProfile))
+                    throw new SteamTokenUnavailableException(error);
+                // Legacy pre-v1.0.5 owner-locked slot: retire ONLY if a live read+decrypt of steam_profile.enc confirms device Keychain is currently readable!
+                if (!CanConfirmLiveProfileReadable(out _))
+                    throw new SteamTokenUnavailableException(error);
+                _logger.Info(Tag, "Retiring legacy biometric-locked Steam token key after confirming live profile Keychain readability");
+                RetireUnusableToken();
+                return null;
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
             {
                 _logger.Warn(Tag, "The stored token could not be read", error);
-                return null;
+                throw new SteamTokenUnavailableException(error);
             }
+
             if (token == null)
             {
-                _logger.Warn(Tag, "The stored token could not be decrypted; removing it");
-                RetireUnusableToken();
-            }
-            else
-            {
-                if (_profile is { } current && (current.LockToken != false || current.TokenLocked))
+                // Even when the vault returns null (e.g. skipped legacy ACL or missing vault key), actively probe live profile readability first!
+                // If profile storage/Keychain cannot be read & decrypted right now, preserve all files and keys for retry.
+                if (!CanConfirmLiveProfileReadable(out Exception? probeFailure))
                 {
-                    var normalized = current with { LockToken = false, TokenLocked = false };
-                    if (WriteProfile(normalized))
-                        _profile = normalized;
+                    throw new SteamTokenUnavailableException(
+                        probeFailure ?? new InvalidOperationException("Cannot confirm live profile Keychain availability; preserving stored credentials."));
                 }
-                _logger.Info(Tag, "Read the stored token (locked: False)");
+                _logger.Warn(Tag, "The stored token could not be decrypted while profile Keychain is readable; retiring token");
+                RetireUnusableToken();
+                return null;
             }
+
+            if (_profile is { } current && (current.LockToken != false || current.TokenLocked))
+            {
+                var normalized = current with { LockToken = false, TokenLocked = false };
+                if (WriteProfile(normalized))
+                    _profile = normalized;
+            }
+            _logger.Info(Tag, "Read the stored token (locked: False)");
             return token;
         }
     }
 
-    private bool IsLegacyOwnerLockedTokenFailure(InvalidOperationException error)
+    private static bool IsLegacyOwnerLockedProfile(SteamProfile profile) =>
+        profile.TokenLocked || profile.LockToken != false;
+
+    public bool CanConfirmLiveProfileReadableIfPresent()
     {
-        if (_profile?.TokenLocked != true && !string.Equals(error.GetType().Name, "KeychainLockedException", StringComparison.Ordinal))
-            return false;
-        return IsProfileKeyReadableRightNow();
+        if (!File.Exists(_profilePath) && !File.Exists(_legacyPath))
+            return !_temporarilyLocked;
+        return CanConfirmLiveProfileReadable(out _);
     }
 
-    private bool IsProfileKeyReadableRightNow()
+    private bool CanConfirmLiveProfileReadable(out Exception? failure)
     {
+        failure = null;
         try
         {
-            return File.Exists(_profilePath) && _secure.Decrypt(File.ReadAllText(_profilePath)) != null;
+            if (File.Exists(_profilePath))
+            {
+                string? json = _secure.Decrypt(File.ReadAllText(_profilePath));
+                if (string.IsNullOrEmpty(json))
+                    return false;
+                var parsed = JsonSerializer.Deserialize(json, SteamStorageJsonContext.Default.SteamProfile);
+                return parsed?.AccountName != null;
+            }
+            if (File.Exists(_legacyPath))
+            {
+                string? json = _secure.Decrypt(File.ReadAllText(_legacyPath));
+                return !string.IsNullOrEmpty(json);
+            }
+            return false;
         }
-        catch
+        catch (Exception err)
         {
+            failure = err;
             return false;
         }
     }
 
     private void RetireUnusableToken()
     {
-        _lastRetiredAccountName = _profile?.AccountName ?? _lastRetiredAccountName;
-        _profile = null;
+        string? remembered = _profile?.AccountName ?? _lastRetiredAccountName;
         _token = null;
+
+        // Step 1: Remove steam_refresh.enc first. If it cannot be deleted right now, leave vault key and profile intact so retirement retries cleanly!
+        bool tokenGone = !File.Exists(_tokenPath) || TryDelete(_tokenPath);
+        if (!tokenGone)
+            throw new SteamTokenUnavailableException(new IOException("Stored token file could not be retired yet."));
+
+        _lastRetiredAccountName = remembered;
+        _profile = null;
         _temporarilyLocked = false;
-        _unreadableCredentials = false;
-        TryDelete(_tokenPath);
-        TryDelete(_profilePath);
-        TryDelete(_legacyPath);
+
+        // Step 2: Retire the vault key slot now that steam_refresh.enc is gone.
         TryDeleteKey(_vault.DeleteKey);
+
+        // Step 3: Remove steam_profile.enc and legacy file. Keep _secure key until steam_profile.enc is actually deleted so reopen Load() can
+        // decrypt any temporarily undeletable orphan profile, recover LastKnownAccountName, and finish retirement with zero unreadable orphans!
+        bool profileGone = (!File.Exists(_profilePath) || TryDelete(_profilePath))
+                        && (!File.Exists(_legacyPath) || TryDelete(_legacyPath));
+        if (profileGone)
+        {
+            _unreadableCredentials = false;
+            TryDeleteKey(_secure.DeleteKey);
+        }
+        else
+        {
+            _unreadableCredentials = true;
+        }
     }
 
     /// <summary>Forgets this launch's copy of the token. The next <see cref="ReadRefreshToken"/> reads the file again.</summary>
@@ -285,30 +368,72 @@ public sealed class SteamCredentialStore
     }
 
     /// <summary>
-    /// Replaces the stored sign-in under silent device-local Keychain encryption. A new sign-in has not been checked for the game yet,
-    /// so no Steam ID is kept with it. False, with nothing stored, when it could not be encrypted or written.
+    /// Replaces the stored sign-in under silent device-local Keychain encryption. Preserves any prior persisted sign-in untouched
+    /// if the Keychain or profile storage is temporarily unavailable.
     /// </summary>
     public bool Save(string accountName, string refreshToken) => Save(accountName, refreshToken, lockTokenOverride: false);
 
-    public bool Save(string accountName, string refreshToken, bool? lockTokenOverride)
+    public bool Save(string accountName, string refreshToken, bool? lockTokenOverride) =>
+        TrySave(accountName, refreshToken, lockTokenOverride) == CredentialSaveOutcome.Saved;
+
+    public CredentialSaveOutcome TrySave(string accountName, string refreshToken, bool? lockTokenOverride = false)
     {
         _ = lockTokenOverride;
         RetryLoadIfTemporarilyLocked();
-        if (_temporarilyLocked) return false;
+        if (_temporarilyLocked) return CredentialSaveOutcome.TemporarilyUnavailable;
+
+        bool hadPriorPersisted = HasPersistedFilesOnDisk;
+        if (hadPriorPersisted && !CanConfirmLiveProfileReadableIfPresent())
+            return CredentialSaveOutcome.TemporarilyUnavailable;
+
         var profile = new SteamProfile { AccountName = accountName, LockToken = false, TokenLocked = false };
-        if (SealToken(refreshToken, profile) is { } sealedProfile && WriteProfile(sealedProfile))
+        string? preEncryptedProfile;
+        try
         {
-            File.Delete(_legacyPath);
-            _profile = sealedProfile;
-            _lastRetiredAccountName = null;
-            _temporarilyLocked = false;
-            _unreadableCredentials = false;
-            lock (_tokenGate) _token = refreshToken;
-            return true;
+            preEncryptedProfile = _secure.Encrypt(JsonSerializer.Serialize(profile, SteamStorageJsonContext.Default.SteamProfile));
         }
-        // The two files may now belong to different sign-ins.
+        catch (Exception error) when (error is InvalidOperationException or IOException or UnauthorizedAccessException)
+        {
+            _logger.Warn(Tag, "Profile Keychain temporarily unavailable before saving sign-in", error);
+            return CredentialSaveOutcome.TemporarilyUnavailable;
+        }
+        if (preEncryptedProfile == null)
+        {
+            _logger.Warn(Tag, "The profile could not be encrypted");
+            return hadPriorPersisted ? CredentialSaveOutcome.TemporarilyUnavailable : CredentialSaveOutcome.Failed;
+        }
+
+        if (SealToken(refreshToken, profile) is { } sealedProfile)
+        {
+            try
+            {
+                _writeAtomically(_profilePath, preEncryptedProfile);
+                if (File.Exists(_legacyPath)) TryDelete(_legacyPath);
+                _profile = sealedProfile;
+                _lastRetiredAccountName = null;
+                _temporarilyLocked = false;
+                _unreadableCredentials = false;
+                lock (_tokenGate) _token = refreshToken;
+                return CredentialSaveOutcome.Saved;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException)
+            {
+                _logger.Warn(Tag, "The profile could not be saved after sealing token", error);
+                if (!hadPriorPersisted)
+                {
+                    Delete();
+                    return CredentialSaveOutcome.Failed;
+                }
+                Load();
+                return CredentialSaveOutcome.TemporarilyUnavailable;
+            }
+        }
+
+        // SealToken failed before overwriting _tokenPath or retiring prior vault key: prior persisted files and keys remain intact!
+        if (hadPriorPersisted)
+            return CredentialSaveOutcome.TemporarilyUnavailable;
         Delete();
-        return false;
+        return CredentialSaveOutcome.Failed;
     }
 
     /// <summary>Re-seals the stored token under silent device-local Keychain storage (biometric lock is disabled).</summary>
@@ -442,8 +567,9 @@ public sealed class SteamCredentialStore
         _temporarilyLocked = false;
         _unreadableCredentials = false;
         DropRefreshToken();
-        bool profileFileGone = TryDelete(_profilePath) & TryDelete(_legacyPath);
-        bool tokenFileGone = TryDelete(_tokenPath);
+        bool profileFileGone = (!File.Exists(_profilePath) || TryDelete(_profilePath))
+                            & (!File.Exists(_legacyPath) || TryDelete(_legacyPath));
+        bool tokenFileGone = !File.Exists(_tokenPath) || TryDelete(_tokenPath);
         bool profileKeyGone = TryDeleteKey(_secure.DeleteKey);
         TryDeleteKey(_vault.DeleteKey);
         return profileFileGone || profileKeyGone || tokenFileGone;

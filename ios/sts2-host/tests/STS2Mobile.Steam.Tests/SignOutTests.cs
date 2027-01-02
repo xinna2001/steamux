@@ -209,7 +209,119 @@ public sealed class SignOutTests : IDisposable
         }
         _vault.ThrowLegacyKeychainLocked = false;
 
-        // 3. Contrast: when the ENTIRE device Keychain is locked BeforeFirstUnlock (_keychain.Simulatelocked = true), credentials are NEVER deleted!
+        // 3. Modern silent slot (LockToken=false, TokenLocked=false) hitting transient KeychainLockedException MUST preserve credentials & recover!
+        Store().Save("modern_silent_user", "modern-token");
+        var modernStore = Store();
+        _vault.DeleteCalls = 0;
+        _vault.ThrowLegacyKeychainLocked = true;
+        Assert.Throws<SteamTokenUnavailableException>(() => modernStore.ReadRefreshToken());
+        Assert.Equal(0, _vault.DeleteCalls);
+        Assert.True(File.Exists(ProfileFile));
+        Assert.True(File.Exists(TokenFile));
+        _vault.ThrowLegacyKeychainLocked = false;
+        Assert.Equal("modern-token", modernStore.ReadRefreshToken());
+
+        // 4. Cached profile + token returns null (skip) while profile probe is temporarily unavailable: MUST probe profile, preserve files & keys, and recover!
+        Store().Save("cached_probe_user", "cached-token");
+        var cachedStore = Store();
+        Assert.True(cachedStore.HasCredentials);
+        int readsBefore = _keychain.DecryptCount;
+        _vault.DeleteCalls = 0;
+        _vault.SimulateSkipNull = true;
+        _keychain.Simulatelocked = true;
+        Assert.Throws<SteamTokenUnavailableException>(() => cachedStore.ReadRefreshToken());
+        Assert.True(_keychain.DecryptCount > readsBefore);
+        Assert.Equal(0, _vault.DeleteCalls);
+        Assert.True(File.Exists(ProfileFile));
+        Assert.True(File.Exists(TokenFile));
+        _vault.SimulateSkipNull = false;
+        _keychain.Simulatelocked = false;
+        Assert.Equal("cached-token", cachedStore.ReadRefreshToken());
+
+        // 5. Interrupted retirement (profile file temporarily undeletable after token & vault key are retired): reopen finishes cleanup with zero unreadable orphans!
+        if (!OperatingSystem.IsWindows())
+        {
+            string sub = Path.Combine(_root, "interrupted-retire");
+            Directory.CreateDirectory(sub);
+            var subStore = new SteamCredentialStore(sub, _keychain, _vault, new QuietLogger());
+            subStore.Save("interrupted_user", "interrupted-token");
+            subStore.DropRefreshToken();
+            File.WriteAllText(Path.Combine(sub, "steam_profile.enc"),
+                _keychain.Encrypt($"{{\"AccountName\":\"interrupted_user\",\"SteamId\":{Player},\"LockToken\":true,\"TokenLocked\":true}}"));
+            subStore.Load();
+            _vault.DeleteCalls = 0;
+            _vault.SimulateSkipNull = true;
+            _vault.OnDeleteKey = () =>
+            {
+                if (!OperatingSystem.IsWindows())
+                    File.SetUnixFileMode(sub, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+            };
+            try
+            {
+                Assert.Null(subStore.ReadRefreshToken());
+                Assert.Equal(1, _vault.DeleteCalls);
+                Assert.True(File.Exists(Path.Combine(sub, "steam_profile.enc")));
+                Assert.False(File.Exists(Path.Combine(sub, "steam_refresh.enc")));
+            }
+            finally
+            {
+                _vault.OnDeleteKey = null;
+                _vault.SimulateSkipNull = false;
+                File.SetUnixFileMode(sub, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            }
+
+            var reopened = new SteamCredentialStore(sub, _keychain, _vault, new QuietLogger());
+            reopened.Load();
+            Assert.False(File.Exists(Path.Combine(sub, "steam_profile.enc")));
+            Assert.False(File.Exists(Path.Combine(sub, "steam_refresh.enc")));
+            Assert.False(reopened.HasCredentials);
+            Assert.False(reopened.HasUnreadableStoredCredentials);
+            Assert.Equal("interrupted_user", reopened.LastKnownAccountName);
+        }
+
+        // 6. Session-only (keepSignedIn=false) and persistence-fallback both drop _ephemeralRefreshToken on ReleaseRefreshToken (IsSessionOnly=false)!
+        Directory.Delete(_root, true);
+        Directory.CreateDirectory(_root);
+        using (var sessOff = new SteamLoginSession(_root, _keychain, _vault, new QuietLogger(), (_, _, _) => Task.CompletedTask))
+        {
+            sessOff.RetainGeneralCredentials("ephemeral_a", "tok_a", keepSignedIn: false);
+            Assert.True(sessOff.IsSessionOnly);
+            sessOff.ReleaseRefreshToken();
+            Assert.False(sessOff.IsSessionOnly);
+            Assert.Equal("ephemeral_a", sessOff.AccountName);
+        }
+        _vault.FailSeal = true;
+        using (var sessFallback = new SteamLoginSession(_root, _keychain, _vault, new QuietLogger(), (_, _, _) => Task.CompletedTask))
+        {
+            sessFallback.RetainGeneralCredentials("ephemeral_b", "tok_b", keepSignedIn: true);
+            Assert.True(sessFallback.IsSessionOnly);
+            Assert.True(sessFallback.DidPersistenceFallbackToSessionOnly);
+            sessFallback.ReleaseRefreshToken();
+            Assert.False(sessFallback.IsSessionOnly);
+            Assert.Equal("ephemeral_b", sessFallback.AccountName);
+        }
+        _vault.FailSeal = false;
+
+        // 7. Account switch while prior persisted profile/Keychain is temporarily unavailable MUST defer switch and preserve prior account!
+        Store().Save("prior_persisted_user", "prior-secret-token");
+        using (var warmSwitch = new SteamLoginSession(_root, _keychain, _vault, new QuietLogger(), (_, _, _) => Task.CompletedTask))
+        {
+            Assert.Equal("prior_persisted_user", warmSwitch.AccountName);
+            _keychain.Simulatelocked = true;
+            Assert.Throws<InvalidOperationException>(() => warmSwitch.RetainGeneralCredentials("intruder_user", "intruder-token", keepSignedIn: true));
+            Assert.Throws<InvalidOperationException>(() => warmSwitch.RetainGeneralCredentials("intruder_user", "intruder-token", keepSignedIn: false));
+            Assert.True(File.Exists(ProfileFile));
+            Assert.True(File.Exists(TokenFile));
+        }
+        _keychain.Simulatelocked = false;
+        using (var restoredAfterUnlock = new SteamLoginSession(_root, _keychain, _vault, new QuietLogger(), (_, _, _) => Task.CompletedTask))
+        {
+            Assert.True(restoredAfterUnlock.HasStoredCredentials);
+            Assert.Equal("prior_persisted_user", restoredAfterUnlock.AccountName);
+            Assert.Equal("prior-secret-token", Store().ReadRefreshToken());
+        }
+
+        // 8. Contrast: when the ENTIRE device Keychain is locked BeforeFirstUnlock on cold start, credentials are NEVER deleted!
         Store().Save("device_locked_user", "safe-token");
         _keychain.Simulatelocked = true;
         _vault.ThrowLegacyKeychainLocked = true;
@@ -576,6 +688,7 @@ public sealed class SignOutTests : IDisposable
         public bool HasKey { get; private set; }
         public bool FailDelete { get; set; }
         public bool Simulatelocked { get; set; }
+        public int DecryptCount { get; private set; }
 
         public string? Encrypt(string plaintext)
         {
@@ -586,6 +699,7 @@ public sealed class SignOutTests : IDisposable
 
         public string? Decrypt(string ciphertext)
         {
+            DecryptCount++;
             if (Simulatelocked) throw new InvalidOperationException("Keychain temporarily locked (-25308)");
             return HasKey ? Encoding.UTF8.GetString(Convert.FromBase64String(ciphertext)) : null;
         }
@@ -608,9 +722,12 @@ public sealed class SignOutTests : IDisposable
         public bool NoPasscode { get; set; }
         public bool Decline { get; set; }
         public bool ThrowLegacyKeychainLocked { get; set; }
+        public bool SimulateSkipNull { get; set; }
         public bool FailSeal { get; set; }
         public bool FailDelete { get; set; }
         public int Opened { get; set; }
+        public int DeleteCalls { get; set; }
+        public Action? OnDeleteKey { get; set; }
         public int SealedCount { get; private set; }
         public int CurrentKeyId => _currentKey;
 
@@ -650,6 +767,11 @@ public sealed class SignOutTests : IDisposable
                 Opened++;
                 return null;
             }
+            if (SimulateSkipNull)
+            {
+                Opened++;
+                return null;
+            }
             if (ThrowLegacyKeychainLocked) throw new KeychainLockedException();
             if (Decline) throw new InvalidOperationException("Keychain read failed with status -128");
             Opened++;
@@ -660,6 +782,8 @@ public sealed class SignOutTests : IDisposable
 
         public void DeleteKey()
         {
+            DeleteCalls++;
+            OnDeleteKey?.Invoke();
             if (FailDelete) throw new InvalidOperationException("Keychain delete failed with status -1");
             _activeKeys.Clear();
             _currentKey = 0;

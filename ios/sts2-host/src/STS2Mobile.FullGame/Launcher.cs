@@ -537,37 +537,31 @@ public partial class Launcher : Control
     private async Task StartGameAsync(CancellationToken attempt)
     {
         if (!await ApplyModChangesAsync()) return;
-        // The assembly loads here rather than at startup, so mod changes made before Play can still replace it. A build it does
-        // not load with says so on the first screen, with the way to another version.
         attempt.ThrowIfCancellationRequested();
-        _hall?.ShowGameLaunch("正在加载游戏资源", cancellable: false);
-        _entry ??= LoadGame();
-        if (_entry == null)
-        {
-            ShowEntry();
-            return;
-        }
-        if (_hall == null) await _saves.OfferAsync(attempt);
-        // The game gets a connection of its own that reads the token and connects on the first lobby request, so binding the account
-        // also works offline and nothing the launcher unlocked stays in memory while the game runs. With code mods it gets one only when
-        // the player chose Steam multiplayer, and that one signs in now, before any mod loads, and never reads the token again.
+        if (_hall == null && _entry == null) await _saves.OfferAsync(attempt);
+        // Complete all refresh-token handoff BEFORE LoadGame() loads the game's or any mod's assembly into the process.
+        // Session-only launches and code-mod multiplayer launches sign in upfront and immediately drop the one-shot refresh token,
+        // keeping only the established connection (when multiplayer is enabled) and non-sensitive confirmed identity.
+        bool sessionOnlyLaunch = _login.IsSessionOnly;
         SteamConnection? connection = null;
         if (!_codeMods || _steamMultiplayer)
         {
-            connection = _login.ConnectionForGame(signInOnce: _codeMods);
+            bool signInBeforeLoad = _codeMods || sessionOnlyLaunch;
+            connection = _login.ConnectionForGame(signInOnce: signInBeforeLoad);
             if (_codeMods) connection.Client.DebugNetworkListener = new ModSteamCallListener();
             // SteamKit2 reads its list of message handlers on the receiving thread without a lock. The lobby service adds one, so it
             // comes before the sign-in: added while Steam's first messages arrive, it would end that thread's reading for good,
             // with the socket still open and every later request unanswered.
             _lobbies = new SteamLobbies(connection, _login.SteamId, GodotSteamLogger.Instance);
             bool signedIn = false;
-            try { signedIn = !_codeMods || await SignInForMultiplayerAsync(connection, attempt); }
+            try { signedIn = !signInBeforeLoad || await SignInForMultiplayerAsync(connection, attempt); }
             finally
             {
                 if (!signedIn)
                 {
                     _lobbies.Dispose();
                     _lobbies = null;
+                    _login.ReleaseRefreshToken();
                 }
             }
             if (!signedIn) return;
@@ -575,7 +569,19 @@ public partial class Launcher : Control
         else
         {
             _login.ReleaseRefreshToken();
-            GD.Print("Steam multiplayer off for this launch with code mods: the game gets no Steam connection and mods no Steam lobbies.");
+            GD.Print("Steam multiplayer off for this launch with code mods: in-memory refresh tokens cleared and no lobby connection created.");
+        }
+
+        attempt.ThrowIfCancellationRequested();
+        _hall?.ShowGameLaunch("正在加载游戏资源", cancellable: false);
+        _entry ??= LoadGame();
+        if (_entry == null)
+        {
+            _lobbies?.Dispose();
+            _lobbies = null;
+            _login.ReleaseRefreshToken();
+            ShowEntry();
+            return;
         }
         _view.ShowProgress(Starting, -1);
         // The game's own start check: answered from the stored sign-in, which Play has just required, so it needs no connection either.
